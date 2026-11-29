@@ -21,7 +21,7 @@ download-static = ["cronet-rs/download-static"]
 
 [dependencies]
 # Cronet-based networking
-cronet-rs = { git = "https://github.com/rust-proxy/cronet-rs", rev = "50b65b5a89a383f774a017799ea7292b95cf8da3", default-features = false }
+cronet-rs = { git = "https://github.com/rust-proxy/cronet-rs", rev = "49c0fc25632fd780d23b704e38f0ded67786986c", default-features = false }
 
 # Wind core abstractions
 wind-core = { path = "../wind-core" }
