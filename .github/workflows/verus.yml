@@ -29,6 +29,7 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install 1.100.0 --profile minimal
+          rustup target add --toolchain 1.100.0 i686-unknown-linux-gnu
           archive="verus-${VERUS_VERSION}-x86-linux.zip"
           curl --fail --silent --show-error --location --retry 3 \
             "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/${archive}" \
@@ -41,4 +42,9 @@ jobs:
       - name: Verify Vest command and address codecs
         env:
           RUSTUP_TOOLCHAIN: 1.100.0
+        run: cargo verus verify --locked -p wind-tuic-wire --fwd-verus-args-to roots -- --no-cheating
+      - name: Verify Vest codecs with 32-bit lengths
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.0
+          CARGO_BUILD_TARGET: i686-unknown-linux-gnu
         run: cargo verus verify --locked -p wind-tuic-wire --fwd-verus-args-to roots -- --no-cheating

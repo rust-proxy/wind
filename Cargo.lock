@@ -5863,8 +5863,7 @@ dependencies = [
 [[package]]
 name = "vest"
 version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0997820f7f628d8dfe701e6a4fde54498010d86e3e22ea2099ce0d80be3b32f"
+source = "git+https://github.com/Itsusinn/vest?rev=ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6#ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6"
 dependencies = [
  "ariadne",
  "clap",
@@ -5879,8 +5878,7 @@ dependencies = [
 [[package]]
 name = "vest_lib"
 version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ae65527f8b709ca27f4a2c6e5779902be187255ee0749c0d36fe86fb5f14d0"
+source = "git+https://github.com/Itsusinn/vest?rev=ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6#ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6"
 dependencies = [
  "vstd",
 ]

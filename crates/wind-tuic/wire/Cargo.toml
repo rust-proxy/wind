@@ -9,8 +9,9 @@ description = "Vest wire formats for TUIC"
 verify = true
 
 [dependencies]
-vest_lib = { version = "=0.2.4", default-features = false }
+# Pin the generator and runtime together for 32-bit TUIC targets.
+vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false }
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
 
 [build-dependencies]
-vest = "=0.2.4"
+vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6" }
