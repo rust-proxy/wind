@@ -138,11 +138,7 @@ impl ArchivedGeoSiteIndex {
 
 		let keyword_start = cat.keyword_start.to_native() as usize;
 		let keyword_len = cat.keyword_len.to_native() as usize;
-		if keyword_match(&self.keyword_domains, keyword_start, keyword_len, &domain) {
-			return true;
-		}
-
-		false
+		keyword_match(&self.keyword_domains, keyword_start, keyword_len, &domain)
 	}
 }
 
