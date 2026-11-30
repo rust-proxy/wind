@@ -14,8 +14,12 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use wind_core::{types::TargetAddr, udp::UdpPacket};
+
+mod eviction;
+mod slots;
+use slots::FragmentSlots;
 
 /// Maximum number of fragments allowed for a single packet.
 pub const MAX_FRAGMENTS: u8 = 255;
@@ -42,8 +46,7 @@ pub struct FragmentInfo {
 
 /// A map entry owns one incomplete packet until completion or eviction.
 struct FragmentGroup {
-	fragments: Vec<Option<Bytes>>,
-	missing: usize,
+	slots: FragmentSlots,
 	last_updated: Instant,
 	source: Option<TargetAddr>,
 	target: TargetAddr,
@@ -51,11 +54,9 @@ struct FragmentGroup {
 
 impl FragmentGroup {
 	fn into_packet(self) -> UdpPacket {
-		let size = self.fragments.iter().flatten().map(Bytes::len).sum();
+		let size = self.slots.parts.iter().flatten().map(Bytes::len).sum();
 		let mut buffer = BytesMut::with_capacity(size);
-		for part in self.fragments.into_iter().flatten() {
-			buffer.put_slice(&part);
-		}
+		self.slots.append_to(&mut buffer);
 		UdpPacket {
 			source: self.source,
 			target: self.target,
@@ -165,18 +166,17 @@ impl FragmentReassemblyBuffer {
 
 			let mut entry = match state.groups.entry(key) {
 				Entry::Vacant(slot) => slot.insert_entry(FragmentGroup {
-					fragments: vec![None; usize::from(frag_total)],
-					missing: usize::from(frag_total),
+					slots: FragmentSlots::new(frag_total),
 					last_updated: Instant::now(),
 					source,
 					target,
 				}),
 				Entry::Occupied(mut slot) => {
 					let group = slot.get_mut();
-					if group.fragments.len() != usize::from(frag_total) {
+					if group.slots.parts.len() != usize::from(frag_total) {
 						tracing::warn!(
 							target: "udp", assoc_id, pkt_id, frag_id,
-							expected_frag_total = group.fragments.len(), got_frag_total = frag_total,
+							expected_frag_total = group.slots.parts.len(), got_frag_total = frag_total,
 							"Dropping fragment with mismatched frag_total for an existing reassembly",
 						);
 						return None;
@@ -190,11 +190,9 @@ impl FragmentReassemblyBuffer {
 				}
 			};
 			let group = entry.get_mut();
-			if group.fragments[usize::from(frag_id)].replace(payload).is_none() {
-				group.missing -= 1;
-			}
+			let complete = group.slots.insert(frag_id, payload);
 			group.last_updated = Instant::now();
-			if group.missing != 0 {
+			if !complete {
 				return None;
 			}
 			entry.remove()
@@ -211,12 +209,15 @@ impl FragmentReassemblyBuffer {
 	pub async fn cleanup_expired(&self) {
 		let mut state = self.inner.lock().expect("fragment buffer mutex poisoned");
 		let lifetime = state.lifetime;
-		state.groups.retain(|_, meta| meta.last_updated.elapsed() < lifetime);
+		state
+			.groups
+			.retain(|_, meta| eviction::within_lifetime(meta.last_updated.elapsed(), lifetime));
 	}
 
 	/// Drop the group whose last fragment is the oldest.
 	fn evict_oldest(groups: &mut HashMap<(u16, u16), FragmentGroup>) {
-		let Some(oldest) = groups.iter().min_by_key(|(_, meta)| meta.last_updated).map(|(key, _)| *key) else {
+		let updates = groups.iter().map(|(key, group)| (*key, group.last_updated));
+		let Some((oldest, _)) = eviction::oldest_update(updates) else {
 			return;
 		};
 		groups.remove(&oldest);
@@ -245,6 +246,37 @@ mod tests {
 	use std::{net::Ipv4Addr, time::Duration};
 
 	use super::*;
+
+	/// Both eviction paths must discard the whole entry, including its
+	/// addresses.
+	async fn assert_fresh_reuse(buffer: &FragmentReassemblyBuffer, key: (u16, u16)) {
+		assert!(!buffer.inner.lock().unwrap().groups.contains_key(&key));
+		let source = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 1111);
+		let target = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 2222);
+		let fragment = |frag_id| FragmentInfo {
+			assoc_id: key.0,
+			pkt_id: key.1,
+			frag_total: 2,
+			frag_id,
+			source: Some(source.clone()),
+			target: target.clone(),
+		};
+
+		assert!(buffer.add_fragment(fragment(1), Bytes::from_static(b"tail")).await.is_none());
+		{
+			let state = buffer.inner.lock().unwrap();
+			let slots = &state.groups[&key].slots;
+			assert_eq!(slots.missing, 1);
+			assert!(slots.parts[0].is_none());
+		}
+		let packet = buffer
+			.add_fragment(fragment(0), Bytes::from_static(b"head"))
+			.await
+			.expect("both fragments of the reopened group have arrived");
+		assert_eq!(&packet.payload[..], b"headtail");
+		assert_eq!(packet.source, Some(source));
+		assert_eq!(packet.target, target);
+	}
 
 	#[tokio::test]
 	async fn fragment_zero_updates_the_target_but_keeps_the_first_arrivals_source() {
@@ -651,6 +683,7 @@ mod tests {
 			0,
 			"an incomplete group past its lifetime must be evicted"
 		);
+		assert_fresh_reuse(&buffer, (1, 1)).await;
 	}
 
 	/// A group that stops receiving fragments is evicted once its lifetime
@@ -806,6 +839,36 @@ mod tests {
 		assert_eq!(&packet.payload[..], b"AABB");
 	}
 
+	#[tokio::test]
+	async fn reordered_duplicates_use_the_latest_bytes_for_each_id() {
+		let buffer = FragmentReassemblyBuffer::default();
+		let fragment = |frag_id| FragmentInfo {
+			assoc_id: 1,
+			pkt_id: 3,
+			frag_total: 4,
+			frag_id,
+			source: None,
+			target: TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 8080),
+		};
+
+		for (id, payload, missing) in [
+			(2, &b"old"[..], 3),
+			(0, b"stale", 2),
+			(2, b"two", 2),
+			(0, b"", 2),
+			(3, b"!", 1),
+		] {
+			assert!(buffer.add_fragment(fragment(id), Bytes::from_static(payload)).await.is_none());
+			let state = buffer.inner.lock().unwrap();
+			assert_eq!(state.groups[&(1, 3)].slots.missing, missing);
+		}
+		let packet = buffer
+			.add_fragment(fragment(1), Bytes::from_static(b"one"))
+			.await
+			.expect("the last missing ID completes the group");
+		assert_eq!(&packet.payload[..], b"onetwo!");
+	}
+
 	/// Never-completing groups are bounded by capacity: once
 	/// [`MAX_INCOMPLETE_GROUPS`] groups are tracked, admitting another one
 	/// evicts the oldest instead of growing the buffer.
@@ -836,6 +899,13 @@ mod tests {
 			"the buffer is at its capacity bound"
 		);
 
+		// Force a unique oldest group even on clocks that tie consecutive
+		// inserts.
+		{
+			let mut state = buffer.inner.lock().unwrap();
+			let earliest = state.groups.values().map(|group| group.last_updated).min().unwrap();
+			state.groups.get_mut(&(1, 0)).unwrap().last_updated = earliest - Duration::from_millis(1);
+		}
 		// One more group evicts the oldest (pkt_id 0) rather than growing.
 		let res = buffer
 			.add_fragment(
@@ -856,5 +926,11 @@ mod tests {
 			MAX_INCOMPLETE_GROUPS,
 			"the buffer stays bounded by evicting its oldest group"
 		);
+		{
+			let state = buffer.inner.lock().unwrap();
+			assert!(state.groups.contains_key(&(1, u16::MAX)));
+			assert!((1..MAX_INCOMPLETE_GROUPS as u16).all(|id| state.groups.contains_key(&(1, id))));
+		}
+		assert_fresh_reuse(&buffer, (1, 0)).await;
 	}
 }

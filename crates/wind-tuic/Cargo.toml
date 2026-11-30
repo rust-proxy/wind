@@ -6,6 +6,9 @@ edition.workspace = true
 description.workspace = true
 license = "MIT OR Apache-2.0"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
 [features]
 default = ["server", "client", "quinn", "quiche", "aws-lc-rs", "masquerade"]
 decode = []

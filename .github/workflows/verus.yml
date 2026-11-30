@@ -1,0 +1,39 @@
+name: Verus
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify TUIC fragment reassembly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Verus
+        env:
+          VERUS_VERSION: 0.2026.11.29.f823b28
+          VERUS_SHA256: 1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          archive="verus-${VERUS_VERSION}-x86-linux.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/${archive}" \
+            --output "$RUNNER_TEMP/$archive"
+          echo "$VERUS_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
+      - name: Verify proofs
+        run: |
+          "$RUNNER_TEMP/verus-x86-linux/verus" --crate-type lib --no-cheating crates/wind-tuic/proofs/udp_fragments.rs
