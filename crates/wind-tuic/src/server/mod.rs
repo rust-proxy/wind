@@ -374,7 +374,7 @@ enum H3Stream<C: QuicConnection> {
 /// satisfy both, so this distinguishes the two even when an h3 stream happens
 /// to start with `VER`.
 fn is_tuic_prefix(prefix: [u8; 2]) -> bool {
-	prefix[0] == crate::proto::VER && prefix[1] <= u8::from(CmdType::Heartbeat)
+	crate::proto::parse_header(&prefix).is_ok()
 }
 
 /// Read the 2-byte classifier prefix from a stream (`None` if it closes first).
@@ -843,7 +843,7 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 
 			match cmd_type {
 				CmdType::Packet => {
-					let mut cmd_body = [0u8; 8];
+					let mut cmd_body = [0u8; wind_tuic_wire::PACKET_LEN];
 					recv.read_exact(&mut cmd_body)
 						.await
 						.map_err(|e| eyre::eyre!("Failed to read packet command: {}", e))?;
@@ -864,7 +864,8 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 						return Err(eyre::eyre!("Packet command body decoded into a different command variant"));
 					};
 
-					// Read address (capped at ~258 bytes).
+					// Read just the address, leaving the fragment payload on
+					// the stream.
 					let addr = read_address_exact(&mut recv)
 						.await
 						.wrap_err("Failed to read uni stream packet address")?;
@@ -994,10 +995,7 @@ async fn handle_datagram<C: QuicConnection, CB: InboundCallback + Clone>(
 			} = cmd
 			{
 				let addr = crate::proto::decode_address(&mut buf, "datagram packet")?;
-				if buf.len() < size as usize {
-					return Err(eyre::eyre!("datagram payload truncated: need {}, have {}", size, buf.len()));
-				}
-				let payload = buf.split_to(size as usize);
+				let payload = crate::proto::decode_payload(size, &mut buf)?;
 
 				let target_addr = match crate::proto::address_to_target(addr) {
 					Ok(t) => t,
@@ -1343,66 +1341,27 @@ async fn get_or_create_session<C: QuicConnection, CB: InboundCallback + Clone>(
 }
 
 async fn read_address_exact<R: AsyncRead + Unpin>(recv: &mut R) -> eyre::Result<crate::proto::Address> {
-	let mut type_byte = [0u8; 1];
-	recv.read_exact(&mut type_byte)
+	use crate::proto::AddressType;
+
+	// Limit each read to address bytes. A Connect stream may already contain
+	// TCP application data after the port.
+	let mut raw = [0u8; wind_tuic_wire::MAX_ADDRESS_LEN];
+	recv.read_exact(&mut raw[..1]).await.wrap_err("Failed to read address type")?;
+	let (prefix, len) = match AddressType::from(raw[0]) {
+		AddressType::Domain => {
+			recv.read_exact(&mut raw[1..2])
+				.await
+				.wrap_err("Failed to read domain length")?;
+			(2, 2 + usize::from(raw[1]) + 2)
+		}
+		AddressType::IPv4 => (1, 1 + 4 + 2),
+		AddressType::IPv6 => (1, 1 + 16 + 2),
+		AddressType::None | AddressType::Other(_) => (1, 1),
+	};
+	recv.read_exact(&mut raw[prefix..len])
 		.await
-		.map_err(|e| eyre::eyre!("Failed to read address type: {}", e))?;
-
-	match type_byte[0] {
-		0xFF => Ok(crate::proto::Address::None),
-		0x01 => {
-			let mut ip_bytes = [0u8; 4];
-			recv.read_exact(&mut ip_bytes)
-				.await
-				.map_err(|e| eyre::eyre!("Failed to read IPv4 address: {}", e))?;
-			let mut port_buf = [0u8; 2];
-			recv.read_exact(&mut port_buf)
-				.await
-				.map_err(|e| eyre::eyre!("Failed to read IPv4 port: {}", e))?;
-			Ok(crate::proto::Address::IPv4(
-				std::net::Ipv4Addr::from(ip_bytes),
-				u16::from_be_bytes(port_buf),
-			))
-		}
-		0x02 => {
-			let mut ip_bytes = [0u8; 16];
-			recv.read_exact(&mut ip_bytes)
-				.await
-				.map_err(|e| eyre::eyre!("Failed to read IPv6 address: {}", e))?;
-			let mut port_buf = [0u8; 2];
-			recv.read_exact(&mut port_buf)
-				.await
-				.map_err(|e| eyre::eyre!("Failed to read IPv6 port: {}", e))?;
-			Ok(crate::proto::Address::IPv6(
-				std::net::Ipv6Addr::from(ip_bytes),
-				u16::from_be_bytes(port_buf),
-			))
-		}
-		0x00 => {
-			// AddressType::Domain — 1-byte length + <length> bytes + 2-byte
-			// port
-			let mut len_byte = [0u8; 1];
-			recv.read_exact(&mut len_byte)
-				.await
-				.map_err(|e| eyre::eyre!("Failed to read domain length: {}", e))?;
-			let domain_len = len_byte[0] as usize;
-
-			let mut domain = vec![0u8; domain_len];
-			recv.read_exact(&mut domain)
-				.await
-				.map_err(|e| eyre::eyre!("Failed to read domain address: {}", e))?;
-
-			let mut port_buf = [0u8; 2];
-			recv.read_exact(&mut port_buf)
-				.await
-				.map_err(|e| eyre::eyre!("Failed to read domain port: {}", e))?;
-			let port = u16::from_be_bytes(port_buf);
-
-			let domain_str = String::from_utf8(domain).map_err(|_| eyre::eyre!("Invalid UTF-8 domain address"))?;
-			Ok(crate::proto::Address::Domain(domain_str, port))
-		}
-		t => Err(eyre::eyre!("Unknown address type byte 0x{:02x}", t)),
-	}
+		.wrap_err("Failed to read address body")?;
+	crate::proto::decode_address(&mut &raw[..len], "stream address")
 }
 
 async fn handle_dissociate<C: QuicConnection>(connection: &InboundCtx<C>, assoc_id: u16) -> eyre::Result<()> {
@@ -1961,6 +1920,46 @@ pub(super) mod tests {
 		.expect("acceptor_loop did not terminate on a fatal error");
 
 		assert_eq!(handled.load(Ordering::SeqCst), 0);
+	}
+
+	#[tokio::test]
+	async fn stream_addresses_match_datagrams_and_leave_following_bytes_unread() {
+		use tokio_util::codec::Encoder as _;
+
+		use crate::proto::{Address, AddressCodec, decode_address};
+
+		let mut ipv6 = vec![2];
+		let octets: [u8; 16] = std::array::from_fn(|i| i as u8);
+		ipv6.extend(octets);
+		ipv6.extend([0x12, 0x34]);
+		let mut longest = vec![0, 255];
+		longest.extend([b'a'; 255]);
+		longest.extend([0, 80]);
+		for (expected, wire) in [
+			(Address::None, vec![0xff]),
+			(
+				Address::IPv4([192, 0, 2, 1].into(), 0x1234),
+				vec![1, 192, 0, 2, 1, 0x12, 0x34],
+			),
+			(Address::IPv6(octets.into(), 0x1234), ipv6),
+			(Address::Domain(String::new(), 80), vec![0, 0, 0, 80]),
+			(Address::Domain("a".repeat(255), 80), longest),
+		] {
+			let mut encoded = bytes::BytesMut::new();
+			AddressCodec.encode(expected.clone(), &mut encoded).unwrap();
+			assert_eq!(&encoded[..], wire);
+			for end in 0..wire.len() {
+				assert!(read_address_exact(&mut &wire[..end]).await.is_err());
+			}
+			let mut frame = wire;
+			frame.extend_from_slice(b"next");
+			let mut datagram = frame.as_slice();
+			assert_eq!(decode_address(&mut datagram, "datagram").unwrap(), expected);
+			let mut stream = frame.as_slice();
+			assert_eq!(read_address_exact(&mut stream).await.unwrap(), expected);
+			assert_eq!(datagram, b"next");
+			assert_eq!(stream, b"next");
+		}
 	}
 
 	/// The 2-byte classifier must accept only `[VER, CmdType]` framing and

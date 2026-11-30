@@ -1,11 +1,10 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use bytes::{Buf, BufMut};
 use num_enum::{FromPrimitive, IntoPrimitive};
-use tokio_util::codec::{Decoder, Encoder};
 use wind_core::types::TargetAddr;
+use wind_tuic_wire as wire;
 
-use crate::proto::{BytesRemainingSnafu, DomainTooLongSnafu, ProtoError};
+use crate::proto::ProtoError;
 
 /// Codec for TUIC address encoding and decoding
 #[derive(Debug, Clone, Copy)]
@@ -28,10 +27,10 @@ pub enum Address {
 #[derive(IntoPrimitive, FromPrimitive, Copy, Clone, Debug, PartialEq)]
 #[repr(u8)]
 pub enum AddressType {
-	None = u8::MAX,
-	Domain = 0,
-	IPv4 = 1,
-	IPv6 = 2,
+	None = wire::AddressTag::None as u8,
+	Domain = wire::AddressTag::Domain as u8,
+	IPv4 = wire::AddressTag::Ipv4 as u8,
+	IPv6 = wire::AddressTag::Ipv6 as u8,
 	#[num_enum(catch_all)]
 	Other(u8),
 }
@@ -49,69 +48,66 @@ impl From<TargetAddr> for Address {
 /// Implementation according to TUIC specification:
 /// https://github.com/proxy-rs/wind/blob/main/crates/wind-tuic/SPEC.md#6-address-encoding
 #[cfg(feature = "decode")]
-impl Decoder for AddressCodec {
+impl tokio_util::codec::Decoder for AddressCodec {
 	type Error = ProtoError;
 	type Item = Address;
 
 	fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-		let input: &[u8] = &src[..];
-		match super::parse_address(input) {
-			Ok((remaining, address)) => {
-				let consumed = input.len() - remaining.len();
-				src.advance(consumed);
-				Ok(Some(address))
-			}
-			Err(nom::Err::Incomplete(_)) => Ok(None),
-			Err(nom::Err::Error(err) | nom::Err::Failure(err)) => Err(err.into()),
-		}
+		super::decode_from_buf(src, super::parse_address).map_err(Into::into)
 	}
 
 	fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
 		match self.decode(buf) {
-			Ok(None) => BytesRemainingSnafu.fail(),
+			Ok(None) => super::BytesRemainingSnafu.fail(),
 			v => v,
 		}
 	}
 }
 
 #[cfg(feature = "encode")]
-impl Encoder<Address> for AddressCodec {
+impl tokio_util::codec::Encoder<Address> for AddressCodec {
 	type Error = ProtoError;
 
 	fn encode(&mut self, item: Address, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
+		fn append(dst: &mut bytes::BytesMut, tag: wire::AddressTag, body: wire::AddressBody<'_>) -> Result<(), ProtoError> {
+			let mut scratch = [0; wire::MAX_ADDRESS_LEN];
+			let n = wire::encode_address(&wire::Address { tag, body }, &mut scratch).map_err(super::encode_error)?;
+			dst.extend_from_slice(&scratch[..n]);
+			Ok(())
+		}
 		match item {
-			Address::None => {
-				dst.reserve(1);
-				dst.put_u8(AddressType::None.into());
-			}
-			Address::IPv4(ip, port) => {
-				// Type (1) + IPv4 (4) + Port (2)
-				dst.reserve(1 + 4 + 2);
-				dst.put_u8(AddressType::IPv4.into());
-				dst.put_slice(&ip.octets());
-				dst.put_u16(port);
-			}
-			Address::IPv6(ip, port) => {
-				// Type (1) + IPv6 (16) + Port (2)
-				dst.reserve(1 + 16 + 2);
-				dst.put_u8(AddressType::IPv6.into());
-				dst.put_slice(&ip.octets());
-				dst.put_u16(port);
-			}
+			Address::None => append(dst, wire::AddressTag::None, wire::AddressBody::None(())),
+			Address::IPv4(ip, port) => append(
+				dst,
+				wire::AddressTag::Ipv4,
+				wire::AddressBody::Ipv4(wire::Ipv4 {
+					octets: &ip.octets(),
+					port,
+				}),
+			),
+			Address::IPv6(ip, port) => append(
+				dst,
+				wire::AddressTag::Ipv6,
+				wire::AddressBody::Ipv6(wire::Ipv6 {
+					octets: &ip.octets(),
+					port,
+				}),
+			),
 			Address::Domain(domain, port) => {
-				if domain.len() > u8::MAX as usize {
-					return DomainTooLongSnafu { domain }.fail();
-				}
-
-				// Type (1) + Length (1) + Domain + Port (2)
-				dst.reserve(1 + 1 + domain.len() + 2);
-				dst.put_u8(AddressType::Domain.into());
-				dst.put_u8(domain.len() as u8);
-				dst.put_slice(domain.as_bytes());
-				dst.put_u16(port);
+				let Ok(length) = u8::try_from(domain.len()) else {
+					return super::DomainTooLongSnafu { domain }.fail();
+				};
+				append(
+					dst,
+					wire::AddressTag::Domain,
+					wire::AddressBody::Domain(wire::Domain {
+						length,
+						name: domain.as_bytes(),
+						port,
+					}),
+				)
 			}
 		}
-		Ok(())
 	}
 }
 
@@ -121,10 +117,29 @@ mod test {
 
 	use futures_util::SinkExt as _;
 	use tokio_stream::StreamExt as _;
-	use tokio_util::codec::{Decoder as _, FramedRead, FramedWrite};
+	use tokio_util::codec::{Decoder as _, Encoder as _, FramedRead, FramedWrite};
 
 	use super::{Address, AddressCodec, AddressType};
 	use crate::proto::ProtoError;
+
+	#[test]
+	fn domain_length_uses_octets_and_checks_before_writing() {
+		let mut dst = bytes::BytesMut::from(&b"prefix"[..]);
+		let domain = format!("{}x", "é".repeat(127));
+		AddressCodec
+			.encode(Address::Domain(domain.clone(), 0xabcd), &mut dst)
+			.unwrap();
+		assert_eq!(&dst[6..8], &[0, 255]);
+		assert_eq!(&dst[8..263], domain.as_bytes());
+		assert_eq!(&dst[263..], &[0xab, 0xcd]);
+		let before = dst.clone();
+		let too_long = "é".repeat(128);
+		assert!(matches!(
+			AddressCodec.encode(Address::Domain(too_long, 1), &mut dst),
+			Err(ProtoError::DomainTooLong { .. })
+		));
+		assert_eq!(dst, before);
+	}
 
 	/// Test complete encoding and decoding cycle for all address types
 	#[test_log::test(tokio::test)]

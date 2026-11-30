@@ -21,15 +21,8 @@ mod addr;
 pub use addr::*;
 use bytes::Buf;
 use eyre::eyre;
-use nom::{
-	IResult, Parser,
-	bytes::streaming::take,
-	number::{
-		Endianness,
-		streaming::{u8 as nom_u8, u16 as nom_u16},
-	},
-};
 use wind_core::types::TargetAddr;
+use wind_tuic_wire as wire;
 
 /// Local error alias for the free wire-helper decoders below.
 ///
@@ -41,114 +34,75 @@ pub type Error = eyre::Report;
 
 pub const VER: u8 = 5;
 
-// ---------------------------------------------------------------------------
-// Nom-based streaming parsers (work on `&[u8]`).
-//
-// All parsers use the *streaming* variants (`nom::bytes::streaming`,
-// `nom::number::streaming`) so that incomplete input yields
-// `Err(Err::Incomplete(_))` instead of a hard error.  This makes them usable
-// both for the free helpers (where `Incomplete` is mapped to an `eyre` error)
-// and for the `tokio_util::Decoder` impls (where `Incomplete` is mapped to
-// `Ok(None)`).
-// ---------------------------------------------------------------------------
+#[cfg(feature = "encode")]
+fn encode_error(error: wire::PreSerializeError) -> ProtoError {
+	std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()).into()
+}
 
-type ParseResult<'a, T> = IResult<&'a [u8], T, ParseError>;
+type ParseResult<T> = Result<(usize, T), ParseError>;
 
-pub(crate) fn parse_header(input: &[u8]) -> ParseResult<'_, Header> {
-	let (input, version) = nom_u8(input)?;
-	let (input, cmd_byte) = nom_u8(input)?;
-
-	if version != VER {
-		return Err(nom::Err::Error(ParseError::VersionMismatch {
+pub(crate) fn parse_header(input: &[u8]) -> ParseResult<Header> {
+	let (n, header) = wire::parse_header(input)?;
+	if header.version != VER {
+		return Err(ParseError::VersionMismatch {
 			expect: VER,
-			current: version,
-		}));
+			current: header.version,
+		});
 	}
-	let cmd = CmdType::from(cmd_byte);
-	if let CmdType::Other(value) = cmd {
-		return Err(nom::Err::Error(ParseError::UnknownCommandType { value }));
+	let command = CmdType::from(header.command);
+	if let CmdType::Other(value) = command {
+		return Err(ParseError::UnknownCommandType { value });
 	}
-	Ok((input, Header::new(cmd)))
+	Ok((n, Header::new(command)))
 }
 
-pub(crate) fn parse_command_body(cmd_type: CmdType, input: &[u8]) -> ParseResult<'_, Command> {
-	match cmd_type {
-		CmdType::Auth => {
-			let (input, uuid_bytes) = take(16usize).parse(input)?;
-			let (input, token_bytes) = take(32usize).parse(input)?;
-			let mut uuid_arr = [0u8; 16];
-			uuid_arr.copy_from_slice(uuid_bytes);
-			let mut token = [0u8; 32];
-			token.copy_from_slice(token_bytes);
-			Ok((
-				input,
-				Command::Auth {
-					uuid: uuid::Uuid::from_bytes(uuid_arr),
-					token,
-				},
-			))
-		}
-		CmdType::Connect => Ok((input, Command::Connect)),
-		CmdType::Packet => {
-			let (input, assoc_id) = nom_u16(Endianness::Big).parse(input)?;
-			let (input, pkt_id) = nom_u16(Endianness::Big).parse(input)?;
-			let (input, frag_total) = nom_u8(input)?;
-			let (input, frag_id) = nom_u8(input)?;
-			let (input, size) = nom_u16(Endianness::Big).parse(input)?;
-			Ok((
-				input,
-				Command::Packet {
-					assoc_id,
-					pkt_id,
-					frag_total,
-					frag_id,
-					size,
-				},
-			))
-		}
-		CmdType::Dissociate => {
-			let (input, assoc_id) = nom_u16(Endianness::Big).parse(input)?;
-			Ok((input, Command::Dissociate { assoc_id }))
-		}
-		CmdType::Heartbeat => Ok((input, Command::Heartbeat)),
-		CmdType::Other(value) => Err(nom::Err::Error(ParseError::UnknownCommandType { value })),
-	}
+fn octets<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ParseError> {
+	bytes.try_into().map_err(|_| ParseError::Verify)
 }
 
-pub(crate) fn parse_address(input: &[u8]) -> ParseResult<'_, Address> {
-	let (input, addr_byte) = nom_u8(input)?;
-	let addr_type = AddressType::from(addr_byte);
+fn parse_command_body(cmd_type: CmdType, input: &[u8]) -> ParseResult<Command> {
+	let (n, body) = wire::parse_command(cmd_type.wire_tag()?, input)?;
+	let cmd = match body {
+		wire::CommandBody::Auth(auth) => Command::Auth {
+			uuid: uuid::Uuid::from_bytes(octets(auth.uuid)?),
+			token: octets(auth.token)?,
+		},
+		wire::CommandBody::Connect(()) => Command::Connect,
+		wire::CommandBody::Packet(packet) => Command::Packet {
+			assoc_id: packet.assoc_id,
+			pkt_id: packet.pkt_id,
+			frag_total: packet.frag_total,
+			frag_id: packet.frag_id,
+			size: packet.size,
+		},
+		wire::CommandBody::Dissociate(assoc_id) => Command::Dissociate { assoc_id },
+		wire::CommandBody::Heartbeat(()) => Command::Heartbeat,
+	};
+	Ok((n, cmd))
+}
 
-	match addr_type {
-		AddressType::None => Ok((input, Address::None)),
-		AddressType::IPv4 => {
-			let (input, octets) = take(4usize).parse(input)?;
-			let (input, port) = nom_u16(Endianness::Big).parse(input)?;
-			let ip = std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
-			Ok((input, Address::IPv4(ip, port)))
+fn parse_address(input: &[u8]) -> ParseResult<Address> {
+	let (n, address) = wire::parse_address(input).map_err(|err| {
+		if let Some(&tag) = input.first()
+			&& let AddressType::Other(value) = AddressType::from(tag)
+		{
+			return ParseError::UnknownAddressType { value };
 		}
-		AddressType::IPv6 => {
-			let (input, octets) = take(16usize).parse(input)?;
-			let (input, port) = nom_u16(Endianness::Big).parse(input)?;
-			let mut arr = [0u8; 16];
-			arr.copy_from_slice(octets);
-			let ip = std::net::Ipv6Addr::from(arr);
-			Ok((input, Address::IPv6(ip, port)))
-		}
-		AddressType::Domain => {
-			let (input, domain_len) = nom_u8(input)?;
-			let (input, domain_bytes) = take(domain_len as usize).parse(input)?;
-			let (input, port) = nom_u16(Endianness::Big).parse(input)?;
-			let s = String::from_utf8(domain_bytes.to_vec()).map_err(|e| {
-				nom::Err::Error(ParseError::FailParseDomain {
-					raw: hex_encode(domain_bytes),
-					source: e.utf8_error(),
-				})
+		err.into()
+	})?;
+	let addr = match address.body {
+		wire::AddressBody::None(()) => Address::None,
+		wire::AddressBody::Ipv4(ip) => Address::IPv4(std::net::Ipv4Addr::from(octets::<4>(ip.octets)?), ip.port),
+		wire::AddressBody::Ipv6(ip) => Address::IPv6(std::net::Ipv6Addr::from(octets::<16>(ip.octets)?), ip.port),
+		wire::AddressBody::Domain(domain) => {
+			let name = std::str::from_utf8(domain.name).map_err(|source| ParseError::FailParseDomain {
+				raw: hex_encode(domain.name),
+				source,
 			})?;
-			Ok((input, Address::Domain(s, port)))
+			Address::Domain(name.to_owned(), domain.port)
 		}
-		AddressType::Other(value) => Err(nom::Err::Error(ParseError::UnknownAddressType { value })),
-	}
+	};
+	Ok((n, addr))
 }
 
 /// Hex dump for [`ParseError::FailParseDomain`]'s `raw` field.
@@ -165,42 +119,46 @@ fn hex_encode(bytes: &[u8]) -> String {
 	out
 }
 
-// ---------------------------------------------------------------------------
-// Thin wrapper: given a contiguous `Buf`, run a nom parser and advance the
-// buffer.  All production callers use contiguous buffers (`Bytes`, `BytesMut`,
-// `&[u8]`) so `buf.chunk()` returns the full remaining data.
-// ---------------------------------------------------------------------------
-
-fn nom_parse<T>(buf: &mut impl Buf, context: &str, parser: impl Fn(&[u8]) -> ParseResult<'_, T>) -> Result<T, Error> {
-	let chunk = buf.chunk();
-	match parser(chunk) {
-		Ok((remaining, value)) => {
-			let consumed = chunk.len() - remaining.len();
-			buf.advance(consumed);
-			Ok(value)
+// All production callers provide a contiguous chunk (Bytes, BytesMut or &[u8]).
+fn decode_from_buf<T>(buf: &mut impl Buf, parser: impl FnOnce(&[u8]) -> ParseResult<T>) -> Result<Option<T>, ParseError> {
+	match parser(buf.chunk()) {
+		Ok((n, value)) => {
+			buf.advance(n);
+			Ok(Some(value))
 		}
-		Err(nom::Err::Incomplete(_)) => Err(eyre!("Incomplete data in {}", context)),
-		Err(nom::Err::Error(err) | nom::Err::Failure(err)) => Err(eyre!("Malformed data in {context}: {err}")),
+		Err(ParseError::Incomplete) => Ok(None),
+		Err(err) => Err(err),
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Free helper decoders — the production hot path.
-// ---------------------------------------------------------------------------
+fn decode_complete<T>(buf: &mut impl Buf, context: &str, parser: impl FnOnce(&[u8]) -> ParseResult<T>) -> Result<T, Error> {
+	decode_from_buf(buf, parser)
+		.map_err(|err| eyre!("Malformed data in {context}: {err}"))?
+		.ok_or_else(|| eyre!("Incomplete data in {context}"))
+}
 
 /// Decode a TUIC header from the buffer.
 pub fn decode_header(buf: &mut impl Buf, context: &str) -> Result<Header, Error> {
-	nom_parse(buf, context, parse_header)
+	decode_complete(buf, context, parse_header)
 }
 
 /// Decode a TUIC command body from the buffer, given the command type.
 pub fn decode_command(cmd_type: CmdType, buf: &mut impl Buf, context: &str) -> Result<Command, Error> {
-	nom_parse(buf, context, |input| parse_command_body(cmd_type, input))
+	decode_complete(buf, context, |input| parse_command_body(cmd_type, input))
 }
 
 /// Decode a TUIC address from the buffer.
 pub fn decode_address(buf: &mut impl Buf, context: &str) -> Result<Address, Error> {
-	nom_parse(buf, context, parse_address)
+	decode_complete(buf, context, parse_address)
+}
+
+/// Split the declared UDP payload from an already buffered fragment without
+/// copying.
+#[cfg(any(feature = "client", feature = "server"))]
+pub(crate) fn decode_payload(size: u16, buf: &mut bytes::Bytes) -> Result<bytes::Bytes, Error> {
+	let (n, _) =
+		wire::parse_payload(size, buf).map_err(|_| eyre!("datagram payload truncated: need {size}, have {}", buf.len()))?;
+	Ok(buf.split_to(n))
 }
 
 /// Helper function to convert Address to TargetAddr
@@ -275,6 +233,19 @@ mod tests {
 	use bytes::{Buf, Bytes};
 
 	use super::*;
+
+	#[cfg(any(feature = "server", feature = "client"))]
+	#[test]
+	fn payload_consumes_only_its_declared_size() {
+		let mut buf = Bytes::from_static(b"abcNEXT");
+		let ptr = buf.as_ptr();
+		assert!(decode_payload(8, &mut buf).is_err());
+		assert!(decode_payload(0, &mut buf).unwrap().is_empty());
+		let payload = decode_payload(3, &mut buf).unwrap();
+		assert_eq!(&payload[..], b"abc");
+		assert_eq!(payload.as_ptr(), ptr);
+		assert_eq!(&buf[..], b"NEXT");
+	}
 
 	/// Build a SOCKS-style address frame for tests.
 	fn ipv4_addr_frame() -> Vec<u8> {

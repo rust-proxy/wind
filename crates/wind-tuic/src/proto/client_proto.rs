@@ -18,26 +18,17 @@ use crate::{
 	proto::{Address, AddressCodec, CmdCodec, CmdType, Command, Header, HeaderCodec},
 };
 
-/// Refuse a payload that does not fit the `u16` `size` field of a TUIC
-/// `Packet` command.
-///
-/// Every `Packet` send path shares this check: the frame carries `size` as a
-/// `u16` while the payload bytes that follow it are length-delimited by the
-/// stream or datagram, so a larger payload would be *silently* truncated in
-/// `size` and the receiver would account for fewer bytes than the frame
-/// actually carried.
-pub(crate) fn check_packet_payload_size(payload_len: usize) -> Result<(), Error> {
-	// Both send paths report the same field name, so the error does not depend
-	// on which route built the frame.
-	if payload_len > u16::MAX as usize {
-		return Err(crate::proto::NumericOverflowSnafu {
+/// Size of an outgoing TUIC fragment. Its wire payload is the original byte
+/// slice.
+pub(crate) fn packet_payload_size(payload: &[u8]) -> Result<u16, Error> {
+	wind_tuic_wire::payload_size(payload).ok_or_else(|| {
+		crate::proto::NumericOverflowSnafu {
 			field: "UDP payload size",
-			num: payload_len.to_string(),
+			num: payload.len().to_string(),
 		}
 		.build()
-		.into());
-	}
-	Ok(())
+		.into()
+	})
 }
 
 /// Encode a single command (+ optional address) and ship it on a fresh
@@ -155,7 +146,7 @@ impl<C: QuicConnection> ClientProtoExt for C {
 		// payload that follows (`UdpStream::send_packet` applies the same guard
 		// for its own callers; this trait method is public and can be reached
 		// directly).
-		check_packet_payload_size(payload.len())?;
+		let size = packet_payload_size(&payload)?;
 		// Pre-size for header (2) + Packet command (8) + address + payload so
 		// the datagram branch ships a single `Bytes` without a second
 		// allocation.
@@ -173,7 +164,7 @@ impl<C: QuicConnection> ClientProtoExt for C {
 				pkt_id,
 				frag_total: 1,
 				frag_id: 0,
-				size: payload.len() as u16,
+				size,
 			},
 			&mut buf,
 		)?;

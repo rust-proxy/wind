@@ -2,7 +2,6 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use bytes::Buf;
 use moka::future::Cache;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
@@ -15,7 +14,7 @@ use crate::proto::{ClientProtoExt, UdpStream as TuicUdpStream};
 
 /// Upper bound on a single TUIC UDP command frame read from a uni stream:
 /// header (2) + command (8) + longest address (259) + max payload (`u16`).
-const MAX_PACKET_FRAME: usize = 10 + 259 + u16::MAX as usize;
+const MAX_PACKET_FRAME: usize = 2 + wind_tuic_wire::PACKET_LEN + wind_tuic_wire::MAX_ADDRESS_LEN + u16::MAX as usize;
 
 #[derive(Debug, PartialEq, Eq)]
 enum SessionEnd {
@@ -226,18 +225,13 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 		}
 	};
 
-	// `size` is attacker-controlled; `copy_to_bytes` panics when
-	// `size > buf.remaining()`, so validate before slicing.
-	let size = size as usize;
-	if buf.remaining() < size {
-		warn!(
-			target: "tuic_out",
-			"Packet command claims {size} bytes of payload but only {} remain — dropping",
-			buf.remaining()
-		);
-		return;
-	}
-	let payload = buf.copy_to_bytes(size);
+	let payload = match crate::proto::decode_payload(size, &mut buf) {
+		Ok(payload) => payload,
+		Err(err) => {
+			warn!(target: "tuic_out", "Failed to decode UDP payload: {err}");
+			return;
+		}
+	};
 
 	let (target, has_address) = match crate::proto::address_to_target(addr) {
 		Ok(t) => (t, true),

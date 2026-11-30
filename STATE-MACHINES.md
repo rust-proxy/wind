@@ -1,6 +1,6 @@
 # Wind runtime state machines
 
-This index covers the 13 crates in the Cargo workspace. Each row identifies the component that owns a transition. On a single connection, sending, receiving, and authentication can progress independently. To trace a stalled connection, identify which event the caller is waiting for and which component should produce it.
+This index covers the runtime state machines in the Cargo workspace. Each row identifies the component that owns a transition. On a single connection, sending, receiving, and authentication can progress independently. To trace a stalled connection, identify which event the caller is waiting for and which component should produce it.
 
 ## Connections and streams
 

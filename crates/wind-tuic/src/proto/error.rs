@@ -46,18 +46,11 @@ pub enum ProtoError {
 	},
 }
 
-/// Structured failure of the nom parsers in this module.
-///
-/// The parsers used to report every failure as `ErrorKind::Verify`, so the
-/// `Decoder` impls collapsed a version mismatch, an unknown command type, an
-/// unknown address type and a non-UTF-8 domain into the generic
-/// [`BytesRemaining`](ProtoError::BytesRemaining) error — the specific signal
-/// was lost, and the matching [`ProtoError`] variants had no construction
-/// point at all. Naming the failure here keeps both paths informative:
-/// `From<ParseError> for ProtoError` feeds the codecs and the `Display` impl
-/// feeds the `eyre`-based free helpers.
+/// Wire errors shared by the streaming codecs and the contiguous-buffer
+/// helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParseError {
+	Incomplete,
 	VersionMismatch {
 		expect: u8,
 		current: u8,
@@ -72,17 +65,16 @@ pub(crate) enum ParseError {
 		raw: String,
 		source: Utf8Error,
 	},
-	/// Any other structural failure reported by a nom combinator.
+	/// A wire value did not satisfy its format.
 	Verify,
 }
 
-impl nom::error::ParseError<&[u8]> for ParseError {
-	fn from_error_kind(_input: &[u8], _kind: nom::error::ErrorKind) -> Self {
-		Self::Verify
-	}
-
-	fn append(_input: &[u8], _kind: nom::error::ErrorKind, other: Self) -> Self {
-		other
+impl From<wind_tuic_wire::ParseError> for ParseError {
+	fn from(error: wind_tuic_wire::ParseError) -> Self {
+		match error.kind {
+			wind_tuic_wire::ParseErrorKind::UnexpectedEof => Self::Incomplete,
+			_ => Self::Verify,
+		}
 	}
 }
 
@@ -95,6 +87,7 @@ impl std::fmt::Display for ParseError {
 			Self::UnknownCommandType { value } => write!(f, "Unknown command type {value}"),
 			Self::UnknownAddressType { value } => write!(f, "Unable to decode address due to type {value}"),
 			Self::FailParseDomain { raw, .. } => write!(f, "Unable to decode domain {raw} as UTF-8"),
+			Self::Incomplete => write!(f, "Incomplete input"),
 			Self::Verify => write!(f, "Malformed input"),
 		}
 	}
@@ -112,7 +105,7 @@ impl From<ParseError> for ProtoError {
 			// A structural failure with no more specific name keeps the
 			// historic "caller should yield" signal that `decode_eof` also
 			// produces.
-			ParseError::Verify => BytesRemainingSnafu.build(),
+			ParseError::Incomplete | ParseError::Verify => BytesRemainingSnafu.build(),
 		}
 	}
 }

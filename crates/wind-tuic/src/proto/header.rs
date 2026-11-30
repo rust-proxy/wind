@@ -1,9 +1,8 @@
-use bytes::{Buf, BufMut};
 use num_enum::{FromPrimitive, IntoPrimitive};
-use tokio_util::codec::{Decoder, Encoder};
+use wind_tuic_wire as wire;
 
 use super::Command;
-use crate::proto::{BytesRemainingSnafu, VER};
+use crate::proto::VER;
 
 #[derive(Debug, Clone, Copy)]
 pub struct HeaderCodec;
@@ -17,13 +16,26 @@ pub struct Header {
 #[derive(IntoPrimitive, FromPrimitive, Copy, Clone, Debug, PartialEq)]
 #[repr(u8)]
 pub enum CmdType {
-	Auth = 0,
-	Connect = 1,
-	Packet = 2,
-	Dissociate = 3,
-	Heartbeat = 4,
+	Auth = wire::CommandTag::Auth as u8,
+	Connect = wire::CommandTag::Connect as u8,
+	Packet = wire::CommandTag::Packet as u8,
+	Dissociate = wire::CommandTag::Dissociate as u8,
+	Heartbeat = wire::CommandTag::Heartbeat as u8,
 	#[num_enum(catch_all)]
 	Other(u8),
+}
+
+impl CmdType {
+	pub(super) fn wire_tag(self) -> Result<wire::CommandTag, super::ParseError> {
+		Ok(match self {
+			Self::Auth => wire::CommandTag::Auth,
+			Self::Connect => wire::CommandTag::Connect,
+			Self::Packet => wire::CommandTag::Packet,
+			Self::Dissociate => wire::CommandTag::Dissociate,
+			Self::Heartbeat => wire::CommandTag::Heartbeat,
+			Self::Other(value) => return Err(super::ParseError::UnknownCommandType { value }),
+		})
+	}
 }
 
 impl Header {
@@ -33,39 +45,31 @@ impl Header {
 }
 
 #[cfg(feature = "decode")]
-impl Decoder for HeaderCodec {
+impl tokio_util::codec::Decoder for HeaderCodec {
 	type Error = crate::proto::ProtoError;
 	type Item = Header;
 
 	fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-		let input: &[u8] = &src[..];
-		match super::parse_header(input) {
-			Ok((remaining, header)) => {
-				let consumed = input.len() - remaining.len();
-				src.advance(consumed);
-				Ok(Some(header))
-			}
-			Err(nom::Err::Incomplete(_)) => Ok(None),
-			Err(nom::Err::Error(err) | nom::Err::Failure(err)) => Err(err.into()),
-		}
+		super::decode_from_buf(src, super::parse_header).map_err(Into::into)
 	}
 
 	fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
 		match self.decode(buf) {
-			Ok(None) => BytesRemainingSnafu.fail(),
+			Ok(None) => super::BytesRemainingSnafu.fail(),
 			v => v,
 		}
 	}
 }
 
 #[cfg(feature = "encode")]
-impl Encoder<Header> for HeaderCodec {
+impl tokio_util::codec::Encoder<Header> for HeaderCodec {
 	type Error = crate::proto::ProtoError;
 
 	fn encode(&mut self, item: Header, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
-		dst.reserve(2);
-		dst.put_u8(item.version);
-		dst.put_u8(item.command.into());
+		dst.extend_from_slice(&wire::encode_header(&wire::Header {
+			version: item.version,
+			command: item.command.into(),
+		}));
 		Ok(())
 	}
 }

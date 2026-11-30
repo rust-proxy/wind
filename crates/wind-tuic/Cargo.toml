@@ -64,7 +64,7 @@ wind-core = { path = "../wind-core", features = ["quic"] }
 wind-quic = { path = "../wind-quic", default-features = false }
 
 # Wire codecs (formerly in tuic-core)
-nom = "8"
+wind-tuic-wire = { path = "wire" }
 num_enum = "0.7"
 snafu = "0.9"
 

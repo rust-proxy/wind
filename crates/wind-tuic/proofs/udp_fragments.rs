@@ -1,4 +1,4 @@
-//! Run from the Wind root with Verus 0.2026.11.29.f823b28.
+//! Run from the Wind root with the Verus version in the Verus CI workflow.
 //!
 //! ```sh
 //! verus --crate-type lib --no-cheating crates/wind-tuic/proofs/udp_fragments.rs
