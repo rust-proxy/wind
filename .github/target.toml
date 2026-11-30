@@ -138,6 +138,8 @@ skip-test = true
 os = "macos-15-intel"
 target = "x86_64-apple-darwin"
 release-name = "x86_64-darwin"
+# Apple builds link Cronet statically. Fetch the checksum-pinned archive in CI.
+extra-args = "--features wind/naive-download"
 
 mold = true
 
@@ -146,4 +148,5 @@ mold = true
 os = "macos-latest"
 target = "aarch64-apple-darwin"
 release-name = "aarch64-darwin"
+extra-args = "--features wind/naive-download"
 
