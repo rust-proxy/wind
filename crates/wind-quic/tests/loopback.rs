@@ -673,39 +673,37 @@ async fn read_datagrams_during_flood(
 	const BATCH: usize = 512;
 	const MAX_BATCHES: usize = 64;
 
-	let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-	let reader = async {
-		let _ = stop_rx.await;
-		let mut received = 0usize;
-		while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(100), client.read_datagram()).await {
-			received += 1;
+	let mut sent = 0;
+	for _ in 0..MAX_BATCHES {
+		for _ in 0..BATCH {
+			server
+				.send_datagram(Bytes::from_static(b"flood"))
+				.expect("send datagram during flood");
 		}
-		received
-	};
-
-	let flood = async {
-		let mut sent = 0usize;
-		let mut dropped_at_stop = 0u64;
-		for _ in 0..MAX_BATCHES {
-			for _ in 0..BATCH {
-				server
-					.send_datagram(Bytes::from_static(b"flood"))
-					.expect("send datagram during flood");
-			}
-			sent += BATCH;
-			// Let the peer's worker move the batch into its receive queue;
-			// whether that queue is bounded is the subject of the test.
-			tokio::time::sleep(Duration::from_millis(2)).await;
-			dropped_at_stop = client.dropped_datagrams();
-			if dropped_at_stop > 0 {
-				break;
-			}
+		sent += BATCH;
+		tokio::time::sleep(Duration::from_millis(2)).await;
+		if client.dropped_datagrams() > 0 {
+			break;
 		}
-		let _ = stop_tx.send(());
-		(sent, dropped_at_stop)
-	};
+	}
 
-	let (received, (sent, dropped_at_stop)) = tokio::join!(reader, flood);
+	// Queuing the last batch does not mean the peer has processed it yet.
+	// Keep the reader paused while the remaining datagrams are in flight.
+	let dropped_at_stop = tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			let drops = client.dropped_datagrams();
+			if drops > 0 {
+				break drops;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap_or(0);
+	let mut received = 0;
+	while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(100), client.read_datagram()).await {
+		received += 1;
+	}
 	(received, sent, client.dropped_datagrams(), dropped_at_stop)
 }
 
