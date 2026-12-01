@@ -149,7 +149,7 @@ fn build_geoip(list: &GeoIpList) -> Result<GeoIpIndex, GeoDataError> {
 	// name.
 	for (name, v4) in v4_by_country {
 		let v6 = v6_by_country.remove(&name).unwrap_or_default();
-		let v4 = merge_ranges_v4(v4);
+		let v4 = crate::ranges::merge_ranges_v4(v4);
 		let v6 = merge_ranges_v6(v6);
 
 		let v4_start = checked_index(v4_ranges.len(), "geoip v4 ranges")?;
@@ -196,22 +196,6 @@ fn v6_range(addr: u128, prefix: u8) -> (u128, u128) {
 	(start, start | !mask)
 }
 
-/// Sort and merge overlapping/adjacent ranges so the result is disjoint.
-fn merge_ranges_v4(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-	ranges.sort_unstable();
-	let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-	for (start, end) in ranges {
-		match merged.last_mut() {
-			Some(last) if start <= last.1.saturating_add(1) => {
-				if end > last.1 {
-					last.1 = end;
-				}
-			}
-			_ => merged.push((start, end)),
-		}
-	}
-	merged
-}
 
 /// Sort and merge overlapping/adjacent ranges so the result is disjoint.
 fn merge_ranges_v6(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {

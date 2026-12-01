@@ -6,7 +6,14 @@ edition.workspace = true
 description = "GeoSite/GeoIP data loader with rkyv zero-copy mmap support"
 license = "MIT OR Apache-2.0"
 
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
 [dependencies]
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 geosite-rs = "0.1.6"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 memmap2 = "0.9"

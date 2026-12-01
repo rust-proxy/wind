@@ -14,10 +14,15 @@ An empty UDP payload uses one datagram if its addressed header fits. A nonempty 
 in the first fragment and can span at most 255 datagrams.
 For one live reassembly group, receiving every fragment of the same plan in any order recovers its original
 payload and destination, including when continuation fragments or duplicates arrive before fragment zero.
+
+## Formal verification
+
+The GeoIP snapshot builder verifies that merging IPv4 ranges preserves membership and yields sorted,
+disjoint closed intervals with adjacent ranges coalesced.
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh
-cargo +1.100.0 verus verify --locked -p wind-tuic --no-default-features --fwd-verus-args-to roots -- --no-cheating
+cargo +1.100.0 verus verify --locked -p wind-tuic -p wind-geodata --no-default-features --fwd-verus-args-to roots -- --no-cheating
 ```
 
 CI runs this command for x86_64 and i686 Linux.

@@ -12,6 +12,7 @@ use crate::{builder::build_snapshot, snapshot::ArchivedGeoDataSnapshot};
 pub mod builder;
 mod error;
 mod query;
+mod ranges;
 pub mod snapshot;
 
 pub use error::GeoDataError;
