@@ -42,9 +42,11 @@
 //!   safe) and Pass 2 (port verdict maps over disjoint keys). IP/domain verdict
 //!   maps and the optional non-adjacent hoisting (spec §7.6) are future work.
 
+mod bucket;
 mod embed;
 mod engine;
 mod eval;
+mod matches;
 mod model;
 mod optimize;
 mod port_map;

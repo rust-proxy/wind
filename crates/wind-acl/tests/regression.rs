@@ -132,13 +132,9 @@ fn embedding_and_optimization_match_legacy_engine() {
 fn optimizer_builds_sets_and_a_port_map() {
 	let optimized = compile(Ruleset::from_rules(parse(CONFIG), DEFAULT_OUTBOUND));
 
-	// Pass 1 produced at least the three same-verdict buckets:
-	// {domains proxy}, {domains reject}, {dst ips direct}.
-	assert!(
-		optimized.sets.len() >= 3,
-		"expected >=3 named sets, got {}",
-		optimized.sets.len()
-	);
+	// The proxy domains and direct IPs form typed runs. The wildcard following
+	// the single reject keyword is a Predicate, so each keeps its position.
+	assert_eq!(optimized.sets.len(), 2);
 
 	// Pass 2 produced exactly one port verdict map (ports 80/443/22, all
 	// different verdicts, disjoint keys).
@@ -576,6 +572,88 @@ MATCH,proxy
 		Decision::Forward("direct".into()),
 		"a mapped 192.168/16 destination must hit the direct rule"
 	);
+}
+
+#[test]
+fn buckets_preserve_observable_predicate_order() {
+	use std::cell::Cell;
+
+	let mut original = Ruleset::from_rules(
+		parse("DOMAIN,a.example,proxy\nDOMAIN,b.example,proxy\nGEOIP,CN,proxy\nMATCH,direct"),
+		DEFAULT_OUTBOUND,
+	);
+	// A predicate can also be nested inside an expression supplied by the IR
+	// API.
+	let predicate = original.chains[0].rules[2].matches.clone();
+	original.chains[0].rules[2].matches = Match::All(vec![Match::Always, predicate]);
+	let optimized = compile(original.clone());
+	assert_eq!(optimized.sets.len(), 1);
+
+	for ruleset in [&original, &optimized] {
+		let calls = Cell::new(0);
+		let lookup = |_: &str, _: IpAddr| {
+			calls.set(calls.get() + 1);
+			calls.get() == 1
+		};
+		for (domain, outbound, count) in [("B.example", "proxy", 0), ("other", "proxy", 1), ("other", "direct", 2)] {
+			let ctx = MatchContext {
+				domain: Some(domain),
+				dst_ip: Some("192.0.2.1".parse().unwrap()),
+				geoip_lookup: Some(&lookup),
+				..Default::default()
+			};
+			assert_eq!(norm_action(&ruleset.route(&ctx)), Decision::Forward(outbound.into()));
+			assert_eq!(calls.get(), count);
+		}
+	}
+}
+
+#[test]
+fn mixed_buckets_preserve_sides_domains_and_existing_set_ids() {
+	let mut original = Ruleset::from_rules(
+		parse(
+			"DOMAIN,a.test,hit\nDOMAIN-SUFFIX,b.test,hit\nDOMAIN-KEYWORD,needle,hit\nSRC-IP-CIDR,10.0.0.0/8,hit\nIP-CIDR,192.\
+			 0.2.0/24,hit\nSRC-PORT,11,hit\nDST-PORT,22,hit\nMATCH,default",
+		),
+		DEFAULT_OUTBOUND,
+	);
+	original.sets.push(NamedSet {
+		data: SetData::Ports(vec![80..=80]),
+	});
+	original.chains[0].rules.insert(
+		0,
+		rule(Match::InSet { side: Side::Dst, set: 0 }, Verdict::Forward("original".into())),
+	);
+	let optimized = compile(original.clone());
+	assert_eq!(optimized.sets.len(), 6);
+	let mapped_src = "::ffff:10.2.3.4".parse().unwrap();
+	let mapped_dst = "::ffff:192.0.2.15".parse().unwrap();
+	for (domain, src_ip, dst_ip, src_port, dst_port, expected) in [
+		(Some("A.TEST"), None, None, None, None, "hit"),
+		(Some("x.B.test"), None, None, None, None, "hit"),
+		(Some("ab.test"), None, None, None, None, "default"),
+		(Some("myNEEDLE.test"), None, None, None, None, "hit"),
+		(None, Some(mapped_src), None, None, None, "hit"),
+		(None, None, Some(mapped_dst), None, None, "hit"),
+		(None, Some(mapped_dst), Some(mapped_src), None, None, "default"),
+		(None, None, None, Some(11), None, "hit"),
+		(None, None, None, None, Some(22), "hit"),
+		(None, None, None, Some(22), Some(11), "default"),
+		(Some("A.TEST"), None, None, None, Some(80), "original"),
+		(None, None, None, None, None, "default"),
+	] {
+		let ctx = MatchContext {
+			domain,
+			src_ip,
+			dst_ip,
+			src_port,
+			dst_port,
+			..Default::default()
+		};
+		for rs in [&original, &optimized] {
+			assert_eq!(norm_action(&rs.route(&ctx)), Decision::Forward(expected.into()), "{ctx:?}");
+		}
+	}
 }
 
 // -- small helpers for the hand-built chain tests --

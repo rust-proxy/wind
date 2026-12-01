@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use wind_core::RouteAction;
 use wind_rule::{MatchContext, net_contains_ip};
 
-use crate::model::{DomainSet, MapField, Match, Ruleset, SetData, Side, Verdict};
+use crate::model::{MapField, Match, Ruleset, Side, Verdict};
 
 /// Guard against malformed `Jump`/`Goto` cycles.
 const MAX_CHAIN_DEPTH: usize = 64;
@@ -126,32 +126,16 @@ impl Ruleset {
 	}
 
 	fn match_expr(&self, m: &Match, ctx: &MatchContext) -> bool {
-		match m {
-			Match::All(subs) => subs.iter().all(|s| self.match_expr(s, ctx)),
-			Match::Any(subs) => subs.iter().any(|s| self.match_expr(s, ctx)),
-			Match::Not(inner) => !self.match_expr(inner, ctx),
-			Match::Always => true,
-
-			// `net_contains_ip` (not a bare `IpNet::contains`) so a mapped-v4
-			// destination is judged by the IPv4 CIDR it embeds, exactly as
-			// `Rule::matches` does for the `Predicate` escape hatch.
-			Match::Ip { side, net } => side_ip(ctx, *side).is_some_and(|ip| net_contains_ip(net, ip)),
-			Match::Port { side, range } => crate::port_map::port_hit(range, side_port(ctx, *side)),
-			Match::Proto(n) => ctx.network.is_some_and(|nn| nn == *n),
-			Match::Domain(test) => ctx.domain.is_some_and(|d| domain_test_matches(test, d)),
-
-			Match::InSet { side, set } => self.set_contains(*set, *side, ctx),
-
-			Match::Predicate(rule) => rule.matches(ctx),
-		}
-	}
-
-	fn set_contains(&self, set: usize, side: Side, ctx: &MatchContext) -> bool {
-		match &self.sets[set].data {
-			SetData::Domains(ds) => ctx.domain.is_some_and(|d| domain_set_contains(ds, d)),
-			SetData::Ips(nets) => side_ip(ctx, side).is_some_and(|ip| nets.iter().any(|n| net_contains_ip(n, ip))),
-			SetData::Ports(ranges) => side_port(ctx, side).is_some_and(|p| ranges.iter().any(|r| r.contains(&p))),
-		}
+		use crate::matches::Leaf;
+		crate::matches::evaluate(m, &self.sets, &|leaf| match leaf {
+			Leaf::Exact(d) => ctx.domain.is_some_and(|host| host.eq_ignore_ascii_case(d)),
+			Leaf::Suffix(s) => ctx.domain.is_some_and(|host| ascii_ci_ends_with_dot_or_eq(host, s)),
+			Leaf::Keyword(k) => ctx.domain.is_some_and(|host| ascii_ci_contains(host, k)),
+			Leaf::Ip(side, net) => side_ip(ctx, side).is_some_and(|ip| net_contains_ip(net, ip)),
+			Leaf::Port(side, range) => crate::port_map::port_hit(range, side_port(ctx, side)),
+			Leaf::Proto(n) => ctx.network.is_some_and(|nn| nn == n),
+			Leaf::Predicate(rule) => rule.matches(ctx),
+		})
 	}
 }
 
@@ -167,24 +151,6 @@ fn side_port(ctx: &MatchContext, side: Side) -> Option<u16> {
 		Side::Dst => ctx.dst_port,
 		Side::Src => ctx.src_port,
 	}
-}
-
-/// Whether a single [`DomainTest`] matches a host. The exact, allocation-free
-/// algorithms are copied verbatim from `wind_rule` so a typed domain leaf
-/// evaluates identically to the legacy `Rule::matches`.
-fn domain_test_matches(test: &crate::model::DomainTest, host: &str) -> bool {
-	use crate::model::DomainTest::*;
-	match test {
-		Exact(d) => host.eq_ignore_ascii_case(d),
-		Suffix(s) => ascii_ci_ends_with_dot_or_eq(host, s),
-		Keyword(k) => ascii_ci_contains(host, k),
-	}
-}
-
-fn domain_set_contains(ds: &DomainSet, host: &str) -> bool {
-	ds.exact.iter().any(|d| host.eq_ignore_ascii_case(d))
-		|| ds.suffix.iter().any(|s| ascii_ci_ends_with_dot_or_eq(host, s))
-		|| ds.keyword.iter().any(|k| ascii_ci_contains(host, k))
 }
 
 /// `host == suffix` OR `host` ends with `.{suffix}`, ASCII-case-insensitive.

@@ -116,11 +116,13 @@ pub enum Verdict {
 
 /// A named, typed, unordered lookup set.
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub struct NamedSet {
 	pub data: SetData,
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub enum SetData {
 	Domains(DomainSet),
 	Ips(Vec<IpNet>),
@@ -130,6 +132,7 @@ pub enum SetData {
 /// Domain set with the three match-kind buckets. Membership = match in any
 /// bucket. A connection's domain is tested against all three.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub struct DomainSet {
 	pub exact: Vec<String>,
 	pub suffix: Vec<String>,

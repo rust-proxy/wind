@@ -3,10 +3,9 @@
 //! The ordered rule list is ground truth; sets and verdict maps are unordered
 //! and are only introduced when provably order-invariant:
 //!
-//! * **Pass 1** — a contiguous run of rules with identical `(stmts, verdict)`
-//!   is merged into one set-backed rule. Always safe (no overlap analysis
-//!   needed): all members share the verdict, and contiguity means no foreign
-//!   rule is crossed.
+//! * **Pass 1** — a contiguous run of typed domain, IP, or port leaves with
+//!   identical `(stmts, verdict)` becomes one set-backed disjunction. Other
+//!   leaves retain their position and short-circuit order.
 //! * **Pass 2** — a contiguous run of single `Port` leaves on one side with
 //!   *differing* verdicts becomes a verdict map, but only when the port ranges
 //!   are pairwise disjoint (so at most one entry can match and order is
@@ -15,9 +14,7 @@
 //! Anything not provably foldable stays an ordered rule, so the optimizer can
 //! never change routing — at worst it folds less.
 
-use std::ops::RangeInclusive;
-
-use crate::model::{Chain, DomainSet, IrRule, Match, NamedSet, Ruleset, SetData, Side, Verdict, VerdictMap};
+use crate::model::{Chain, IrRule, Match, NamedSet, Ruleset, VerdictMap};
 
 /// Optimize a ruleset's entry chain. Other chains (none in the degenerate
 /// embedding) are passed through unchanged.
@@ -53,9 +50,14 @@ fn optimize_chain(chain: Chain, sets: &mut Vec<NamedSet>, maps: &mut Vec<Verdict
 
 	while i < rules.len() {
 		// Pass 1: longest contiguous run of identical (stmts, verdict).
-		let j = run_end(&rules, i, |a, b| a.stmts == b.stmts && a.verdict == b.verdict);
+		let j = run_end(&rules, i, |a, b| {
+			crate::bucket::bucketable(&a.matches)
+				&& crate::bucket::bucketable(&b.matches)
+				&& a.stmts == b.stmts
+				&& a.verdict == b.verdict
+		});
 		if j - i >= 2 {
-			out.push(bucket_same_verdict(&rules[i..j], sets));
+			out.push(crate::bucket::bucket_same_verdict(&mut rules[i..j], sets));
 			i = j;
 			continue;
 		}
@@ -97,92 +99,4 @@ fn same_port_side_single_leaf(a: &IrRule, b: &IrRule) -> bool {
 		(Match::Port { side: sa, .. }, Match::Port { side: sb, .. }) => crate::port_map::same_side(*sa, *sb),
 		_ => false,
 	}
-}
-
-/// Pass 1: collapse a contiguous, identical-(stmts,verdict) run into one rule
-/// whose match is an `Any` of per-type set memberships plus any
-/// non-set-able leaves kept verbatim.
-fn bucket_same_verdict(run: &[IrRule], sets: &mut Vec<NamedSet>) -> IrRule {
-	let mut domains = DomainSet::default();
-	let mut dst_ips = Vec::new();
-	let mut src_ips = Vec::new();
-	let mut dst_ports: Vec<RangeInclusive<u16>> = Vec::new();
-	let mut src_ports: Vec<RangeInclusive<u16>> = Vec::new();
-	let mut alts: Vec<Match> = Vec::new();
-
-	for r in run {
-		match &r.matches {
-			Match::Domain(test) => push_domain(&mut domains, test),
-			Match::Ip { side: Side::Dst, net } => dst_ips.push(*net),
-			Match::Ip { side: Side::Src, net } => src_ips.push(*net),
-			Match::Port { side: Side::Dst, range } => dst_ports.push(range.clone()),
-			Match::Port { side: Side::Src, range } => src_ports.push(range.clone()),
-			// Proto / Predicate / compound / Always / InSet: not set-able;
-			// keep.
-			other => alts.push(other.clone()),
-		}
-	}
-
-	if !domains.exact.is_empty() || !domains.suffix.is_empty() || !domains.keyword.is_empty() {
-		let id = intern(sets, SetData::Domains(domains));
-		// Domain sets ignore `side`; Dst is conventional.
-		alts.push(Match::InSet {
-			side: Side::Dst,
-			set: id,
-		});
-	}
-	if !dst_ips.is_empty() {
-		let id = intern(sets, SetData::Ips(dst_ips));
-		alts.push(Match::InSet {
-			side: Side::Dst,
-			set: id,
-		});
-	}
-	if !src_ips.is_empty() {
-		let id = intern(sets, SetData::Ips(src_ips));
-		alts.push(Match::InSet {
-			side: Side::Src,
-			set: id,
-		});
-	}
-	if !dst_ports.is_empty() {
-		let id = intern(sets, SetData::Ports(dst_ports));
-		alts.push(Match::InSet {
-			side: Side::Dst,
-			set: id,
-		});
-	}
-	if !src_ports.is_empty() {
-		let id = intern(sets, SetData::Ports(src_ports));
-		alts.push(Match::InSet {
-			side: Side::Src,
-			set: id,
-		});
-	}
-
-	let matches = if alts.len() == 1 {
-		alts.into_iter().next().unwrap()
-	} else {
-		Match::Any(alts)
-	};
-
-	IrRule {
-		matches,
-		stmts: run[0].stmts.clone(),
-		verdict: run[0].verdict.clone(),
-	}
-}
-
-fn push_domain(ds: &mut DomainSet, test: &crate::model::DomainTest) {
-	use crate::model::DomainTest::*;
-	match test {
-		Exact(s) => ds.exact.push(s.clone()),
-		Suffix(s) => ds.suffix.push(s.clone()),
-		Keyword(s) => ds.keyword.push(s.clone()),
-	}
-}
-
-fn intern(sets: &mut Vec<NamedSet>, data: SetData) -> usize {
-	sets.push(NamedSet { data });
-	sets.len() - 1
 }

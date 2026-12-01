@@ -21,6 +21,8 @@ The GeoIP snapshot builder verifies that merging IPv4 or IPv6 ranges preserves m
 disjoint closed intervals with adjacent ranges coalesced. For each validated country slice, binary
 search agrees with scanning its decoded closed intervals. The archive supplies the slice bounds and native-endian endpoints.
 For ACL port verdict maps, the production fold and lookup preserve the matched verdict and fall through on a miss.
+For same-verdict ACL runs, folding typed domain, IP and port leaves into named sets preserves their disjunction.
+The scalar and set evaluators use the same leaf predicates. Opaque predicates retain their short-circuit order.
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh
