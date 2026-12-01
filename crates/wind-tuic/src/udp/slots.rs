@@ -5,6 +5,17 @@ use vstd::prelude::*;
 use super::spec::*;
 use super::{Bytes, BytesMut};
 
+/// A continuation or placeholder cannot overwrite an occupied group's target.
+#[cfg_attr(verus_only, verus_verify)]
+#[cfg_attr(verus_only, verus_spec(
+	ensures *final(stored) == (if id == 0 && !placeholder { incoming } else { *old(stored) }),
+))]
+pub(super) fn update_target<A>(stored: &mut A, id: u8, incoming: A, placeholder: bool) {
+	if id == 0 && !placeholder {
+		*stored = incoming;
+	}
+}
+
 /// Payload state for one live group. The caller validates fragment IDs before
 /// insertion.
 #[cfg_attr(verus_only, verus_verify)]

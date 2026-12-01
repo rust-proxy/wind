@@ -479,6 +479,42 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn planned_wire_fragments_reassemble_in_any_order() {
+		let placeholder = TargetAddr::IPv4(Ipv4Addr::UNSPECIFIED, 0);
+		for target in [TargetAddr::IPv4([192, 0, 2, 1].into(), 53), placeholder.clone()] {
+			let conn = RecordingConn::new(Some(20));
+			let stream = recording_stream(&conn, UdpRelayMode::Native);
+			let payload = b"abcdefghijklmn";
+			stream.send_packet(probe_packet(&target, payload)).await.unwrap();
+			let frames = conn.datagrams();
+			assert_eq!(frames.len(), 3);
+			for [a, b, c] in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+				for (step, id) in [a, a, b, c].into_iter().enumerate() {
+					let (meta, addr, chunk) = decode_packet_frame(&frames[id]);
+					let result = stream
+						.process_fragment(
+							meta.assoc_id,
+							meta.pkt_id,
+							meta.frag_total,
+							meta.frag_id,
+							chunk,
+							None,
+							addr.unwrap_or_else(|| placeholder.clone()),
+						)
+						.await;
+					if step < 3 {
+						assert!(result.is_none());
+					} else {
+						let packet = result.expect("all three distinct fragments have arrived");
+						assert_eq!(packet.target, target);
+						assert_eq!(&packet.payload[..], payload);
+					}
+				}
+			}
+		}
+	}
+
+	#[tokio::test]
 	async fn datagram_plan_boundaries_on_the_wire() {
 		let target = TargetAddr::IPv4([192, 0, 2, 1].into(), 53);
 		// The encoded IPv4 header is 17 bytes; a continuation header is 11.

@@ -12,6 +12,8 @@ adapter reads just the address bytes so that TCP data following a Connect reques
 The same Verus run checks the codec contracts, native datagram fragment planning, fragment reassembly, and group eviction.
 An empty UDP payload uses one datagram if its addressed header fits. A nonempty payload needs room for data
 in the first fragment and can span at most 255 datagrams.
+For one live reassembly group, receiving every fragment of the same plan in any order recovers its original
+payload and destination, including when continuation fragments or duplicates arrive before fragment zero.
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh

@@ -167,9 +167,8 @@ impl FragmentReassemblyBuffer {
 					}
 					// A real address on fragment zero supersedes the address of
 					// the first arrival.
-					if frag_id == 0 && !matches!(target, TargetAddr::IPv4(ip, 0) if ip.is_unspecified()) {
-						group.target = target;
-					}
+					let placeholder = matches!(target, TargetAddr::IPv4(ip, 0) if ip.is_unspecified());
+					super::slots::update_target(&mut group.target, frag_id, target, placeholder);
 					slot
 				}
 			};
