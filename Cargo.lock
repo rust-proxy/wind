@@ -1254,7 +1254,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "datagram-socket"
 version = "0.8.1"
-source = "git+https://github.com/rust-proxy/quiche?rev=be25b02273ad5108d6e8067983e3a4ba4a6aace1#be25b02273ad5108d6e8067983e3a4ba4a6aace1"
+source = "git+https://github.com/rust-proxy/quiche?rev=af699aa1e0d187698a02639e55cdae2e46325ab0#af699aa1e0d187698a02639e55cdae2e46325ab0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3775,7 +3775,7 @@ dependencies = [
 [[package]]
 name = "quiche"
 version = "0.30.1"
-source = "git+https://github.com/rust-proxy/quiche?rev=be25b02273ad5108d6e8067983e3a4ba4a6aace1#be25b02273ad5108d6e8067983e3a4ba4a6aace1"
+source = "git+https://github.com/rust-proxy/quiche?rev=af699aa1e0d187698a02639e55cdae2e46325ab0#af699aa1e0d187698a02639e55cdae2e46325ab0"
 dependencies = [
  "boring",
  "boring-sys",
@@ -3784,6 +3784,7 @@ dependencies = [
  "either",
  "enum_dispatch",
  "foreign-types-shared",
+ "foundations",
  "intrusive-collections",
  "libc",
  "libm",
@@ -5272,7 +5273,7 @@ dependencies = [
 [[package]]
 name = "tokio-quiche"
 version = "0.23.0"
-source = "git+https://github.com/rust-proxy/quiche?rev=be25b02273ad5108d6e8067983e3a4ba4a6aace1#be25b02273ad5108d6e8067983e3a4ba4a6aace1"
+source = "git+https://github.com/rust-proxy/quiche?rev=af699aa1e0d187698a02639e55cdae2e46325ab0#af699aa1e0d187698a02639e55cdae2e46325ab0"
 dependencies = [
  "anyhow",
  "boring",
