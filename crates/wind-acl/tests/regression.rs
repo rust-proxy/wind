@@ -363,6 +363,64 @@ fn max_chain_depth_bounds_a_goto_cycle() {
 }
 
 #[test]
+fn folded_source_ports_preserve_misses_and_nonterminal_hits() {
+	let original = Ruleset {
+		entry: 0,
+		sets: vec![],
+		maps: vec![],
+		chains: vec![
+			wind_acl::Chain {
+				name: "main".into(),
+				policy: Verdict::Drop,
+				rules: vec![
+					rule(
+						Match::Port {
+							side: Side::Src,
+							range: 0..=1,
+						},
+						Verdict::Jump("callee".into()),
+					),
+					rule(
+						Match::Port {
+							side: Side::Src,
+							range: 65534..=65535,
+						},
+						Verdict::Forward("last".into()),
+					),
+					rule(Match::Always, Verdict::Forward("after".into())),
+				],
+			},
+			wind_acl::Chain {
+				name: "callee".into(),
+				policy: Verdict::Drop,
+				rules: vec![rule(Match::Always, Verdict::Return)],
+			},
+		],
+	};
+	let folded = compile(original.clone());
+	assert_eq!(folded.maps.len(), 1);
+	for (src, want) in [
+		(None, "after"),
+		(Some(0), "after"),
+		(Some(1), "after"),
+		(Some(2), "after"),
+		(Some(65534), "last"),
+		(Some(65535), "last"),
+	] {
+		let ctx = MatchContext {
+			src_port: src,
+			dst_port: Some(65535),
+			..Default::default()
+		};
+		assert_eq!(norm_action(&folded.route(&ctx)), norm_action(&original.route(&ctx)));
+		assert_eq!(norm_action(&folded.route(&ctx)), Decision::Forward(want.into()));
+	}
+	let mut with_statement = original;
+	with_statement.chains[0].rules[1].stmts.push(wind_acl::Statement::Counter);
+	assert!(compile(with_statement).maps.is_empty());
+}
+
+#[test]
 fn verdict_map_dispatch() {
 	let rs = Ruleset {
 		sets: vec![],

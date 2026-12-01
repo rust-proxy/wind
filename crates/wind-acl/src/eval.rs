@@ -119,14 +119,7 @@ impl Ruleset {
 				Side::Src => ctx.src_port,
 			},
 		};
-		if let Some(k) = key {
-			for (range, verdict) in &map.entries {
-				if range.contains(&k) {
-					return self.apply_verdict(verdict, ctx, depth);
-				}
-			}
-		}
-		match &map.default {
+		match crate::port_map::lookup(map, key) {
 			Some(v) => self.apply_verdict(v, ctx, depth),
 			None => Resolution::Fallthrough,
 		}
@@ -143,7 +136,7 @@ impl Ruleset {
 			// destination is judged by the IPv4 CIDR it embeds, exactly as
 			// `Rule::matches` does for the `Predicate` escape hatch.
 			Match::Ip { side, net } => side_ip(ctx, *side).is_some_and(|ip| net_contains_ip(net, ip)),
-			Match::Port { side, range } => side_port(ctx, *side).is_some_and(|p| range.contains(&p)),
+			Match::Port { side, range } => crate::port_map::port_hit(range, side_port(ctx, *side)),
 			Match::Proto(n) => ctx.network.is_some_and(|nn| nn == *n),
 			Match::Domain(test) => ctx.domain.is_some_and(|d| domain_test_matches(test, d)),
 

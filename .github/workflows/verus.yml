@@ -42,5 +42,5 @@ jobs:
           echo "$VERUS_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
-      - name: Verify TUIC and GeoIP
-        run: cargo verus verify --locked -p wind-tuic -p wind-geodata --no-default-features --fwd-verus-args-to roots -- --no-cheating
+      - name: Verify TUIC, GeoIP and ACL
+        run: cargo verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl --no-default-features --fwd-verus-args-to roots -- --no-cheating

@@ -6082,6 +6082,7 @@ dependencies = [
  "tokio",
  "toml 1.1.6+spec-1.1.0",
  "tracing",
+ "vstd",
  "wind-core",
  "wind-geodata",
  "wind-rule",

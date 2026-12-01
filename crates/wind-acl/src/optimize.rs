@@ -17,7 +17,7 @@
 
 use std::ops::RangeInclusive;
 
-use crate::model::{Chain, DomainSet, IrRule, MapField, Match, NamedSet, Ruleset, SetData, Side, Verdict, VerdictMap};
+use crate::model::{Chain, DomainSet, IrRule, Match, NamedSet, Ruleset, SetData, Side, Verdict, VerdictMap};
 
 /// Optimize a ruleset's entry chain. Other chains (none in the degenerate
 /// embedding) are passed through unchanged.
@@ -47,7 +47,7 @@ pub fn compile(rs: Ruleset) -> Ruleset {
 }
 
 fn optimize_chain(chain: Chain, sets: &mut Vec<NamedSet>, maps: &mut Vec<VerdictMap>) -> Chain {
-	let rules = chain.rules;
+	let mut rules = chain.rules;
 	let mut out: Vec<IrRule> = Vec::new();
 	let mut i = 0;
 
@@ -63,7 +63,7 @@ fn optimize_chain(chain: Chain, sets: &mut Vec<NamedSet>, maps: &mut Vec<Verdict
 		// Pass 2: longest contiguous run of single Port leaves on one side.
 		let k = run_end(&rules, i, same_port_side_single_leaf);
 		if k - i >= 2 {
-			if let Some(rule) = try_port_vmap(&rules[i..k], maps) {
+			if let Some(rule) = crate::port_map::try_port_vmap(&mut rules[i..k], maps) {
 				out.push(rule);
 				i = k;
 				continue;
@@ -94,7 +94,7 @@ fn run_end(rules: &[IrRule], start: usize, pred: impl Fn(&IrRule, &IrRule) -> bo
 
 fn same_port_side_single_leaf(a: &IrRule, b: &IrRule) -> bool {
 	match (&a.matches, &b.matches) {
-		(Match::Port { side: sa, .. }, Match::Port { side: sb, .. }) => sa == sb,
+		(Match::Port { side: sa, .. }, Match::Port { side: sb, .. }) => crate::port_map::same_side(*sa, *sb),
 		_ => false,
 	}
 }
@@ -185,54 +185,4 @@ fn push_domain(ds: &mut DomainSet, test: &crate::model::DomainTest) {
 fn intern(sets: &mut Vec<NamedSet>, data: SetData) -> usize {
 	sets.push(NamedSet { data });
 	sets.len() - 1
-}
-
-/// Pass 2: build a port verdict map from a same-side run of single `Port`
-/// leaves, iff every statement list is empty and the ranges are pairwise
-/// disjoint. Returns `None` (fall back to ordered rules) otherwise.
-fn try_port_vmap(run: &[IrRule], maps: &mut Vec<VerdictMap>) -> Option<IrRule> {
-	if run.iter().any(|r| !r.stmts.is_empty()) {
-		return None;
-	}
-
-	let side = match &run[0].matches {
-		Match::Port { side, .. } => *side,
-		_ => return None,
-	};
-
-	let mut entries: Vec<(RangeInclusive<u16>, Verdict)> = Vec::with_capacity(run.len());
-	for r in run {
-		let Match::Port { range, .. } = &r.matches else {
-			return None;
-		};
-		entries.push((range.clone(), r.verdict.clone()));
-	}
-
-	// Require pairwise-disjoint keys — the soundness condition for dropping
-	// order. Overlapping ranges (e.g. via differing first-match verdicts) bail.
-	for a in 0..entries.len() {
-		for b in (a + 1)..entries.len() {
-			if ranges_intersect(&entries[a].0, &entries[b].0) {
-				return None;
-			}
-		}
-	}
-
-	maps.push(VerdictMap {
-		side,
-		field: MapField::Port,
-		entries,
-		default: None,
-	});
-	let map_id = maps.len() - 1;
-
-	Some(IrRule {
-		matches: Match::Always,
-		stmts: Vec::new(),
-		verdict: Verdict::Map(map_id),
-	})
-}
-
-fn ranges_intersect(a: &RangeInclusive<u16>, b: &RangeInclusive<u16>) -> bool {
-	a.start() <= b.end() && b.start() <= a.end()
 }

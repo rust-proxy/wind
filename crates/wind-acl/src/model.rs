@@ -17,6 +17,7 @@ use wind_rule::{NetworkType, Rule};
 
 /// Which side of the connection a leaf reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub enum Side {
 	Dst,
 	Src,
@@ -24,6 +25,8 @@ pub enum Side {
 
 /// A boolean expression over a connection's `MatchContext`.
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
+#[cfg_attr(verus_only, verifier::external_derive(Clone))]
 pub enum Match {
 	/// Logical AND. Empty = vacuously true (avoid constructing empty).
 	All(Vec<Match>),
@@ -63,6 +66,7 @@ pub enum Match {
 /// Wildcard/regex domains do not appear here — they ride along as
 /// [`Match::Predicate`].
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub enum DomainTest {
 	/// Exact match (case-insensitive).
 	Exact(String),
@@ -78,6 +82,7 @@ pub enum DomainTest {
 /// they exist so hand-built rulesets and future lowerings (the legacy ACL
 /// `hijack` field → [`Statement::Dnat`]) can use them.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub enum Statement {
 	Counter,
 	Log(String),
@@ -89,6 +94,7 @@ pub enum Statement {
 
 /// Terminal or chain-control decision.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub enum Verdict {
 	/// Route to the named outbound.
 	Forward(String),
@@ -132,12 +138,14 @@ pub struct DomainSet {
 
 /// Which `MatchContext` field a verdict map keys on. v1 only builds port maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub enum MapField {
 	Port,
 }
 
 /// A verdict map: key → verdict, for O(1)-style dispatch over disjoint keys.
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub struct VerdictMap {
 	pub side: Side,
 	pub field: MapField,
@@ -149,6 +157,7 @@ pub struct VerdictMap {
 
 /// A single IR rule: `match → statement* → verdict`.
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub struct IrRule {
 	pub matches: Match,
 	pub stmts: Vec<Statement>,

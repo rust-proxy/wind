@@ -8,7 +8,14 @@ repository.workspace = true
 license.workspace = true
 description = "nftables-shaped intermediate representation and ACL routing engine for wind (see https://rust-proxy.github.io/wind/acl-ir/)"
 
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
 [dependencies]
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 # Wind framework
 wind-core = { path = "../wind-core" }
 wind-rule = { path = "../wind-rule" }

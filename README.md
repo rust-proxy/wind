@@ -20,10 +20,11 @@ payload and destination, including when continuation fragments or duplicates arr
 The GeoIP snapshot builder verifies that merging IPv4 or IPv6 ranges preserves membership and yields sorted,
 disjoint closed intervals with adjacent ranges coalesced. For each validated country slice, binary
 search agrees with scanning its decoded closed intervals. The archive supplies the slice bounds and native-endian endpoints.
+For ACL port verdict maps, the production fold and lookup preserve the matched verdict and fall through on a miss.
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh
-cargo +1.100.0 verus verify --locked -p wind-tuic -p wind-geodata --no-default-features --fwd-verus-args-to roots -- --no-cheating
+cargo +1.100.0 verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl --no-default-features --fwd-verus-args-to roots -- --no-cheating
 ```
 
 CI runs this command for x86_64 and i686 Linux.

@@ -47,6 +47,7 @@ mod engine;
 mod eval;
 mod model;
 mod optimize;
+mod port_map;
 pub mod syntax;
 
 pub use engine::{AclEngine, AclEngineBuilder, GuardConfig};
