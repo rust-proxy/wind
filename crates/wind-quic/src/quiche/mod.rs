@@ -124,6 +124,12 @@ fn quic_settings(t: &TransportConfig) -> QuicSettings {
 	}
 	if let Some(packets) = cc.initial_cwnd_packets {
 		s.initial_congestion_window_packets = packets;
+	} else if let Some(bytes) = cc.initial_cwnd_bytes {
+		// Quiche multiplies the packet count by its send payload size in usize.
+		// Keep byte-based windows within the BBR2 backend's 20,000-packet
+		// ceiling.
+		let packets = bytes / s.max_send_udp_payload_size as u64;
+		s.initial_congestion_window_packets = packets.clamp(1, 20_000) as usize;
 	}
 	if let Some(pacing) = cc.pacing {
 		s.enable_pacing = pacing;
@@ -388,6 +394,23 @@ mod tests {
 		);
 		t.cc.max_outstanding_sent_packets = std::num::NonZeroUsize::new(100_000);
 		assert_eq!(quic_settings(&t).max_outstanding_sent_packets, Some(100_000));
+	}
+
+	#[test]
+	fn quiche_initial_window_in_bytes() {
+		let mut t = TransportConfig::default();
+		assert_eq!(
+			quic_settings(&t).initial_congestion_window_packets,
+			QuicSettings::default().initial_congestion_window_packets
+		);
+		t.cc.initial_cwnd_bytes = Some(40_500);
+		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 30);
+		t.cc.initial_cwnd_bytes = Some(u64::MAX);
+		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 20_000);
+		t.cc.initial_cwnd_bytes = Some(1);
+		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 1);
+		t.cc.initial_cwnd_packets = Some(12);
+		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 12);
 	}
 
 	#[test]

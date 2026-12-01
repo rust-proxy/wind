@@ -109,9 +109,13 @@ pub struct CongestionTuning {
 	/// Maximum number of outstanding sent packets tracked per quiche
 	/// connection. Omitting the override preserves the backend's memory limit.
 	pub max_outstanding_sent_packets: Option<std::num::NonZeroUsize>,
-	/// Initial congestion window, in packets (quiche). `None` = backend
-	/// default.
+	/// Initial congestion window in packets (quiche). Overrides
+	/// [`initial_cwnd_bytes`](Self::initial_cwnd_bytes) when both are set.
 	pub initial_cwnd_packets: Option<usize>,
+	/// Initial window in bytes (quiche), rounded down to whole send packets
+	/// and limited to 1..=20,000. Omit both window settings for the backend
+	/// default.
+	pub initial_cwnd_bytes: Option<u64>,
 	/// Enable pacing of outgoing packets (quiche).
 	pub pacing: Option<bool>,
 	/// Maximum pacing rate, in bytes/sec (quiche). `None` = unlimited.
