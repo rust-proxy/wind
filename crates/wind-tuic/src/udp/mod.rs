@@ -1,10 +1,8 @@
-//! UDP fragment reassembly state machine for the TUIC native (datagram) UDP
-//! relay mode.
+//! TUIC native UDP fragment planning and reassembly.
 //!
-//! This is the receive-side counterpart to the per-backend send path. It is
-//! fully backend-agnostic: it consumes already-decoded fragment metadata plus a
-//! payload [`Bytes`] and yields a reassembled [`UdpPacket`] once every fragment
-//! of a `(assoc_id, pkt_id)` group has arrived. The buffer is hardened against
+//! The sender plans datagrams against the connection's size limit. The receiver
+//! yields a reassembled [`UdpPacket`] once all fragments of an association and
+//! packet ID have arrived. The buffer is hardened against
 //! attacker-controlled fragment fields (see
 //! [`FragmentReassemblyBuffer::add_fragment`]).
 
@@ -14,13 +12,20 @@ use std::time::{Duration, Instant};
 #[cfg(not(verus_only))]
 use bytes::{Bytes, BytesMut};
 
+vstd::prelude::verus! {
+	/// Maximum number of fragments allowed for a single packet.
+	pub const MAX_FRAGMENTS: u8 = u8::MAX;
+}
+
 mod eviction;
+#[cfg(any(verus_only, feature = "client", feature = "server"))]
+pub(crate) mod send_plan;
 mod slots;
 
 #[cfg(not(verus_only))]
 mod runtime;
 #[cfg(not(verus_only))]
-pub use runtime::{DEFAULT_FRAGMENT_TIMEOUT, FragmentInfo, FragmentReassemblyBuffer, MAX_FRAGMENTS};
+pub use runtime::{DEFAULT_FRAGMENT_TIMEOUT, FragmentInfo, FragmentReassemblyBuffer};
 
 #[cfg(verus_only)]
 mod lifecycle;

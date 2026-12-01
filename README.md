@@ -9,7 +9,9 @@ The [runtime state machine index](STATE-MACHINES.md) lists the transitions each 
 The [Vest schema](crates/wind-tuic/src/wire/tuic.vest) defines the header, five command bodies, four address
 forms and length-delimited UDP payload. Cargo generates the codecs during the build. The Rust stream
 adapter reads just the address bytes so that TCP data following a Connect request stays on the stream.
-The same Verus run checks the codec contracts, fragment reassembly, and group eviction.
+The same Verus run checks the codec contracts, native datagram fragment planning, fragment reassembly, and group eviction.
+An empty UDP payload uses one datagram if its addressed header fits. A nonempty payload needs room for data
+in the first fragment and can span at most 255 datagrams.
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh

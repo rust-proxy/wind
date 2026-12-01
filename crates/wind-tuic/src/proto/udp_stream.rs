@@ -16,7 +16,10 @@ use wind_quic::QuicConnection;
 
 use crate::{
 	proto::{ClientProtoExt as _, UdpRelayMode, packet_datagram, packet_payload_size, packet_prefix_len},
-	udp::{DEFAULT_FRAGMENT_TIMEOUT, FragmentInfo, FragmentReassemblyBuffer, MAX_FRAGMENTS},
+	udp::{
+		DEFAULT_FRAGMENT_TIMEOUT, FragmentInfo, FragmentReassemblyBuffer,
+		send_plan::{PlanError, plan_datagrams},
+	},
 };
 
 /// A TUIC UDP association over any [`QuicConnection`].
@@ -56,20 +59,6 @@ impl<C: QuicConnection> UdpStream<C> {
 		self
 	}
 
-	/// Whether outgoing `Packet` commands can travel as QUIC DATAGRAM frames.
-	///
-	/// `Native` is a *preference*: the peer must also advertise DATAGRAM
-	/// support. quiche rejects `dgram_send` without the peer's
-	/// `max_datagram_frame_size` (and closes the connection on a DATAGRAM frame
-	/// it did not enable), while quinn fails `send_datagram` outright.
-	/// `max_datagram_size` is the backend-neutral capability probe, so a peer
-	/// that reports `None` gets one unidirectional stream per packet instead —
-	/// otherwise every reply to a peer configured for stream relay
-	/// (`udp_relay_mode = "quic"`) is silently discarded.
-	fn datagram_relay_available(&self) -> bool {
-		self.relay_mode == UdpRelayMode::Native && self.connection.max_datagram_size().is_some()
-	}
-
 	/// Configure how long incomplete fragment groups are retained before
 	/// [`collect_garbage`](Self::collect_garbage) evicts them.
 	///
@@ -83,8 +72,6 @@ impl<C: QuicConnection> UdpStream<C> {
 	}
 
 	pub async fn send_packet(&self, packet: UdpPacket) -> eyre::Result<()> {
-		let payload_len = packet.payload.len();
-
 		// The `size` field of a `Packet` command is a `u16`; refuse to send
 		// anything that would silently truncate (reachable in QUIC relay mode,
 		// where a stream carries an arbitrary-length payload). `send_udp`
@@ -94,150 +81,58 @@ impl<C: QuicConnection> UdpStream<C> {
 		// QUIC relay mode — or a peer that cannot receive DATAGRAM frames —
 		// carries one unidirectional stream per packet, no fragmentation
 		// (streams are flow-controlled, not MTU-bounded).
-		if !self.datagram_relay_available() {
+		let limit = match self.relay_mode {
+			UdpRelayMode::Native => self.connection.max_datagram_size(),
+			UdpRelayMode::Quic => None,
+		};
+		let Some(limit) = limit else {
 			let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
 			self.connection
 				.send_udp(self.assoc_id, pkt_id, &packet.target, packet.payload, false)
 				.await?;
 			return Ok(());
-		}
-
-		let header_overhead = packet_prefix_len(Some(&packet.target))?;
-		// `saturating_sub` so that a transiently tiny `max_datagram_size`
-		// (well below the 10+addr_size header overhead) cannot underflow into
-		// `usize::MAX` and let an arbitrarily large payload sneak through the
-		// single-datagram branch (where it would then exceed
-		// `send_datagram`'s size limit).
-		let max_datagram_size = self.connection.max_datagram_size().unwrap_or(1200);
-		let single_dg_payload_max = max_datagram_size.saturating_sub(header_overhead);
-		if payload_len <= single_dg_payload_max {
-			// Allocate the packet id atomically — `load` then `fetch_add` is
-			// racy: two concurrent send_packet calls could read the same id
-			// and emit two datagrams with identical (assoc_id, pkt_id), which
-			// collides with the receiver's fragment-reassembly state.
-			let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
-			self.connection
-				.send_udp(self.assoc_id, pkt_id, &packet.target, packet.payload, true)
-				.await?;
-			return Ok(());
-		}
-
-		self.send_fragmented_packet(packet, max_datagram_size, header_overhead).await
-	}
-
-	async fn send_fragmented_packet(
-		&self,
-		packet: UdpPacket,
-		max_datagram_size: usize,
-		first_frag_header_overhead: usize,
-	) -> eyre::Result<()> {
-		let payload_len = packet.payload.len();
-
-		let subsequent_frag_header_overhead = packet_prefix_len(None)?;
-		let first_frag_max_payload = max_datagram_size.saturating_sub(first_frag_header_overhead);
-		let subsequent_frag_max_payload = max_datagram_size.saturating_sub(subsequent_frag_header_overhead);
-
-		// Guard against pathological `max_datagram_size` values where the
-		// header overhead consumes the entire datagram. In that case both
-		// `saturating_sub`s yield 0 and `div_ceil(0)` would panic; refuse the
-		// send instead. This was previously reachable both by an adversarial
-		// peer advertising a tiny max_datagram_size and by an unusually long
-		// domain target that inflated the first-fragment overhead past the
-		// datagram size.
-		if first_frag_max_payload == 0 || subsequent_frag_max_payload == 0 {
-			return Err(eyre::eyre!(
-				"max_datagram_size ({}) is too small for header overhead ({} first / {} subsequent) — cannot fragment",
-				max_datagram_size,
-				first_frag_header_overhead,
-				subsequent_frag_header_overhead,
-			));
-		}
-
-		tracing::debug!(
-			target: "udp",
-			"Fragmentation params: payload={}, first_frag_overhead={}, subsequent_frag_overhead={}, max_datagram={}, first_frag_max={}, subsequent_frag_max={}",
-			payload_len,
-			first_frag_header_overhead,
-			subsequent_frag_header_overhead,
-			max_datagram_size,
-			first_frag_max_payload,
-			subsequent_frag_max_payload,
-		);
-
-		// First fragment can hold first_frag_max_payload bytes
-		// Each subsequent fragment can hold subsequent_frag_max_payload bytes
-		let mut remaining_payload = payload_len;
-		let fragment_count = if remaining_payload <= first_frag_max_payload {
-			1
-		} else {
-			remaining_payload -= first_frag_max_payload;
-			1 + remaining_payload.div_ceil(subsequent_frag_max_payload)
 		};
-		if fragment_count > MAX_FRAGMENTS as usize {
-			return Err(eyre::eyre!(
-				"Packet too large for fragmentation, exceeds maximum fragment count"
-			));
-		}
 
-		// Assign a packet ID for all fragments in this packet.
-		// `try_from` guards against future changes that might weaken the
-		// bounds check above from silently truncating the fragment count.
+		let first_header = packet_prefix_len(Some(&packet.target))?;
+		let later_header = packet_prefix_len(None)?;
+		let plan =
+			plan_datagrams(&packet.payload, &packet.target, limit, first_header, later_header).map_err(
+				|error| match error {
+					PlanError::HeaderTooLarge => eyre::eyre!(
+						"max_datagram_size ({limit}) is too small for header overhead ({first_header} first / {later_header} \
+						 subsequent)"
+					),
+					PlanError::TooManyFragments => {
+						eyre::eyre!("Packet too large for fragmentation, exceeds maximum fragment count")
+					}
+				},
+			)?;
+
 		let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
-		let frag_total =
-			u8::try_from(fragment_count).map_err(|_| eyre::eyre!("Fragment count {} exceeds u8 range", fragment_count))?;
-
-		let mut offset = 0;
-		for frag_id in 0..fragment_count {
-			let max_frag_payload = if frag_id == 0 {
-				first_frag_max_payload
-			} else {
-				subsequent_frag_max_payload
-			};
-
-			let remaining = payload_len - offset;
-			let fragment_size = remaining.min(max_frag_payload);
-			let end = offset + fragment_size;
-
-			let fragment_payload = packet.payload.slice(offset..end);
-
-			let target = (frag_id == 0).then_some(&packet.target);
-			let combined_payload = packet_datagram(
+		for id in 0..plan.total {
+			let fragment = plan.fragment(id);
+			let datagram = packet_datagram(
 				Packet {
 					assoc_id: self.assoc_id,
 					pkt_id,
-					frag_total,
-					frag_id: frag_id as u8,
-					size: packet_payload_size(&fragment_payload)?,
+					frag_total: plan.total,
+					frag_id: fragment.id,
+					size: packet_payload_size(fragment.payload)?,
 				},
-				target,
-				&fragment_payload,
+				fragment.target,
+				fragment.payload,
 			)?;
-
-			// Per-packet diagnostics are kept at `trace`/`debug` — emitting at
-			// `info` for every fragment on a busy UDP path was expensive
-			// (string formatting + I/O cost per packet), and the size is
-			// recoverable from the warn-level error if it ever overflows.
-			let datagram_size = combined_payload.len();
-			let max_allowed = self.connection.max_datagram_size().unwrap_or(1200);
-			if datagram_size > max_allowed {
-				tracing::warn!(
-					target: "udp",
-					"Fragment too large: {} bytes > {} bytes max (frag {}/{})",
-					datagram_size, max_allowed, frag_id + 1, frag_total,
-				);
-			} else {
-				tracing::debug!(
-					target: "udp",
-					"Sending fragment {}/{}: {} bytes",
-					frag_id + 1, frag_total, datagram_size,
-				);
+			if plan.total > 1 {
+				let size = datagram.len();
+				if let Some(current_limit) = self.connection.max_datagram_size()
+					&& size > current_limit
+				{
+					tracing::warn!(target: "udp", pkt_id, id, size, limit, current_limit, "Datagram limit shrank after planning");
+				} else {
+					tracing::debug!(target: "udp", "Sending fragment {}/{}: {} bytes", id + 1, plan.total, size);
+				}
 			}
-
-			self.connection
-				.send_datagram(combined_payload)
-				.map_err(|e| eyre::eyre!("Failed to send fragment: {}", e))?;
-
-			offset = end;
+			self.connection.send_datagram(datagram)?;
 		}
 
 		Ok(())
@@ -356,110 +251,6 @@ mod tests {
 	use wind_quic::{QuicConnection, QuicError, QuicRecvStream, QuicSendStream};
 
 	use super::*;
-
-	/// Test helper to calculate address size according to SPEC.md Section 6.2
-	/// (Address Type Registry) and Section 6.3 (Address Type Specifications)
-	fn calculate_addr_size(target: &TargetAddr) -> usize {
-		match target {
-			TargetAddr::IPv4(..) => 1 + 4 + 2,  // Type (1) + IPv4 (4) + Port (2) = 7 bytes
-			TargetAddr::IPv6(..) => 1 + 16 + 2, // Type (1) + IPv6 (16) + Port (2) = 19 bytes
-			TargetAddr::Domain(domain, _) => 1 + 1 + domain.len() + 2, /* Type (1) + Len (1) +
-			                                      * Domain + Port (2) */
-		}
-	}
-
-	/// SPEC.md Section 8.6: Fragmentation Size Calculations
-	#[test]
-	fn test_fragment_count_calculation() {
-		const MAX_DATAGRAM_SIZE: usize = 1200;
-		let addr = TargetAddr::IPv4(Ipv4Addr::new(192, 168, 1, 1), 8080);
-
-		// First fragment has full address
-		let first_frag_overhead = 2 + 8 + calculate_addr_size(&addr);
-		// Subsequent fragments use the one-byte empty address
-		let subsequent_frag_overhead = 2 + 8 + 1;
-
-		let first_frag_max = MAX_DATAGRAM_SIZE - first_frag_overhead;
-		let subsequent_frag_max = MAX_DATAGRAM_SIZE - subsequent_frag_overhead;
-
-		let calc_frags = |payload_size: usize| -> usize {
-			if payload_size <= first_frag_max {
-				1
-			} else {
-				let remaining = payload_size - first_frag_max;
-				1 + remaining.div_ceil(subsequent_frag_max)
-			}
-		};
-
-		let test_cases = vec![
-			(1000, 1),                                     // Small payload, 1 fragment
-			(first_frag_max, 1),                           // Exactly max size for first fragment, 1 fragment
-			(first_frag_max + 1, 2),                       // Just over, 2 fragments
-			(first_frag_max + subsequent_frag_max, 2),     // Exactly 2 fragments
-			(first_frag_max + subsequent_frag_max + 1, 3), // Just over 2x, 3 fragments
-			(10000, calc_frags(10000)),                    // Large payload
-		];
-
-		for (payload_size, expected_fragments) in test_cases {
-			let fragment_count = calc_frags(payload_size);
-			assert_eq!(
-				fragment_count, expected_fragments,
-				"Payload {} bytes should require {} fragments",
-				payload_size, expected_fragments
-			);
-		}
-	}
-
-	/// SPEC.md Section 8.7: Implementation Constraints - Fragment count must
-	/// not exceed 255
-	#[test]
-	fn test_max_fragment_limit() {
-		const MAX_DATAGRAM_SIZE: usize = 1200;
-
-		let addr = TargetAddr::IPv4(Ipv4Addr::new(192, 168, 1, 1), 8080);
-
-		// First fragment has full address
-		let first_frag_overhead = 2 + 8 + calculate_addr_size(&addr);
-		// Subsequent fragments use the one-byte empty address
-		let subsequent_frag_overhead = 2 + 8 + 1;
-
-		let first_frag_max = MAX_DATAGRAM_SIZE - first_frag_overhead;
-		let subsequent_frag_max = MAX_DATAGRAM_SIZE - subsequent_frag_overhead;
-
-		// Maximum allowable payload with 255 fragments
-		// First fragment + 254 subsequent fragments
-		let max_payload = first_frag_max + (subsequent_frag_max * (MAX_FRAGMENTS as usize - 1));
-
-		let remaining = max_payload - first_frag_max;
-		let fragment_count = 1 + remaining.div_ceil(subsequent_frag_max);
-
-		assert_eq!(fragment_count, 255, "Should be able to send 255 fragments");
-		assert!(fragment_count <= MAX_FRAGMENTS as usize, "Fragment count must not exceed 255");
-
-		// One byte over should exceed limit
-		let oversized_payload = max_payload + 1;
-		let oversized_remaining = oversized_payload - first_frag_max;
-		let oversized_count = 1 + oversized_remaining.div_ceil(subsequent_frag_max);
-		assert!(
-			oversized_count > MAX_FRAGMENTS as usize,
-			"Oversized payload should exceed fragment limit"
-		);
-	}
-
-	/// Verify saturating_sub prevents underflow as mentioned in SPEC.md Section
-	/// 8.7
-	#[test]
-	fn test_saturating_sub_prevents_underflow() {
-		let small_mtu: usize = 10;
-		let large_overhead: usize = 100;
-
-		// Using saturating_sub should give 0 instead of underflowing
-		let result = small_mtu.saturating_sub(large_overhead);
-		assert_eq!(result, 0, "saturating_sub should prevent underflow");
-
-		// Normal subtraction would panic in debug mode or wrap in release
-		// This test verifies the implementation advice from SPEC.md Section 8.7
-	}
 
 	// -----------------------------------------------------------------------
 	// Send-path transport selection (F18): a peer that does not advertise
@@ -648,9 +439,9 @@ mod tests {
 		);
 	}
 
-	/// Decode a wire `Packet` frame as produced by `send_udp` /
-	/// `send_fragmented_packet` into its command, target, and trailing payload.
-	fn decode_packet_frame(frame: &[u8]) -> (Packet, TargetAddr, Bytes) {
+	/// Decode a complete wire frame into its command, optional target, and
+	/// payload.
+	fn decode_packet_frame(frame: &[u8]) -> (Packet, Option<TargetAddr>, Bytes) {
 		let mut buf = Bytes::copy_from_slice(frame);
 		assert_eq!(
 			crate::proto::decode_header(&mut buf, "test").unwrap(),
@@ -658,7 +449,7 @@ mod tests {
 		);
 		let (packet, addr, payload) = crate::proto::decode_packet(&mut buf).unwrap();
 		assert!(buf.is_empty());
-		(packet, addr.unwrap(), payload)
+		(packet, addr, payload)
 	}
 
 	fn probe_packet(target: &TargetAddr, payload: &'static [u8]) -> UdpPacket {
@@ -687,6 +478,54 @@ mod tests {
 		assert_eq!(frames, expected);
 	}
 
+	#[tokio::test]
+	async fn datagram_plan_boundaries_on_the_wire() {
+		let target = TargetAddr::IPv4([192, 0, 2, 1].into(), 53);
+		// The encoded IPv4 header is 17 bytes; a continuation header is 11.
+		for (limit, len, expected_count) in [
+			(16, 0, None),
+			(17, 0, Some(1)),
+			(17, 1, None),
+			(18, 1, Some(1)),
+			(18, 2, Some(2)),
+			(18, 8, Some(2)),
+			(18, 9, Some(3)),
+			(18, 1779, Some(255)),
+			(18, 1780, None),
+		] {
+			let conn = RecordingConn::new(Some(limit));
+			let stream = recording_stream(&conn, UdpRelayMode::Native);
+			let payload = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+			let result = stream
+				.send_packet(UdpPacket {
+					source: None,
+					target: target.clone(),
+					payload: payload.clone(),
+				})
+				.await;
+			let frames = conn.datagrams();
+			assert!(conn.uni_streams().is_empty());
+			let Some(total) = expected_count else {
+				assert!(result.is_err(), "limit={limit}, len={len}");
+				assert!(frames.is_empty(), "a rejected plan must emit no fragments");
+				continue;
+			};
+			result.unwrap();
+			assert_eq!(frames.len(), usize::from(total));
+			let mut joined = Vec::new();
+			for (id, frame) in (0..total).zip(frames) {
+				assert!(frame.len() <= limit);
+				let (packet, addr, chunk) = decode_packet_frame(&frame);
+				assert_eq!((packet.assoc_id, packet.pkt_id), (TEST_ASSOC_ID, 0));
+				assert_eq!((packet.frag_id, packet.frag_total), (id, total));
+				assert_eq!(addr.as_ref(), (id == 0).then_some(&target));
+				assert_eq!(usize::from(packet.size), chunk.len());
+				joined.extend_from_slice(&chunk);
+			}
+			assert_eq!(joined, payload.as_ref(), "limit={limit}, len={len}");
+		}
+	}
+
 	/// Control: a peer that advertises DATAGRAM support keeps the datagram path
 	/// (one frame per packet, address + payload inline).
 	#[tokio::test]
@@ -710,7 +549,7 @@ mod tests {
 		assert!(conn.uni_streams().is_empty(), "datagram path must not open uni streams");
 
 		let (cmd, decoded_target, decoded_payload) = decode_packet_frame(&datagrams[0]);
-		assert_eq!(decoded_target, target);
+		assert_eq!(decoded_target.as_ref(), Some(&target));
 		assert_eq!(
 			cmd,
 			Packet {
@@ -761,7 +600,7 @@ mod tests {
 		assert_eq!(streams.len(), 2, "one uni stream per reply, no fragmentation");
 
 		let (cmd, decoded_target, decoded_payload) = decode_packet_frame(&streams[0]);
-		assert_eq!(decoded_target, target);
+		assert_eq!(decoded_target.as_ref(), Some(&target));
 		assert_eq!(
 			cmd,
 			Packet {
@@ -775,7 +614,7 @@ mod tests {
 		assert_eq!(decoded_payload, &small[..]);
 
 		let (cmd, decoded_target, decoded_payload) = decode_packet_frame(&streams[1]);
-		assert_eq!(decoded_target, target);
+		assert_eq!(decoded_target.as_ref(), Some(&target));
 		assert_eq!(
 			cmd,
 			Packet {
@@ -804,7 +643,7 @@ mod tests {
 		let streams = conn.uni_streams();
 		assert_eq!(streams.len(), 1);
 		let (_, decoded_target, decoded_payload) = decode_packet_frame(&streams[0]);
-		assert_eq!(decoded_target, target);
+		assert_eq!(decoded_target.as_ref(), Some(&target));
 		assert_eq!(decoded_payload, &payload[..]);
 	}
 

@@ -7,8 +7,6 @@ use wind_core::{types::TargetAddr, udp::UdpPacket};
 
 use super::{Bytes, BytesMut, Duration, Instant, eviction, slots::FragmentSlots};
 
-/// Maximum number of fragments allowed for a single packet.
-pub const MAX_FRAGMENTS: u8 = 255;
 /// Maximum number of concurrently tracked incomplete fragment groups per
 /// [`FragmentReassemblyBuffer`]. Exceeding it evicts the oldest groups, so a
 /// peer that opens many never-completing groups cannot grow the buffer without
