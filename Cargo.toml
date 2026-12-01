@@ -35,9 +35,9 @@ quinn-proto = { branch = "bbrv3", git = "https://github.com/Tipuch/quinn.git", d
 quinn-congestions = { git = "https://github.com/proxy-rs/quinn-congestions.git", default-features = false }
 
 [patch.crates-io]
-quiche = { git = "https://github.com/rust-proxy/quiche", rev = "695adc18cdb84abe6cc738bfe991df3d8dfab428" }
-datagram-socket = { git = "https://github.com/rust-proxy/quiche", rev = "695adc18cdb84abe6cc738bfe991df3d8dfab428" }
-tokio-quiche = { git = "https://github.com/rust-proxy/quiche", rev = "695adc18cdb84abe6cc738bfe991df3d8dfab428" }
+quiche = { git = "https://github.com/rust-proxy/quiche", rev = "4a75e1e0781812cec88aa4d0dd300d2b13546448" }
+datagram-socket = { git = "https://github.com/rust-proxy/quiche", rev = "4a75e1e0781812cec88aa4d0dd300d2b13546448" }
+tokio-quiche = { git = "https://github.com/rust-proxy/quiche", rev = "4a75e1e0781812cec88aa4d0dd300d2b13546448" }
 
 [profile.release]
 opt-level = 3

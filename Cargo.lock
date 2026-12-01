@@ -1254,7 +1254,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "datagram-socket"
 version = "0.8.1"
-source = "git+https://github.com/rust-proxy/quiche?rev=695adc18cdb84abe6cc738bfe991df3d8dfab428#695adc18cdb84abe6cc738bfe991df3d8dfab428"
+source = "git+https://github.com/rust-proxy/quiche?rev=4a75e1e0781812cec88aa4d0dd300d2b13546448#4a75e1e0781812cec88aa4d0dd300d2b13546448"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3744,7 +3744,7 @@ dependencies = [
 [[package]]
 name = "quiche"
 version = "0.30.1"
-source = "git+https://github.com/rust-proxy/quiche?rev=695adc18cdb84abe6cc738bfe991df3d8dfab428#695adc18cdb84abe6cc738bfe991df3d8dfab428"
+source = "git+https://github.com/rust-proxy/quiche?rev=4a75e1e0781812cec88aa4d0dd300d2b13546448#4a75e1e0781812cec88aa4d0dd300d2b13546448"
 dependencies = [
  "boring",
  "boring-sys",
@@ -5241,7 +5241,7 @@ dependencies = [
 [[package]]
 name = "tokio-quiche"
 version = "0.23.0"
-source = "git+https://github.com/rust-proxy/quiche?rev=695adc18cdb84abe6cc738bfe991df3d8dfab428#695adc18cdb84abe6cc738bfe991df3d8dfab428"
+source = "git+https://github.com/rust-proxy/quiche?rev=4a75e1e0781812cec88aa4d0dd300d2b13546448#4a75e1e0781812cec88aa4d0dd300d2b13546448"
 dependencies = [
  "anyhow",
  "boring",
@@ -5272,7 +5272,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "url",
 ]
 
 [[package]]
