@@ -301,7 +301,13 @@ mod tests {
 		let mut sets = Vec::new();
 		let mut maps = Vec::new();
 		assert!(matches!(crate::port_map::try_port_vmap(&mut rules, &mut maps), Err(64)));
+		crate::port_map::CANDIDATE_CHECKS.set(0);
 		let (out, _) = optimize_rules(rules, &mut sets, &mut maps);
+		assert_eq!(
+			crate::port_map::CANDIDATE_CHECKS.get(),
+			2,
+			"only the full run and the disjoint suffix should be checked"
+		);
 		assert_eq!(out.len(), 63);
 		assert!(matches!(out[1].matches, Match::InSet { .. }));
 		assert!(matches!(out[62].verdict, Verdict::Map(0)));

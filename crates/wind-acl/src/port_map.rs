@@ -6,6 +6,11 @@ use vstd::prelude::*;
 
 use crate::model::{IrRule, MapField, Match, Side, Verdict, VerdictMap};
 
+#[cfg(test)]
+thread_local! {
+	pub(super) static CANDIDATE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(verus_only)]
 mod opaque {
 	use vstd::prelude::*;
@@ -167,6 +172,8 @@ pub(crate) fn try_port_vmap(run: &mut [IrRule], maps: &mut Vec<VerdictMap>) -> (
                 && 0 < n <= old(run).len() && blocked(old(run)@, n as int),
         },
 {
+    #[cfg(test)]
+    CANDIDATE_CHECKS.set(CANDIDATE_CHECKS.get() + 1);
     let side = eligible_run(run)?;
     let mut entries = Vec::with_capacity(run.len());
     let mut i = 0;
