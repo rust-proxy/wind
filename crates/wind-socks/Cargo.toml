@@ -6,7 +6,14 @@ edition.workspace = true
 description.workspace = true
 license = "MIT OR Apache-2.0"
 
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
 [dependencies]
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
 wind-core = { path = "../wind-core"}
 # Async
 tokio = { version = "1", default-features = false, features = ["net", "time", "sync", "macros", "io-util"] }

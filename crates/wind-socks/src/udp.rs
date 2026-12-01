@@ -13,6 +13,10 @@ use wind_core::{
 	udp::{UdpPacket, UdpStream},
 };
 
+mod source;
+
+use source::{Refusal, SourceIp};
+
 /// Convert SOCKS target address to our TargetAddr
 fn convert_target_addr(socks_addr: &SocksTargetAddr) -> TargetAddr {
 	match socks_addr {
@@ -129,7 +133,7 @@ pub async fn serve_udp_with_client_limit(
 	// The receive task pins the IP on first observation. The reply task only
 	// gets an endpoint after a valid, unfragmented packet from that IP.
 	let reply_peer = ArcSwapOption::<SocketAddr>::empty();
-	let mut expected_ip = expected_client_ip;
+	let mut expected_ip = expected_client_ip.map(SourceIp::from);
 
 	let mut rx_buf = vec![0u8; 65536];
 
@@ -137,66 +141,37 @@ pub async fn serve_udp_with_client_limit(
 		loop {
 			match socket.recv_from(&mut rx_buf).await {
 				Ok((len, addr)) => {
-					// Enforce RFC 1928 §6: drop datagrams whose source does not
-					// match the expected client. The expected client is either
-					// supplied by the caller (from the TCP control connection)
-					// or latched in on the first observed packet.
-					//
-					// The relay socket may be bound as IPv6 dual-stack (the
-					// default in `ext::udp_bind_random_port`), in which case an
-					// IPv4 client's source IP arrives as `::ffff:V4`. Normalise
-					// both sides to IPv4 before comparing so the check does not
-					// fail spuriously on V4-mapped V6 addresses.
-					let observed_ip = unmap_v4_mapped(addr.ip());
-					let ip = *expected_ip.get_or_insert(observed_ip);
-					if observed_ip != unmap_v4_mapped(ip) {
-						warn!(
-							target: "udp",
-							"Dropping UDP datagram from unexpected source {} (expected client IP {})",
-							addr, ip
-						);
-						continue;
-					}
-					let packet_data = &rx_buf[..len];
-
-					// Only commit the observed peer to the reply path AFTER the
-					// frame parses cleanly. Storing first meant a malformed
-					// datagram from an authorized client (or an attacker that
-					// somehow got past the IP check) could displace the
-					// previously-latched address, leaving the reply path
-					// pointing at a stale or hostile peer.
-					match parse_udp_request_sync(packet_data) {
-						Ok((frag, target_addr, payload)) => {
-							if payload.len() > max_packet_size {
-								continue;
-							}
-							// RFC 1928 §7: FRAG other than X'00' marks a
-							// fragment of a larger datagram. This relay does no
-							// reassembly, so the datagram is dropped instead of
-							// being forwarded (and delivered as a truncated
-							// payload) as if it were stand-alone. Like a
-							// malformed header, a fragment must not displace
-							// the latched client address either.
-							if frag != 0 {
-								warn!(
-									target: "udp",
-									"Dropping fragmented SOCKS5 UDP datagram from {addr} (FRAG={frag}; reassembly is not supported)"
-								);
-								continue;
-							}
-							reply_peer.store((addr.port() != 0).then(|| Arc::new(addr)));
-							let packet = UdpPacket {
-								source: None,
-								target: convert_target_addr(&target_addr),
-								payload: Bytes::copy_from_slice(payload),
-							};
-							if tx.send(packet).await.is_err() {
-								break;
-							}
+					let accepted = match source::receive(
+						&mut expected_ip,
+						SourceIp::from(addr.ip()),
+						addr,
+						addr.port(),
+						max_packet_size,
+						|| parse_udp_request_sync(&rx_buf[..len]),
+					) {
+						Ok(accepted) => accepted,
+						Err(Refusal::UnexpectedSource(ip)) => {
+							warn!(target: "udp", "Dropping UDP datagram from unexpected source {addr} (expected client IP {})", std::net::IpAddr::from(ip));
+							continue;
 						}
-						Err(e) => {
-							warn!(target: "udp", "Failed to parse SOCKS5 UDP header from {addr}: {e}");
+						Err(Refusal::Malformed(error)) => {
+							warn!(target: "udp", "Failed to parse SOCKS5 UDP header from {addr}: {error}");
+							continue;
 						}
+						Err(Refusal::Oversized) => continue,
+						Err(Refusal::Fragmented(frag)) => {
+							warn!(target: "udp", "Dropping fragmented SOCKS5 UDP datagram from {addr} (FRAG={frag}; reassembly is not supported)");
+							continue;
+						}
+					};
+					reply_peer.store(accepted.reply.map(Arc::new));
+					let packet = UdpPacket {
+						source: None,
+						target: convert_target_addr(&accepted.target),
+						payload: Bytes::copy_from_slice(accepted.payload),
+					};
+					if tx.send(packet).await.is_err() {
+						break;
 					}
 				}
 				Err(e) => {
@@ -251,19 +226,6 @@ fn target_addr_to_socket(t: &TargetAddr) -> SocketAddr {
 		TargetAddr::IPv4(ip, port) => SocketAddr::new((*ip).into(), *port),
 		TargetAddr::IPv6(ip, port) => SocketAddr::new((*ip).into(), *port),
 		TargetAddr::Domain(_, port) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), *port),
-	}
-}
-
-/// Unwrap an IPv4-mapped IPv6 address (`::ffff:V4`) back to IPv4 so that
-/// dual-stack relay sockets compare addresses on equal footing with caller-
-/// supplied IPv4 expectations.
-fn unmap_v4_mapped(ip: std::net::IpAddr) -> std::net::IpAddr {
-	match ip {
-		std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-			Some(v4) => std::net::IpAddr::V4(v4),
-			None => std::net::IpAddr::V6(v6),
-		},
-		v4 => v4,
 	}
 }
 
@@ -360,15 +322,16 @@ mod tests {
 	}
 
 	#[test]
-	fn unmap_v4_mapped_unwraps_only_mapped_addresses() {
+	fn source_comparison_matches_only_ipv4_mapped_ipv6() {
 		let v4 = Ipv4Addr::new(192, 168, 1, 1);
-		assert_eq!(unmap_v4_mapped(IpAddr::V6(v4.to_ipv6_mapped())), IpAddr::V4(v4));
-
-		let pure_v6: IpAddr = "2001:db8::1".parse().unwrap();
-		assert_eq!(unmap_v4_mapped(pure_v6), pure_v6);
-
-		let pure_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-		assert_eq!(unmap_v4_mapped(pure_v4), pure_v4);
+		let native = SourceIp::from(IpAddr::V4(v4));
+		let mapped = SourceIp::from(IpAddr::V6(v4.to_ipv6_mapped()));
+		assert!(native.same_host(mapped));
+		assert!(mapped.same_host(native));
+		assert!(!native.same_host(SourceIp::from(IpAddr::V6(v4.to_ipv6_compatible()))));
+		let v6 = SourceIp::from("2001:db8::1".parse::<IpAddr>().unwrap());
+		assert!(v6.same_host(v6));
+		assert!(!v6.same_host(native));
 	}
 
 	#[test]
