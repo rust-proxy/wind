@@ -48,7 +48,7 @@ fn cc_name(cc: crate::config::QuicCongestionControl) -> &'static str {
 
 /// Convert the backend-neutral [`Bbr2gcConfig`](crate::config::Bbr2gcConfig)
 /// onto quiche's native experimental `BbrParams`.
-fn quiche_bbr_params(c: &crate::config::Bbr2gcConfig) -> tokio_quiche::quiche::BbrParams {
+pub fn quiche_bbr_params(c: &crate::config::Bbr2gcConfig) -> tokio_quiche::quiche::BbrParams {
 	use tokio_quiche::quiche::BbrBwLoReductionStrategy as QuicheStrategy;
 
 	use crate::config::BbrBwLoReductionStrategy as Strategy;
