@@ -46,6 +46,23 @@ impl Display for CongestionControl {
 	}
 }
 
+#[cfg(feature = "quinn")]
+impl From<crate::quinn::CongestionControl> for CongestionControl {
+	fn from(cc: crate::quinn::CongestionControl) -> Self {
+		use crate::quinn::CongestionControl as Quinn;
+
+		match cc {
+			Quinn::Cubic => Self::Cubic,
+			Quinn::NewReno => Self::Reno,
+			Quinn::Bbr => Self::Bbr,
+			Quinn::Bbr3 => {
+				tracing::warn!(effective = Self::Bbr.effective_name(), "quiche does not support BBRv3");
+				Self::Bbr
+			}
+		}
+	}
+}
+
 impl From<CongestionControl> for QuicCongestionControl {
 	fn from(cc: CongestionControl) -> Self {
 		match cc {
