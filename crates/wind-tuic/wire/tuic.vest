@@ -1,8 +1,8 @@
 !BIG_ENDIAN
 
-// The public Header encoder can emit raw values. Readers validate both bytes.
-header = { version: u8, command: u8, }
 command_tag = enum { Auth = 0, Connect = 1, Packet = 2, Dissociate = 3, Heartbeat = 4, }
+const VERSION: u8 = 5
+header = { const version: VERSION, command: command_tag, }
 auth = { uuid: [u8; 16], token: [u8; 32], }
 packet = {
     assoc_id: u16,
@@ -10,15 +10,6 @@ packet = {
     frag_total: u8,
     frag_id: u8,
     size: u16,
-}
-
-// The public command codec handles the body after its tag has been read.
-command_body(@tag: command_tag) = choose(@tag) {
-    Auth => auth,
-    Connect => Nothing,
-    Packet => packet,
-    Dissociate => u16,
-    Heartbeat => Nothing,
 }
 
 address_tag = enum { Domain = 0, Ipv4 = 1, Ipv6 = 2, None = 255, }
@@ -32,6 +23,20 @@ address = {
         Ipv4 => ipv4,
         Ipv6 => ipv6,
         None => Nothing,
+    },
+}
+
+dissociate = u16
+packet_prefix = { packet: packet, address: address, }
+frame = {
+    const version: VERSION,
+    @command: command_tag,
+    body: choose(@command) {
+        Auth => auth,
+        Connect => address,
+        Packet => packet_prefix,
+        Dissociate => dissociate,
+        Heartbeat => Nothing,
     },
 }
 

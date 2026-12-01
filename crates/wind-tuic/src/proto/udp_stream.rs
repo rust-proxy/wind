@@ -4,20 +4,17 @@ use std::{
 	time::Duration,
 };
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use tokio::sync::mpsc;
-use tokio_util::codec::Encoder;
 use wind_core::{types::TargetAddr, udp::UdpPacket};
+use wind_tuic_wire::Packet;
 
 type UdpPacketTx = mpsc::Sender<UdpPacket>;
 
 use wind_quic::QuicConnection;
 
 use crate::{
-	proto::{
-		Address, AddressCodec, ClientProtoExt as _, CmdCodec, CmdType, Command, Header, HeaderCodec, UdpRelayMode,
-		packet_payload_size,
-	},
+	proto::{ClientProtoExt as _, UdpRelayMode, packet_datagram, packet_payload_size, packet_prefix_len},
 	udp::{DEFAULT_FRAGMENT_TIMEOUT, FragmentInfo, FragmentReassemblyBuffer, MAX_FRAGMENTS},
 };
 
@@ -104,20 +101,7 @@ impl<C: QuicConnection> UdpStream<C> {
 			return Ok(());
 		}
 
-		let addr_size = match packet.target {
-			TargetAddr::IPv4(..) => 1 + 4 + 2,  // Type (1) + IPv4 (4) + Port (2)
-			TargetAddr::IPv6(..) => 1 + 16 + 2, // Type (1) + IPv6 (16) + Port (2)
-			TargetAddr::Domain(ref domain, _) => {
-				let domain_len = domain.len();
-				if domain_len > 255 {
-					return Err(eyre::eyre!("Domain name too long"));
-				}
-				1 + 1 + domain_len + 2 // Type (1) + Length (1) + Domain + Port (2)
-			}
-		};
-
-		// Header (2 bytes) + Command (8 bytes) + Address
-		let header_overhead = 10 + addr_size;
+		let header_overhead = packet_prefix_len(Some(&packet.target))?;
 		// `saturating_sub` so that a transiently tiny `max_datagram_size`
 		// (well below the 10+addr_size header overhead) cannot underflow into
 		// `usize::MAX` and let an arbitrarily large payload sneak through the
@@ -137,24 +121,18 @@ impl<C: QuicConnection> UdpStream<C> {
 			return Ok(());
 		}
 
-		self.send_fragmented_packet(packet).await
+		self.send_fragmented_packet(packet, max_datagram_size, header_overhead).await
 	}
 
-	async fn send_fragmented_packet(&self, packet: UdpPacket) -> eyre::Result<()> {
+	async fn send_fragmented_packet(
+		&self,
+		packet: UdpPacket,
+		max_datagram_size: usize,
+		first_frag_header_overhead: usize,
+	) -> eyre::Result<()> {
 		let payload_len = packet.payload.len();
 
-		let first_frag_addr_size = match packet.target {
-			TargetAddr::IPv4(..) => 1 + 4 + 2,
-			TargetAddr::IPv6(..) => 1 + 16 + 2,
-			TargetAddr::Domain(ref domain, _) => 1 + 1 + domain.len() + 2,
-		};
-		// Subsequent fragments use Address::None which is only 1 byte
-		let subsequent_frag_addr_size = 1;
-
-		// Header (2 bytes) + Command (8 bytes) + Address
-		let max_datagram_size = self.connection.max_datagram_size().unwrap_or(1200);
-		let first_frag_header_overhead = 10 + first_frag_addr_size;
-		let subsequent_frag_header_overhead = 10 + subsequent_frag_addr_size;
+		let subsequent_frag_header_overhead = packet_prefix_len(None)?;
 		let first_frag_max_payload = max_datagram_size.saturating_sub(first_frag_header_overhead);
 		let subsequent_frag_max_payload = max_datagram_size.saturating_sub(subsequent_frag_header_overhead);
 
@@ -221,36 +199,18 @@ impl<C: QuicConnection> UdpStream<C> {
 
 			let fragment_payload = packet.payload.slice(offset..end);
 
-			// Allocate one buffer sized for header + payload so we can append
-			// without reallocation or an intermediate concat.
-			let header_overhead = if frag_id == 0 {
-				first_frag_header_overhead
-			} else {
-				subsequent_frag_header_overhead
-			};
-			let mut buf = BytesMut::with_capacity(header_overhead + fragment_payload.len());
-
-			HeaderCodec.encode(Header::new(CmdType::Packet), &mut buf)?;
-			CmdCodec(CmdType::Packet).encode(
-				Command::Packet {
+			let target = (frag_id == 0).then_some(&packet.target);
+			let combined_payload = packet_datagram(
+				Packet {
 					assoc_id: self.assoc_id,
 					pkt_id,
 					frag_total,
 					frag_id: frag_id as u8,
 					size: packet_payload_size(&fragment_payload)?,
 				},
-				&mut buf,
+				target,
+				&fragment_payload,
 			)?;
-
-			// Add target address (only in first fragment)
-			if frag_id == 0 {
-				AddressCodec.encode(packet.target.to_owned().into(), &mut buf)?;
-			} else {
-				AddressCodec.encode(Address::None, &mut buf)?;
-			}
-
-			buf.put_slice(&fragment_payload);
-			let combined_payload = buf.freeze();
 
 			// Per-packet diagnostics are kept at `trace`/`debug` — emitting at
 			// `info` for every fragment on a busy UDP path was expensive
@@ -415,7 +375,7 @@ mod tests {
 
 		// First fragment has full address
 		let first_frag_overhead = 2 + 8 + calculate_addr_size(&addr);
-		// Subsequent fragments use Address::None (1 byte)
+		// Subsequent fragments use the one-byte empty address
 		let subsequent_frag_overhead = 2 + 8 + 1;
 
 		let first_frag_max = MAX_DATAGRAM_SIZE - first_frag_overhead;
@@ -459,7 +419,7 @@ mod tests {
 
 		// First fragment has full address
 		let first_frag_overhead = 2 + 8 + calculate_addr_size(&addr);
-		// Subsequent fragments use Address::None (1 byte)
+		// Subsequent fragments use the one-byte empty address
 		let subsequent_frag_overhead = 2 + 8 + 1;
 
 		let first_frag_max = MAX_DATAGRAM_SIZE - first_frag_overhead;
@@ -689,14 +649,15 @@ mod tests {
 
 	/// Decode a wire `Packet` frame as produced by `send_udp` /
 	/// `send_fragmented_packet` into its command, target, and trailing payload.
-	fn decode_packet_frame(frame: &[u8]) -> (Command, TargetAddr, Bytes) {
-		let mut buf = frame;
-		let header = crate::proto::decode_header(&mut buf, "test").unwrap();
-		assert_eq!(header.command, CmdType::Packet);
-		let cmd = crate::proto::decode_command(CmdType::Packet, &mut buf, "test").unwrap();
-		let addr = crate::proto::decode_address(&mut buf, "test").unwrap();
-		let target = crate::proto::address_to_target(addr).unwrap();
-		(cmd, target, Bytes::copy_from_slice(buf))
+	fn decode_packet_frame(frame: &[u8]) -> (Packet, TargetAddr, Bytes) {
+		let mut buf = Bytes::copy_from_slice(frame);
+		assert_eq!(
+			crate::proto::decode_header(&mut buf, "test").unwrap(),
+			wind_tuic_wire::CommandTag::Packet
+		);
+		let (packet, addr, payload) = crate::proto::decode_packet(&mut buf).unwrap();
+		assert!(buf.is_empty());
+		(packet, addr.unwrap(), payload)
 	}
 
 	fn probe_packet(target: &TargetAddr, payload: &'static [u8]) -> UdpPacket {
@@ -705,6 +666,24 @@ mod tests {
 			target: target.clone(),
 			payload: Bytes::from_static(payload),
 		}
+	}
+
+	#[tokio::test]
+	async fn mtu_boundary_changes_only_fragment_fields_address_and_payload() {
+		let conn = RecordingConn::new(Some(20));
+		let stream = recording_stream(&conn, UdpRelayMode::Native);
+		let target = TargetAddr::IPv4([192, 0, 2, 1].into(), 0x1234);
+		stream.send_packet(probe_packet(&target, b"abc")).await.unwrap();
+		stream.send_packet(probe_packet(&target, b"abcdefghijklmn")).await.unwrap();
+		let frames = conn.datagrams();
+		let addressed = [1, 192, 0, 2, 1, 0x12, 0x34];
+		let expected = [
+			[&[5, 2, 0x12, 0x34, 0, 0, 1, 0, 0, 3][..], &addressed, b"abc"].concat(),
+			[&[5, 2, 0x12, 0x34, 0, 1, 3, 0, 0, 3][..], &addressed, b"abc"].concat(),
+			[&[5, 2, 0x12, 0x34, 0, 1, 3, 1, 0, 9, 0xff][..], b"defghijkl"].concat(),
+			[&[5, 2, 0x12, 0x34, 0, 1, 3, 2, 0, 2, 0xff][..], b"mn"].concat(),
+		];
+		assert_eq!(frames, expected);
 	}
 
 	/// Control: a peer that advertises DATAGRAM support keeps the datagram path
@@ -733,7 +712,7 @@ mod tests {
 		assert_eq!(decoded_target, target);
 		assert_eq!(
 			cmd,
-			Command::Packet {
+			Packet {
 				assoc_id: TEST_ASSOC_ID,
 				pkt_id: 0,
 				frag_total: 1,
@@ -784,7 +763,7 @@ mod tests {
 		assert_eq!(decoded_target, target);
 		assert_eq!(
 			cmd,
-			Command::Packet {
+			Packet {
 				assoc_id: TEST_ASSOC_ID,
 				pkt_id: 0,
 				frag_total: 1,
@@ -798,7 +777,7 @@ mod tests {
 		assert_eq!(decoded_target, target);
 		assert_eq!(
 			cmd,
-			Command::Packet {
+			Packet {
 				assoc_id: TEST_ASSOC_ID,
 				pkt_id: 1,
 				frag_total: 1,
@@ -835,7 +814,7 @@ mod tests {
 	// bytes that follow it.
 	// -----------------------------------------------------------------------
 
-	/// Regression (W36): the guard reports a `NumericOverflow` naming the
+	/// Regression (W36): the guard reports an overflow error naming the
 	/// offending field and value, and nothing reaches the wire.
 	#[tokio::test]
 	async fn oversized_payload_is_rejected_as_a_numeric_overflow() {
@@ -853,13 +832,7 @@ mod tests {
 			.await
 			.expect_err("a payload that does not fit `size` must be refused");
 
-		match err.downcast_ref::<crate::proto::ProtoError>() {
-			Some(crate::proto::ProtoError::NumericOverflow { field, num, .. }) => {
-				assert_eq!(field, "UDP payload size");
-				assert_eq!(num, &payload_len.to_string());
-			}
-			other => panic!("expected NumericOverflow, got {other:?}"),
-		}
+		assert_eq!(err.downcast_ref::<crate::proto::PayloadTooLarge>().unwrap().0, payload_len);
 		assert!(conn.datagrams().is_empty(), "a refused packet must not be sent as a datagram");
 		assert!(
 			conn.uni_streams().is_empty(),

@@ -9,78 +9,50 @@ pub fn parse_header(input: &[u8]) -> (r: PResult<Header>)
     HeaderFmt.parse(&input)
 }
 
-pub fn encode_header(header: &Header) -> (out: [u8; 2])
-    ensures
-        HeaderFmt.spec_parse(out@) == Some((2, header.deep_view())),
-{
-    proof {
-        reveal(<HeaderFmt as SpecByteLen>::byte_len);
-    }
-    let mut out = [0u8;2];
-    HeaderFmt.serialize(header, &mut out);
-    proof {
-        HeaderFmt.theorem_serialize_parse_roundtrip(header.deep_view());
-    }
-    out
-}
-
-proof fn command_tag_is_valid(tag: CommandTag)
-    ensures
-        CommandTagFmt.consistent(tag),
-{
-    reveal(CommandTag::into_structural);
-    match tag {
-        CommandTag::Auth
-        | CommandTag::Connect
-        | CommandTag::Packet
-        | CommandTag::Dissociate
-        | CommandTag::Heartbeat => {},
-    }
-}
-
 pub const PACKET_LEN: usize = 8;
 
-pub const MAX_COMMAND_BODY_LEN: usize = 48;
-
-pub open spec fn command_len(tag: CommandTag) -> int {
-    match tag {
-        CommandTag::Auth => MAX_COMMAND_BODY_LEN as int,
-        CommandTag::Connect | CommandTag::Heartbeat => 0,
-        CommandTag::Packet => PACKET_LEN as int,
-        CommandTag::Dissociate => 2,
-    }
-}
-
-pub fn parse_command<'a>(tag: CommandTag, input: &'a [u8]) -> (r: PResult<CommandBody<'a>>)
+pub fn parse_auth(input: &[u8]) -> (r: PResult<Auth<'_>>)
     ensures
-        vest_lib::core::exec::parser::parse_matches_spec(
-            r,
-            CommandBodyFmt::spec(tag).spec_parse(input@),
-        ),
-        r matches Ok((n, _)) ==> n == command_len(tag),
+        vest_lib::core::exec::parser::parse_matches_spec(r, AuthFmt.spec_parse(input@)),
+        r matches Ok((n, _)) ==> n == 48,
 {
     proof {
-        command_tag_is_valid(tag);
-    }
-    let fmt = CommandBodyFmt { tag };
-    let r = fmt.parse(&input);
-    proof {
-        fmt.lemma_parse_strict_consumption(input@);
-        fmt.lemma_parse_sound_value(input@);
-        reveal(<CommandBodyFmt as SpecByteLen>::byte_len);
+        AuthFmt.lemma_parse_sound_value(input@);
+        AuthFmt.lemma_parse_strict_consumption(input@);
         reveal(<AuthFmt as SpecByteLen>::byte_len);
-        reveal(<PacketFmt as SpecByteLen>::byte_len);
-        if let Ok((_, value)) = r {
-            match value.deep_view() {
-                CommandBodySpec::Auth(_)
-                | CommandBodySpec::Connect(_)
-                | CommandBodySpec::Packet(_)
-                | CommandBodySpec::Dissociate(_)
-                | CommandBodySpec::Heartbeat(_) => {},
-            }
-        }
     }
-    r
+    AuthFmt.parse(&input)
+}
+
+pub fn parse_packet(input: &[u8]) -> (r: PResult<Packet>)
+    ensures
+        vest_lib::core::exec::parser::parse_matches_spec(r, PacketFmt.spec_parse(input@)),
+        r matches Ok((n, _)) ==> n == PACKET_LEN,
+{
+    proof {
+        PacketFmt.lemma_parse_strict_consumption(input@);
+        reveal(<PacketFmt as SpecByteLen>::byte_len);
+    }
+    PacketFmt.parse(&input)
+}
+
+pub fn parse_dissociate(input: &[u8]) -> (r: PResult<u16>)
+    ensures
+        vest_lib::core::exec::parser::parse_matches_spec(r, DissociateFmt.spec_parse(input@)),
+        r matches Ok((n, _)) ==> n == 2,
+{
+    proof {
+        DissociateFmt.lemma_parse_strict_consumption(input@);
+        reveal(<DissociateFmt as SpecByteLen>::byte_len);
+    }
+    DissociateFmt.parse(&input)
+}
+
+pub fn parse_address_tag(input: &[u8]) -> (r: PResult<AddressTag>)
+    ensures
+        vest_lib::core::exec::parser::parse_matches_spec(r, AddressTagFmt.spec_parse(input@)),
+{
+    AddressTagFmt.parse(&input)
 }
 
 pub const MAX_ADDRESS_LEN: usize = 1 + 1 + u8::MAX as usize + 2;
@@ -155,47 +127,39 @@ pub fn payload_size(input: &[u8]) -> (size: Option<u16>)
     Some(size)
 }
 
-pub fn encode_command(tag: CommandTag, value: &CommandBody<'_>, out: &mut [u8]) -> (r: Result<
-    usize,
-    PreSerializeError,
->)
+pub fn address_size(value: &Address<'_>) -> (r: Result<usize, PreSerializeError>)
     ensures
-        r matches Ok(n) ==> n <= final(out).len() && CommandBodyFmt::spec(tag).spec_parse(
-            final(out)@.take(n as int),
-        ) == Some((n as int, value.deep_view())),
+        r matches Ok(n) ==> n == AddressFmt.byte_len(value.deep_view()),
 {
-    proof {
-        command_tag_is_valid(tag);
-    }
-    let fmt = CommandBodyFmt { tag };
-    let len = fmt.prepare(value)?;
-    if len > out.len() {
-        return Err(PreSerializeError::length_too_large());
-    }
-    let (bytes, _) = out.split_at_mut(len);
-    fmt.serialize(value, bytes);
-    proof {
-        fmt.theorem_serialize_parse_roundtrip(value.deep_view());
-        assert(out@.take(len as int) =~= fmt.spec_serialize(value.deep_view()));
-    }
-    Ok(len)
+    AddressFmt.prepare(value)
 }
 
-pub fn encode_address(value: &Address<'_>, out: &mut [u8]) -> (r: Result<usize, PreSerializeError>)
+/// The tag and TUIC version are derived here for every outgoing command.
+pub fn encode_frame(body: FrameBody<'_>, out: &mut [u8]) -> (r: Result<usize, PreSerializeError>)
     ensures
-        r matches Ok(n) ==> n <= final(out).len() && AddressFmt.spec_parse(
+        r matches Ok(n) ==> n <= final(out).len() && (FrameFmt.spec_parse(
             final(out)@.take(n as int),
-        ) == Some((n as int, value.deep_view())),
+        ) matches Some((used, frame)) && used == n && frame.version == 5 && frame.body
+            == body.deep_view()),
 {
-    let len = AddressFmt.prepare(value)?;
+    let command = match &body {
+        FrameBody::Auth(_) => CommandTag::Auth,
+        FrameBody::Connect(_) => CommandTag::Connect,
+        FrameBody::Packet(_) => CommandTag::Packet,
+        FrameBody::Dissociate(_) => CommandTag::Dissociate,
+        FrameBody::Heartbeat(_) => CommandTag::Heartbeat,
+    };
+    let frame = Frame { version: 5, command, body };
+    let len = FrameFmt.prepare(&frame)?;
     if len > out.len() {
         return Err(PreSerializeError::length_too_large());
     }
     let (bytes, _) = out.split_at_mut(len);
-    AddressFmt.serialize(value, bytes);
+    FrameFmt.serialize(&frame, bytes);
     proof {
-        AddressFmt.theorem_serialize_parse_roundtrip(value.deep_view());
-        assert(out@.take(len as int) =~= AddressFmt.spec_serialize(value.deep_view()));
+        reveal(<Frame as DeepView>::deep_view);
+        FrameFmt.theorem_serialize_parse_roundtrip(frame.deep_view());
+        assert(out@.take(len as int) =~= FrameFmt.spec_serialize(frame.deep_view()));
     }
     Ok(len)
 }

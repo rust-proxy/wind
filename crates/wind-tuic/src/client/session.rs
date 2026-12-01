@@ -14,7 +14,7 @@ use crate::proto::{ClientProtoExt, UdpStream as TuicUdpStream};
 
 /// Upper bound on a single TUIC UDP command frame read from a uni stream:
 /// header (2) + command (8) + longest address (259) + max payload (`u16`).
-const MAX_PACKET_FRAME: usize = 2 + wind_tuic_wire::PACKET_LEN + wind_tuic_wire::MAX_ADDRESS_LEN + u16::MAX as usize;
+const MAX_PACKET_FRAME: usize = crate::proto::MAX_PACKET_PREFIX + u16::MAX as usize;
 
 #[derive(Debug, PartialEq, Eq)]
 enum SessionEnd {
@@ -197,46 +197,29 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 		}
 	};
 
-	let cmd = match crate::proto::decode_command(header.command, &mut buf, "datagram") {
-		Ok(c) => c,
-		Err(e) => {
-			warn!(target: "tuic_out", "Failed to decode command: {e}");
-			return;
-		}
-	};
-
-	let crate::proto::Command::Packet {
-		assoc_id,
-		pkt_id,
-		frag_total,
-		frag_id,
-		size,
-	} = cmd
-	else {
-		warn!(target: "tuic_out", "Received non-Packet command in datagram: {cmd:?}");
+	if header != wind_tuic_wire::CommandTag::Packet {
+		warn!(target: "tuic_out", "Received non-Packet command in datagram: {header:?}");
 		return;
-	};
-
-	let addr = match crate::proto::decode_address(&mut buf, "UDP packet") {
-		Ok(a) => a,
+	}
+	let (
+		wind_tuic_wire::Packet {
+			assoc_id,
+			pkt_id,
+			frag_total,
+			frag_id,
+			size,
+		},
+		addr,
+		payload,
+	) = match crate::proto::decode_packet(&mut buf) {
+		Ok(packet) => packet,
 		Err(e) => {
-			warn!(target: "tuic_out", "Failed to decode address: {e}");
+			warn!(target: "tuic_out", "Failed to decode UDP packet: {e}");
 			return;
 		}
 	};
-
-	let payload = match crate::proto::decode_payload(size, &mut buf) {
-		Ok(payload) => payload,
-		Err(err) => {
-			warn!(target: "tuic_out", "Failed to decode UDP payload: {err}");
-			return;
-		}
-	};
-
-	let (target, has_address) = match crate::proto::address_to_target(addr) {
-		Ok(t) => (t, true),
-		Err(_) => (TargetAddr::IPv4(std::net::Ipv4Addr::UNSPECIFIED, 0), false),
-	};
+	let has_address = addr.is_some();
+	let target = addr.unwrap_or(TargetAddr::IPv4(std::net::Ipv4Addr::UNSPECIFIED, 0));
 
 	// `frag_id` is a raw wire byte, so widen it before the 1-based display:
 	// `frag_id + 1` overflows `u8` for a peer-sent `0xFF` (panic under

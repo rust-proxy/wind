@@ -11,14 +11,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [features]
 default = ["server", "client", "quinn", "quiche", "aws-lc-rs", "masquerade"]
-decode = []
-encode = []
-# The server decodes client requests AND encodes UDP response datagrams, so it
-# needs both codec directions (matching the former wind-tuiche `server` feature).
-# `dashmap` backs the server-only `ActiveConnections` registry (per-user limits +
-# active kick).
-server = ["decode", "encode", "dep:dashmap"]
-client = ["encode"]
+server = ["dep:dashmap"]
+client = []
 
 # HTTP/3 masquerade: when a connecting client speaks real HTTP/3 instead of TUIC,
 # pose as a genuine HTTP/3 web server by reverse-proxying to a configured upstream
@@ -65,13 +59,12 @@ wind-quic = { path = "../wind-quic", default-features = false }
 
 # Wire codecs (formerly in tuic-core)
 wind-tuic-wire = { path = "wire" }
-num_enum = "0.7"
-snafu = "0.9"
+hex = { package = "const-hex", version = "1" }
 
 # Async
 async-trait = "0.1"
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "sync", "io-util", "macros"] }
-tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
@@ -121,7 +114,6 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 tokio-stream = "0.1"
 eyre = "0.6"
 color-eyre = { version = "0.6", default-features = false }
-hex = { package = "const-hex", version = "1" }
 rcgen = "0.14"
 tempfile = "3"
 test-log = { version = "0.2", features = ["trace"] }

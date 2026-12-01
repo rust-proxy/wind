@@ -28,10 +28,11 @@ use wind_core::{
 	udp::{UdpPacket, UdpStream as CoreUdpStream},
 };
 use wind_quic::{QuicConnection, QuicError};
+use wind_tuic_wire::{self as wire, CommandTag};
 
 use crate::{
 	active::ActiveConnections,
-	proto::{CmdType, Command, UdpStream},
+	proto::{UdpStream, read_address_exact, read_header_exact, read_packet_exact},
 };
 
 #[cfg(feature = "masquerade")]
@@ -369,12 +370,12 @@ enum H3Stream<C: QuicConnection> {
 	Bi(C::SendStream, wind_quic::PrefixedRecv<C::RecvStream>),
 }
 
-/// Whether a 2-byte prefix is TUIC framing: `[VER, CmdType]` with `CmdType` in
-/// `Auth..=Heartbeat` (0..=4). An HTTP/3 stream-type / frame-type byte won't
-/// satisfy both, so this distinguishes the two even when an h3 stream happens
-/// to start with `VER`.
+/// Whether a 2-byte prefix is TUIC framing: `[VER, CommandTag]` with
+/// `CommandTag` in `Auth..=Heartbeat` (0..=4). An HTTP/3 stream-type /
+/// frame-type byte won't satisfy both, so this distinguishes the two even when
+/// an h3 stream happens to start with `VER`.
 fn is_tuic_prefix(prefix: [u8; 2]) -> bool {
-	crate::proto::parse_header(&prefix).is_ok()
+	wire::parse_header(&prefix).is_ok()
 }
 
 /// Read the 2-byte classifier prefix from a stream (`None` if it closes first).
@@ -812,22 +813,16 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 	mut recv: impl AsyncRead + Unpin + Send + 'static,
 	callback: CB,
 ) -> eyre::Result<()> {
-	let mut header_buf = [0u8; 2];
-	recv.read_exact(&mut header_buf)
-		.await
-		.map_err(|e| eyre::eyre!("Failed to read uni stream header: {}", e))?;
-	let header = crate::proto::decode_header(&mut &header_buf[..], "uni stream")?;
+	let header = read_header_exact(&mut recv, "uni stream").await?;
 
-	match header.command {
-		CmdType::Auth => {
+	match header {
+		CommandTag::Auth => {
 			let mut body = [0u8; 16 + 32];
 			recv.read_exact(&mut body)
 				.await
 				.map_err(|e| eyre::eyre!("Failed to read auth body: {}", e))?;
-			let cmd = crate::proto::decode_command(CmdType::Auth, &mut &body[..], "uni stream")?;
-			if let Command::Auth { uuid, token } = cmd
-				&& let Err(e) = handle_auth(&ctx, uuid, token).await
-			{
+			let (_, auth) = wire::parse_auth(&body).map_err(|e| eyre::eyre!("Invalid auth body: {e}"))?;
+			if let Err(e) = handle_auth(&ctx, Uuid::from_slice(auth.uuid)?, auth.token.try_into()?).await {
 				warn!("Authentication failed: {e}");
 			}
 		}
@@ -842,60 +837,20 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 			}
 
 			match cmd_type {
-				CmdType::Packet => {
-					let mut cmd_body = [0u8; wind_tuic_wire::PACKET_LEN];
-					recv.read_exact(&mut cmd_body)
-						.await
-						.map_err(|e| eyre::eyre!("Failed to read packet command: {}", e))?;
-					let cmd = crate::proto::decode_command(CmdType::Packet, &mut &cmd_body[..], "uni stream")?;
-					// `parse_command_body(Packet, ..)` yields only
-					// `Command::Packet { .. }`, so this arm cannot be taken
-					// today. It is an error return rather than a panic because
-					// the bytes come from the peer: a decoder disagreement must
-					// fail the media task, never abort it.
-					let Command::Packet {
-						assoc_id,
-						pkt_id,
-						frag_total,
-						frag_id,
-						size,
-					} = cmd
-					else {
-						return Err(eyre::eyre!("Packet command body decoded into a different command variant"));
-					};
-
-					// Read just the address, leaving the fragment payload on
-					// the stream.
-					let addr = read_address_exact(&mut recv)
-						.await
-						.wrap_err("Failed to read uni stream packet address")?;
-
-					// Payload bounded by u16 size (≤ 65535).
-					let mut payload = vec![0u8; size as usize];
-					if size > 0 {
-						recv.read_exact(&mut payload)
-							.await
-							.map_err(|e| eyre::eyre!("Failed to read packet payload: {}", e))?;
-					}
-					let payload = bytes::Bytes::from(payload);
-
-					let target_addr = match crate::proto::address_to_target(addr) {
-						Ok(t) => t,
-						Err(_) => wind_core::types::TargetAddr::IPv4(std::net::Ipv4Addr::UNSPECIFIED, 0),
-					};
-					handle_udp_packet(&ctx, assoc_id, pkt_id, frag_total, frag_id, target_addr, payload, &callback).await?;
+				CommandTag::Packet => {
+					let (packet, addr, payload) = read_packet_exact(&mut recv).await?;
+					handle_udp_packet(&ctx, packet, addr, payload, &callback).await?;
 				}
-				CmdType::Dissociate => {
+				CommandTag::Dissociate => {
 					let mut body = [0u8; 2];
 					recv.read_exact(&mut body)
 						.await
 						.map_err(|e| eyre::eyre!("Failed to read dissociate body: {}", e))?;
-					let cmd = crate::proto::decode_command(CmdType::Dissociate, &mut &body[..], "uni stream")?;
-					if let Command::Dissociate { assoc_id } = cmd {
-						handle_dissociate(&ctx, assoc_id).await?;
-					}
+					let (_, assoc_id) =
+						wire::parse_dissociate(&body).map_err(|e| eyre::eyre!("Invalid dissociate body: {e}"))?;
+					handle_dissociate(&ctx, assoc_id).await?;
 				}
-				CmdType::Heartbeat => {
+				CommandTag::Heartbeat => {
 					tracing::trace!("heartbeat received");
 				}
 				other => {
@@ -919,23 +874,14 @@ async fn handle_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 		return Ok(());
 	}
 
-	let mut header_buf = [0u8; 2];
-	recv.read_exact(&mut header_buf)
-		.await
-		.map_err(|e| eyre::eyre!("Failed to read header: {}", e))?;
-	let mut buf = &header_buf[..];
+	let header = read_header_exact(&mut recv, "bi stream").await?;
 
-	let header = crate::proto::decode_header(&mut buf, "bi stream")?;
-
-	match header.command {
-		CmdType::Connect => {
-			let _cmd = crate::proto::decode_command(CmdType::Connect, &mut [].as_ref(), "bi stream")?;
-
-			let addr = read_address_exact(&mut recv)
+	match header {
+		CommandTag::Connect => {
+			let target_addr = read_address_exact(&mut recv)
 				.await
-				.wrap_err("Failed to read connect address")?;
-
-			let target_addr = crate::proto::address_to_target(addr)?;
+				.wrap_err("Failed to read connect address")?
+				.ok_or_else(|| eyre::eyre!("Connect requires a target address"))?;
 
 			info!(target = %target_addr, "TCP connect");
 
@@ -961,7 +907,7 @@ async fn handle_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 			callback.handle_tcpstream(ctx, stream).await?;
 		}
 		_ => {
-			warn!("Unexpected command on bi stream: {:?}", header.command);
+			warn!("Unexpected command on bi stream: {:?}", header);
 		}
 	}
 
@@ -982,49 +928,17 @@ async fn handle_datagram<C: QuicConnection, CB: InboundCallback + Clone>(
 
 	let header = crate::proto::decode_header(&mut buf, "datagram")?;
 
-	match header.command {
-		CmdType::Packet => {
-			let cmd = crate::proto::decode_command(CmdType::Packet, &mut buf, "datagram")?;
-
-			if let Command::Packet {
-				assoc_id,
-				pkt_id,
-				frag_total,
-				frag_id,
-				size,
-			} = cmd
-			{
-				let addr = crate::proto::decode_address(&mut buf, "datagram packet")?;
-				let payload = crate::proto::decode_payload(size, &mut buf)?;
-
-				let target_addr = match crate::proto::address_to_target(addr) {
-					Ok(t) => t,
-					Err(_) => wind_core::types::TargetAddr::IPv4(std::net::Ipv4Addr::UNSPECIFIED, 0),
-				};
-
-				tracing::debug!(
-					assoc_id,
-					pkt_id,
-					frag = format_args!("{}/{}", frag_id, frag_total),
-					target = %target_addr,
-					payload_len = payload.len(),
-					"UDP datagram received",
-				);
-
-				handle_udp_packet(
-					&connection,
-					assoc_id,
-					pkt_id,
-					frag_total,
-					frag_id,
-					target_addr,
-					payload,
-					&callback,
-				)
-				.await?;
-			}
+	match header {
+		CommandTag::Packet => {
+			let (packet, addr, payload) = crate::proto::decode_packet(&mut buf)?;
+			tracing::debug!(
+				assoc_id = packet.assoc_id, pkt_id = packet.pkt_id,
+				frag = format_args!("{}/{}", packet.frag_id, packet.frag_total),
+				target = ?addr, payload_len = payload.len(), "UDP datagram received",
+			);
+			handle_udp_packet(&connection, packet, addr, payload, &callback).await?;
 		}
-		CmdType::Heartbeat => {
+		CommandTag::Heartbeat => {
 			tracing::trace!("UDP heartbeat received");
 		}
 		other => {
@@ -1117,17 +1031,21 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 	Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_udp_packet<C: QuicConnection, CB: InboundCallback + Clone>(
 	ctx: &Arc<InboundCtx<C>>,
-	assoc_id: u16,
-	pkt_id: u16,
-	frag_total: u8,
-	frag_id: u8,
-	target_addr: wind_core::types::TargetAddr,
+	packet: wire::Packet,
+	addr: Option<wind_core::types::TargetAddr>,
 	payload: bytes::Bytes,
 	callback: &CB,
 ) -> eyre::Result<()> {
+	let wire::Packet {
+		assoc_id,
+		pkt_id,
+		frag_total,
+		frag_id,
+		..
+	} = packet;
+	let target_addr = addr.unwrap_or(wind_core::types::TargetAddr::IPv4(std::net::Ipv4Addr::UNSPECIFIED, 0));
 	if frag_total == 0 {
 		tracing::debug!(assoc_id, pkt_id, "dropping packet with frag_total=0");
 		return Ok(());
@@ -1340,30 +1258,6 @@ async fn get_or_create_session<C: QuicConnection, CB: InboundCallback + Clone>(
 	Ok(session.into_value().tuic_stream.clone())
 }
 
-async fn read_address_exact<R: AsyncRead + Unpin>(recv: &mut R) -> eyre::Result<crate::proto::Address> {
-	use crate::proto::AddressType;
-
-	// Limit each read to address bytes. A Connect stream may already contain
-	// TCP application data after the port.
-	let mut raw = [0u8; wind_tuic_wire::MAX_ADDRESS_LEN];
-	recv.read_exact(&mut raw[..1]).await.wrap_err("Failed to read address type")?;
-	let (prefix, len) = match AddressType::from(raw[0]) {
-		AddressType::Domain => {
-			recv.read_exact(&mut raw[1..2])
-				.await
-				.wrap_err("Failed to read domain length")?;
-			(2, 2 + usize::from(raw[1]) + 2)
-		}
-		AddressType::IPv4 => (1, 1 + 4 + 2),
-		AddressType::IPv6 => (1, 1 + 16 + 2),
-		AddressType::None | AddressType::Other(_) => (1, 1),
-	};
-	recv.read_exact(&mut raw[prefix..len])
-		.await
-		.wrap_err("Failed to read address body")?;
-	crate::proto::decode_address(&mut &raw[..len], "stream address")
-}
-
 async fn handle_dissociate<C: QuicConnection>(connection: &InboundCtx<C>, assoc_id: u16) -> eyre::Result<()> {
 	connection.udp_sessions.remove(&assoc_id).await;
 	info!("Dissociated UDP session {}", assoc_id);
@@ -1392,9 +1286,9 @@ pub(super) mod tests {
 	use wind_core::{ConnectionHooks, InboundCallback, TuicAuthenticator, UserId, udp::UdpStream as CoreUdpStream};
 	use wind_quic::{QuicRecvStream, QuicSendStream};
 
-	// Brings in Arc, Duration, Ordering, CancellationToken, QuicError, CmdType,
-	// and the private helpers under test (`acceptor_loop`, `is_tuic_prefix`,
-	// `read_prefix`).
+	// Brings in Arc, Duration, Ordering, CancellationToken, QuicError,
+	// CommandTag, and the private helpers under test (`acceptor_loop`,
+	// `is_tuic_prefix`, `read_prefix`).
 	use super::*;
 
 	/// Visible to the sibling `server::masquerade` test module as well.
@@ -1924,9 +1818,9 @@ pub(super) mod tests {
 
 	#[tokio::test]
 	async fn stream_addresses_match_datagrams_and_leave_following_bytes_unread() {
-		use tokio_util::codec::Encoder as _;
+		use wind_core::types::TargetAddr;
 
-		use crate::proto::{Address, AddressCodec, decode_address};
+		use crate::proto::decode_address;
 
 		let mut ipv6 = vec![2];
 		let octets: [u8; 16] = std::array::from_fn(|i| i as u8);
@@ -1935,19 +1829,25 @@ pub(super) mod tests {
 		let mut longest = vec![0, 255];
 		longest.extend([b'a'; 255]);
 		longest.extend([0, 80]);
+		let packet = wire::Packet {
+			assoc_id: 1,
+			pkt_id: 2,
+			frag_total: 1,
+			frag_id: 0,
+			size: 0,
+		};
 		for (expected, wire) in [
-			(Address::None, vec![0xff]),
+			(None, vec![0xff]),
 			(
-				Address::IPv4([192, 0, 2, 1].into(), 0x1234),
+				Some(TargetAddr::IPv4([192, 0, 2, 1].into(), 0x1234)),
 				vec![1, 192, 0, 2, 1, 0x12, 0x34],
 			),
-			(Address::IPv6(octets.into(), 0x1234), ipv6),
-			(Address::Domain(String::new(), 80), vec![0, 0, 0, 80]),
-			(Address::Domain("a".repeat(255), 80), longest),
+			(Some(TargetAddr::IPv6(octets.into(), 0x1234)), ipv6),
+			(Some(TargetAddr::Domain(String::new(), 80)), vec![0, 0, 0, 80]),
+			(Some(TargetAddr::Domain("a".repeat(255), 80)), longest),
 		] {
-			let mut encoded = bytes::BytesMut::new();
-			AddressCodec.encode(expected.clone(), &mut encoded).unwrap();
-			assert_eq!(&encoded[..], wire);
+			let encoded = crate::proto::packet_datagram(packet, expected.as_ref(), &[]).unwrap();
+			assert_eq!(&encoded[2 + wire::PACKET_LEN..], wire);
 			for end in 0..wire.len() {
 				assert!(read_address_exact(&mut &wire[..end]).await.is_err());
 			}
@@ -1962,16 +1862,16 @@ pub(super) mod tests {
 		}
 	}
 
-	/// The 2-byte classifier must accept only `[VER, CmdType]` framing and
+	/// The 2-byte classifier must accept only `[VER, CommandTag]` framing and
 	/// reject anything an HTTP/3 stream would start with.
 	#[test]
 	fn is_tuic_prefix_distinguishes_tuic_from_h3() {
-		let auth = u8::from(CmdType::Auth);
-		let heartbeat = u8::from(CmdType::Heartbeat);
+		let auth = CommandTag::Auth as u8;
+		let heartbeat = CommandTag::Heartbeat as u8;
 
 		assert!(is_tuic_prefix([crate::proto::VER, auth]));
 		assert!(is_tuic_prefix([crate::proto::VER, heartbeat]));
-		// CmdType byte just past the valid range (Auth..=Heartbeat).
+		// CommandTag byte just past the valid range (Auth..=Heartbeat).
 		assert!(!is_tuic_prefix([crate::proto::VER, heartbeat + 1]));
 		// Correct command byte but wrong version byte.
 		assert!(!is_tuic_prefix([crate::proto::VER.wrapping_add(1), auth]));
@@ -2028,13 +1928,8 @@ pub(super) mod tests {
 		}
 	}
 
-	/// W41: the uni-stream `Packet` path must forward the datagram it decoded
-	/// instead of panicking. `decode_command(Packet, ..)` only ever yields
-	/// `Command::Packet`, so the removed `unreachable!` was not reachable
-	/// through this entry point and this test cannot distinguish the two: it
-	/// drives the real `handle_uni_stream` with the exact wire bytes a client
-	/// sends and pins the contract the guard now reports as an error — the
-	/// command must still decode into a `Packet` and reach the callback.
+	/// Drive the uni-stream reader with the bytes an independent TUIC client
+	/// sends.
 	#[tokio::test]
 	async fn uni_stream_packet_command_forwards_the_datagram_instead_of_panicking() {
 		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UdpPacket>();
@@ -2054,13 +1949,13 @@ pub(super) mod tests {
 		let ctx = Arc::new(ctx);
 
 		let payload = b"uni-stream-datagram";
-		let mut bytes = vec![crate::proto::VER, u8::from(CmdType::Packet)];
+		let mut bytes = vec![crate::proto::VER, CommandTag::Packet as u8];
 		bytes.extend_from_slice(&7u16.to_be_bytes()); // assoc_id
 		bytes.extend_from_slice(&1u16.to_be_bytes()); // pkt_id
 		bytes.push(1); // frag_total == 1: a complete datagram
 		bytes.push(0); // frag_id
 		bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-		bytes.push(0x01); // AddressType::IPv4
+		bytes.push(0x01); // AddressTag::Ipv4
 		bytes.extend_from_slice(&[127, 0, 0, 1]);
 		bytes.extend_from_slice(&8080u16.to_be_bytes());
 		bytes.extend_from_slice(payload);

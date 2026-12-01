@@ -673,17 +673,17 @@ mod tests {
 	/// One wire `Packet` frame exactly as [`dispatch_incoming_udp`] consumes
 	/// it.
 	///
-	/// `address = None` selects the address-less (`AddressType::None`) form,
+	/// `address = None` selects the address-less (`0xff`) form,
 	/// which logs through the second, otherwise identical, `info!` call.
 	fn packet_frame(frag_id: u8, frag_total: u8, address: Option<(std::net::Ipv4Addr, u16)>) -> bytes::Bytes {
 		use bytes::BufMut as _;
 
-		use crate::proto::{AddressType, CmdType, VER};
+		use crate::proto::VER;
 
 		const PAYLOAD: &[u8] = b"pong";
 		let mut frame = bytes::BytesMut::new();
 		frame.put_u8(VER);
-		frame.put_u8(CmdType::Packet.into());
+		frame.put_u8(2);
 		frame.put_u16(0x1234); // assoc_id
 		frame.put_u16(7); // pkt_id
 		frame.put_u8(frag_total);
@@ -691,11 +691,11 @@ mod tests {
 		frame.put_u16(PAYLOAD.len() as u16);
 		match address {
 			Some((ip, port)) => {
-				frame.put_u8(AddressType::IPv4.into());
+				frame.put_u8(1);
 				frame.put_slice(&ip.octets());
 				frame.put_u16(port);
 			}
-			None => frame.put_u8(AddressType::None.into()),
+			None => frame.put_u8(0xff),
 		}
 		frame.put_slice(PAYLOAD);
 		frame.freeze()
