@@ -2,6 +2,8 @@
 
 This index covers the runtime state machines in the Cargo workspace. Each row identifies the component that owns a transition. On a single connection, sending, receiving, and authentication can progress independently. To trace a stalled connection, identify which event the caller is waiting for and which component should produce it.
 
+See the [Verus index](VERSU.md) for the properties proved about these transitions and their runtime assumptions.
+
 ## Connections and streams
 
 | Owner | Transitions and observable behavior |

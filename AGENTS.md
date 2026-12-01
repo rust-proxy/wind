@@ -153,6 +153,9 @@ Update public documentation and examples when changing configuration, commands,
 defaults, features, or observable protocol behavior. Keep comments focused on
 the invariant or compatibility reason rather than restating the code.
 
+Keep the [Verus index](VERSU.md) in sync when adding, changing, or removing a
+verified guarantee, its production entry point, or its runtime assumptions.
+
 Do not create commits unless asked. AI-assisted code, configuration, build
 script, or substantial documentation commits must include the `Assisted-by:`
 trailer specified in `LLM.md`, after any sign-off line.
