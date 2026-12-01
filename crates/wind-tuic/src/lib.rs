@@ -35,6 +35,10 @@ pub mod server;
 #[cfg(all(feature = "client", not(verus_only)))]
 pub mod client;
 
+#[cfg(any(feature = "client", verus_only))]
+#[path = "client/association/slots.rs"]
+mod association_slots;
+
 #[cfg(all(feature = "quinn", not(verus_only)))]
 pub mod quinn;
 

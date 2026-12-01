@@ -1,14 +1,20 @@
 //! An association owns its slot and the connection on which it must dissociate.
 
 use std::{
+	convert::Infallible,
+	future::poll_fn,
 	sync::{
 		Arc,
 		atomic::{AtomicU16, Ordering},
 	},
+	task::Poll,
 	time::Duration,
 };
 
-use moka::{future::Cache, ops::compute::Op};
+use moka::{
+	future::Cache,
+	ops::compute::{CompResult, Op},
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
@@ -18,7 +24,10 @@ use wind_core::{
 };
 use wind_quic::QuicConnection;
 
-use crate::proto::{ClientProtoExt, UdpRelayMode, UdpStream, forward_remote_packet};
+use crate::{
+	association_slots::{Cleanup, IdScan, insertion, poll_cleanup},
+	proto::{ClientProtoExt, UdpRelayMode, UdpStream, forward_remote_packet},
+};
 
 const ABANDONED_DISSOCIATE_GRACE: Duration = Duration::from_secs(5);
 
@@ -82,22 +91,28 @@ impl<C: QuicConnection> RegisteredAssociation<C> {
 		options: &AssociationOptions,
 		cancel: &CancellationToken,
 	) -> eyre::Result<Option<Self>> {
-		for offset in 0..=u16::MAX {
+		let mut ids = IdScan::new(first);
+		while let Some(id) = ids.next() {
 			if cancel.is_cancelled() {
 				return Ok(None);
 			}
-			let id = first.wrapping_add(offset);
-			let entry = sessions
+			// The nonblocking compute shares the per-key exclusion used by
+			// finish: an ID whose previous owner is still queuing Dissociate
+			// can be skipped.
+			let Ok(result) = sessions
 				.entry(id)
-				.or_insert_with(async {
-					Arc::new(
-						UdpStream::new(connection.clone(), id, tx.clone())
-							.with_relay_mode(options.mode)
-							.with_gc_lifetime(options.gc_lifetime),
-					)
+				.and_try_compute_if_nobody_else(|entry| {
+					let put = insertion(entry.as_ref().map(|e| e.value()), || {
+						Arc::new(
+							UdpStream::new(connection.clone(), id, tx.clone())
+								.with_relay_mode(options.mode)
+								.with_gc_lifetime(options.gc_lifetime),
+						)
+					});
+					std::future::ready(Ok::<_, Infallible>(put.map_or(Op::Nop, Op::Put)))
 				})
 				.await;
-			if entry.is_fresh() {
+			if let CompResult::Inserted(entry) = result {
 				info!(target: "tuic_out", "Creating new UDP association: {id:#06x}");
 				return Ok(Some(Self {
 					id,
@@ -150,25 +165,34 @@ impl<C: QuicConnection> RegisteredAssociation<C> {
 		sessions
 			.entry(id)
 			.and_compute_with(|current| async move {
-				if !current.is_some_and(|entry| Arc::ptr_eq(entry.value(), &stream)) {
-					return Op::Nop;
-				}
-				tokio::select! {
-					biased;
-					result = connection.drop_udp(id) => {
-						if let Err(error) = result {
-							info!(target: "tuic_out", "Error dropping UDP association {id:#06x}: {error}");
+				// Both owning Arcs remain live throughout this compute, so
+				// allocation addresses distinguish a previous generation from
+				// its replacement.
+				let slot = current.as_ref().map(|entry| Arc::as_ptr(entry.value()).addr());
+				let owner = Arc::as_ptr(&stream).addr();
+				let mut notice = std::pin::pin!(async {
+					tokio::select! {
+						biased;
+						result = connection.drop_udp(id) => {
+							if let Err(error) = result {
+								info!(target: "tuic_out", "Error dropping UDP association {id:#06x}: {error}");
+							}
+						}
+						_ = shutdown.cancelled() => {}
+						_ = async {
+							cancel.cancelled().await;
+							tokio::time::sleep(ABANDONED_DISSOCIATE_GRACE).await;
+						} => {
+							warn!(target: "tuic_out", "Timed out dropping UDP association {id:#06x}");
 						}
 					}
-					_ = shutdown.cancelled() => {}
-					_ = async {
-						cancel.cancelled().await;
-						tokio::time::sleep(ABANDONED_DISSOCIATE_GRACE).await;
-					} => {
-						warn!(target: "tuic_out", "Timed out dropping UDP association {id:#06x}");
-					}
-				}
-				Op::Remove
+				});
+				poll_fn(|cx| match poll_cleanup(slot, owner, || notice.as_mut().poll(cx).is_ready()) {
+					Cleanup::Keep => Poll::Ready(Op::Nop),
+					Cleanup::Pending => Poll::Pending,
+					Cleanup::Remove => Poll::Ready(Op::Remove),
+				})
+				.await
 			})
 			.await;
 	}
@@ -246,4 +270,6 @@ mod tests {
 			.unwrap();
 		assert!(!sessions.contains_key(&8));
 	}
+
+	include!("association/tests.rs");
 }

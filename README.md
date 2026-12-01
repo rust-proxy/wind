@@ -43,6 +43,10 @@ The TUIC authentication state machine admits at most three attempts per connecti
 admission order. A successful attempt publishes one identity, and closing the connection prevents a late result from
 publishing it again. Credential checks and disconnect notifications are inputs to the verified transitions.
 
+The TUIC client scans the full 16-bit UDP association ID space once from any starting ID. Registration and cleanup
+use Moka’s atomic operation for a single key. A cleanup removes only its own stream, even if a newer association
+has already reused the same ID. See the [Moka single-key compute contract](https://docs.rs/moka/0.12.16/moka/future/struct.OwnedKeyEntrySelector.html#method.and_compute_with).
+
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh
