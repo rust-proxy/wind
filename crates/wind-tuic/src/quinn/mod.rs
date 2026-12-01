@@ -1,3 +1,4 @@
+#[cfg(feature = "client")]
 pub mod tls;
 pub mod utils;
 
