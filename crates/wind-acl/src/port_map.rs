@@ -63,18 +63,18 @@ fn disjoint(a: &Ports, b: &Ports) -> (yes: bool)
     }
 }
 
-pub(crate) open spec fn eligible_prefix(run: Seq<IrRule>, n: int, side: Side) -> bool {
-    &&& forall|i: int| 0 <= i < n ==> {
+pub(crate) open spec fn eligible_from(run: Seq<IrRule>, start: int, side: Side) -> bool {
+    &&& forall|i: int| start <= i < run.len() ==> {
         let rule = #[trigger] run[i];
         &&& rule.matches matches Match::Port { side: s, .. } && s == side
         &&& rule.stmts.len() == 0
     }
-    &&& forall|i: int, j: int| #![trigger run[i], run[j]] 0 <= i < j < n
+    &&& forall|i: int, j: int| #![trigger run[i], run[j]] start <= i < j < run.len()
         ==> separate(port(run[i]), port(run[j]))
 }
 
 pub(crate) open spec fn eligible(run: Seq<IrRule>, side: Side) -> bool {
-    run.len() > 0 && eligible_prefix(run, run.len() as int, side)
+    run.len() > 0 && eligible_from(run, 0, side)
 }
 
 pub(crate) open spec fn represents(map: VerdictMap, run: Seq<IrRule>) -> bool {
@@ -91,77 +91,83 @@ pub(crate) fn same_side(a: Side, b: Side) -> (same: bool)
     matches!((a, b), (Side::Src, Side::Src) | (Side::Dst, Side::Dst))
 }
 
-fn eligible_run(run: &[IrRule]) -> (side: Option<Side>)
-    ensures forall|s: Side| side == Some(s) <==> eligible(run@, s),
+// Adding earlier rules cannot make an ineligible suffix eligible.
+pub(crate) open spec fn blocked(run: Seq<IrRule>, until: int) -> bool {
+    forall|k: int, side: Side| 0 <= k < until ==> !#[trigger] eligible_from(run, k, side)
+}
+
+// Scan backwards. Once a rule conflicts with the suffix, every candidate
+// starting at or before it contains the same conflict. Return the first
+// start worth trying so the optimizer can still fold buckets in the prefix.
+fn eligible_run(run: &[IrRule]) -> (res: Result<Side, usize>)
+    requires run.len() > 0,
+    ensures match res {
+        Ok(side) => eligible(run@, side),
+        Err(n) => 0 < n <= run.len() && blocked(run@, n as int),
+    },
 {
-    if run.is_empty() { return None; }
-    let Match::Port { side, .. } = run[0].matches else { return None; };
-    let mut i = 0;
-    while i < run.len()
-        invariant
-            i <= run.len(),
-            run@[0].matches matches Match::Port { side: s, .. } && s == side,
-            eligible_prefix(run@, i as int, side),
-        decreases run.len() - i,
+    let last = run.len() - 1;
+    let Match::Port { side, .. } = &run[last].matches else {
+        assert(blocked(run@, run.len() as int));
+        return Err(run.len());
+    };
+    let mut start = run.len();
+    while start > 0
+        invariant start <= run.len(), last + 1 == run.len(),
+            run@[last as int].matches matches Match::Port { side: s, .. } && s == *side,
+            eligible_from(run@, start as int, *side),
+        decreases start,
     {
+        let i = start - 1;
         let rule = &run[i];
-        let Match::Port { side: actual, range } = &rule.matches else { return None; };
-        if !same_side(*actual, side) || !rule.stmts.is_empty() {
-            proof { assert forall|s: Side| !eligible(run@, s) by {
-                if eligible(run@, s) {
-                    assert(run@[0].matches matches Match::Port { side: s0, .. } && s0 == s);
-                    assert(run@[i as int].matches matches Match::Port { side: si, .. } && si == s);
-                }
-            } }
-            return None;
+        let Match::Port { side: actual, range } = &rule.matches else {
+            assert(blocked(run@, start as int));
+            return Err(start);
+        };
+        if !same_side(*actual, *side) || !rule.stmts.is_empty() {
+            assert(blocked(run@, start as int));
+            return Err(start);
         }
-        let mut j = 0;
-        while j < i
-            invariant
-                j <= i < run.len(),
-                *range == port(run@[i as int]),
-                eligible_prefix(run@, i as int, side),
-                forall|k: int| 0 <= k < j ==> separate(port(#[trigger] run@[k]), *range),
-            decreases i - j,
+        let mut j = start;
+        while j < run.len()
+            invariant i + 1 == start <= j <= run.len(), *rule == run@[i as int],
+                *range == port(*rule),
+                eligible_from(run@, start as int, *side),
+                forall|b: int| start <= b < j ==> separate(*range, port(#[trigger] run@[b])),
+            decreases run.len() - j,
         {
-            let Match::Port { range: other, .. } = &run[j].matches else { return None; };
-            if !disjoint(other, range) {
-                assert(!separate(port(run@[j as int]), port(run@[i as int])));
-                proof { assert forall|s: Side| !eligible(run@, s) by {
-                    if eligible(run@, s) { assert(separate(port(run@[j as int]), port(run@[i as int]))); }
-                } }
-                return None;
+            let Match::Port { range: other, .. } = &run[j].matches else { return Err(start); };
+            if !disjoint(range, other) {
+                assert(!separate(port(run@[i as int]), port(run@[j as int])));
+                assert(blocked(run@, start as int));
+                return Err(start);
             }
             j += 1;
         }
-        proof {
-            assert(eligible_prefix(run@, i as int, side));
-            assert(run@[i as int].matches matches Match::Port { side: s, .. } && s == side);
-            assert(run@[i as int].stmts.len() == 0);
-            assert forall|a: int, b: int| #![trigger run@[a], run@[b]] 0 <= a < b <= i implies
-                separate(port(run@[a]), port(run@[b])) by {
-                if b < i { assert(separate(port(run@[a]), port(run@[b]))); }
-            }
+        assert forall|a: int, b: int| #![trigger run@[a], run@[b]] i <= a < b < run.len()
+            implies separate(port(run@[a]), port(run@[b])) by {
+            if a > i { assert(separate(port(run@[a]), port(run@[b]))); }
         }
-        i += 1;
+        start = i;
     }
-    Some(side)
+    Ok(*side)
 }
 
-pub(crate) fn try_port_vmap(run: &mut [IrRule], maps: &mut Vec<VerdictMap>) -> (result: Option<IrRule>)
+pub(crate) fn try_port_vmap(run: &mut [IrRule], maps: &mut Vec<VerdictMap>) -> (result: Result<IrRule, usize>)
+    requires old(run).len() > 0,
     ensures
-        result.is_some() == (exists|side: Side| eligible(old(run)@, side)),
         match result {
-            Some(rule) => {
+            Ok(rule) => {
                 &&& rule.matches is Always && rule.stmts.len() == 0
                 &&& rule.verdict == Verdict::Map(old(maps).len())
                 &&& final(maps)@ == old(maps)@.push(final(maps)@.last())
                 &&& represents(final(maps)@.last(), old(run)@)
             },
-            None => final(maps)@ == old(maps)@ && final(run)@ == old(run)@,
+            Err(n) => final(maps)@ == old(maps)@ && final(run)@ == old(run)@
+                && 0 < n <= old(run).len() && blocked(old(run)@, n as int),
         },
 {
-    let Some(side) = eligible_run(run) else { return None; };
+    let side = eligible_run(run)?;
     let mut entries = Vec::with_capacity(run.len());
     let mut i = 0;
     while i < run.len()
@@ -176,13 +182,13 @@ pub(crate) fn try_port_vmap(run: &mut [IrRule], maps: &mut Vec<VerdictMap>) -> (
         // verdicts, including strings, without cloning.
         let mut source = IrRule { matches: Match::Always, stmts: Vec::new(), verdict: Verdict::Return };
         std::mem::swap(&mut source, &mut run[i]);
-        let Match::Port { range, .. } = source.matches else { return None; };
+        let Match::Port { range, .. } = source.matches else { return Err(run.len()); };
         entries.push((range, source.verdict));
         i += 1;
     }
     let map_id = maps.len();
     maps.push(VerdictMap { side, field: MapField::Port, entries, default: None });
-    Some(IrRule { matches: Match::Always, stmts: Vec::new(), verdict: Verdict::Map(map_id) })
+    Ok(IrRule { matches: Match::Always, stmts: Vec::new(), verdict: Verdict::Map(map_id) })
 }
 
 // Also specifies hand-written ordered maps with overlapping entries or defaults.

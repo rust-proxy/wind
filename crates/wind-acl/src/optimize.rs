@@ -124,7 +124,7 @@ fn port_end(rules: &[IrRule], i: usize) -> (end: usize)
 
 // One verified step consumes a nonempty run. Failed map candidates leave the run intact.
 #[verifier::loop_isolation(false)]
-fn fold_next(rules: &mut [IrRule], i: usize, sets: &mut Vec<NamedSet>, maps: &mut Vec<VerdictMap>,
+fn fold_next(rules: &mut [IrRule], i: usize, skip_ports_until: &mut usize, sets: &mut Vec<NamedSet>, maps: &mut Vec<VerdictMap>,
     Ghost(initial): Ghost<Seq<NamedSet>>) -> (result: (IrRule, usize))
     requires i < old(rules).len(), initial.is_prefix_of(old(sets)@),
     ensures
@@ -151,11 +151,16 @@ fn fold_next(rules: &mut [IrRule], i: usize, sets: &mut Vec<NamedSet>, maps: &mu
         }
         return (rule, j);
     }
-    let k = port_end(rules, i);
-    if k - i >= 2 {
-        if let Some(rule) = crate::port_map::try_port_vmap(&mut rules[i..k], maps) {
-            assert(rules@.skip(k as int) =~= old(rules)@.skip(k as int));
-            return (rule, k);
+    if i >= *skip_ports_until {
+        let k = port_end(rules, i);
+        if k - i >= 2 {
+            match crate::port_map::try_port_vmap(&mut rules[i..k], maps) {
+                Ok(rule) => {
+                    assert(rules@.skip(k as int) =~= old(rules)@.skip(k as int));
+                    return (rule, k);
+                }
+                Err(skip) => *skip_ports_until = i + skip,
+            }
         }
     }
     let mut rule = IrRule { matches: Match::Always, stmts: Vec::new(), verdict: Verdict::Return };
@@ -207,6 +212,7 @@ fn optimize_rules(mut rules: Vec<IrRule>, sets: &mut Vec<NamedSet>, maps: &mut V
     let ghost initial = sets@;
     let ghost mut cuts = seq![0int];
     let mut out = Vec::new();
+    let mut skip_ports_until = 0;
     let mut i = 0;
     while i < rules.len()
         invariant
@@ -218,7 +224,7 @@ fn optimize_rules(mut rules: Vec<IrRule>, sets: &mut Vec<NamedSet>, maps: &mut V
         let ghost before = rules@;
         let ghost old_sets = sets@;
         let ghost old_maps = maps@;
-        let (rule, end) = fold_next(&mut rules, i, sets, maps, Ghost(initial));
+        let (rule, end) = fold_next(&mut rules, i, &mut skip_ports_until, sets, maps, Ghost(initial));
         proof {
             assert(before.subrange(i as int, end as int) =~= orig.subrange(i as int, end as int));
             assert(before.skip(end as int) =~= before.skip(i as int).skip(end - i));
@@ -273,3 +279,33 @@ pub fn compile(mut rs: Ruleset) -> (out: Ruleset)
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::model::Side;
+
+	#[test]
+	fn late_overlap_skips_invalid_candidates_but_keeps_bucket_and_suffix_folds() {
+		let port = |range, verdict| IrRule {
+			matches: Match::Port { side: Side::Dst, range },
+			stmts: Vec::new(),
+			verdict,
+		};
+		let mut rules: Vec<_> = (1..=64)
+			.map(|p| port(p..=p, if p % 2 == 0 { Verdict::Drop } else { Verdict::Return }))
+			.collect();
+		rules[2].verdict = Verdict::Drop; // A same-verdict bucket starts at rule 1.
+		rules.push(port(1..=64, Verdict::Return));
+		rules.push(port(100..=100, Verdict::Drop));
+		let mut sets = Vec::new();
+		let mut maps = Vec::new();
+		assert!(matches!(crate::port_map::try_port_vmap(&mut rules, &mut maps), Err(64)));
+		let (out, _) = optimize_rules(rules, &mut sets, &mut maps);
+		assert_eq!(out.len(), 63);
+		assert!(matches!(out[1].matches, Match::InSet { .. }));
+		assert!(matches!(out[62].verdict, Verdict::Map(0)));
+		assert_eq!(maps[0].entries[0].0, 1..=64);
+		assert_eq!(maps[0].entries[1].0, 100..=100);
+	}
+}
