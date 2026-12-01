@@ -19,7 +19,7 @@ bytes = "1"
 async-trait = "0.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-nix = { version = "0.31", features = ["net"] }
+nix = { version = "0.32", features = ["net"] }
 
 [dev-dependencies]
 wind-core = { path = "../wind-core" }
