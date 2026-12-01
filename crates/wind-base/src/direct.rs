@@ -206,16 +206,7 @@ async fn connect_direct_tcp_socket2(
 	// TCP_FASTOPEN_CONNECT
 	enable_tcp_fastopen(&sock, opts.tfo);
 
-	sock.set_nonblocking(true)?;
-	// socket2::Socket::connect is blocking; run on the blocking pool.
-	let sock = tokio::task::spawn_blocking(move || -> std::io::Result<socket2::Socket> {
-		sock.connect(&addr.into())?;
-		Ok(sock)
-	})
-	.await??;
-	let std_stream: std::net::TcpStream = sock.into();
-	let tokio_stream = TcpStream::from_std(std_stream)?;
-	finish_tcp_stream(tokio_stream, opts)
+	connect_preconfigured_socket(sock, addr, opts).await
 }
 
 /// Create a TCP connection through `socket2` so `SO_MARK` (and other
@@ -263,16 +254,13 @@ async fn connect_direct_tcp_with_tfo(addr: SocketAddr, opts: &DirectOutboundOpts
 		let _ = opts.tfo;
 	}
 
+	connect_preconfigured_socket(sock, addr, opts).await
+}
+
+async fn connect_preconfigured_socket(sock: Socket, addr: SocketAddr, opts: &DirectOutboundOpts) -> eyre::Result<TcpStream> {
 	sock.set_nonblocking(true)?;
-	// socket2::Socket::connect is blocking; run on the blocking pool.
-	let sock = tokio::task::spawn_blocking(move || -> std::io::Result<socket2::Socket> {
-		sock.connect(&addr.into())?;
-		Ok(sock)
-	})
-	.await??;
-	let std_stream: std::net::TcpStream = sock.into();
-	let tokio_stream = TcpStream::from_std(std_stream)?;
-	finish_tcp_stream(tokio_stream, opts)
+	let stream = TcpSocket::from_std_stream(sock.into()).connect(addr).await?;
+	finish_tcp_stream(stream, opts)
 }
 
 /// Apply post-connect socket options common to both connection paths.
@@ -460,6 +448,33 @@ fn unmap_source(addr: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn tfo_connect_transfers_the_first_write() -> eyre::Result<()> {
+		use tokio::{io::AsyncReadExt, net::TcpListener};
+
+		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+		let opts = DirectOutboundOpts {
+			bind_ipv4: Some(Ipv4Addr::LOCALHOST),
+			bind_ipv6: None,
+			bind_device: None,
+			stream_timeout: Duration::ZERO,
+			tcp_keepalive: None,
+			ip_mode: None,
+			routing_mark: None,
+			tfo: true,
+			mptcp: false,
+		};
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let mut client = connect_direct_tcp(listener.local_addr()?, &opts).await?;
+			client.write_all(b"T").await?;
+			let (mut peer, _) = listener.accept().await?;
+			assert_eq!(peer.read_u8().await?, b'T');
+			Ok::<_, eyre::Report>(())
+		})
+		.await??;
+		Ok(())
+	}
 
 	#[test]
 	fn v4_target_is_mapped_only_on_dual_stack_socket() {
