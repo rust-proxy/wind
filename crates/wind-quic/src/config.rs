@@ -106,6 +106,9 @@ pub struct Bbr2gcConfig {
 /// [`TransportConfig::initial_window`] and ignores the rest.
 #[derive(Clone, Debug, Default)]
 pub struct CongestionTuning {
+	/// Maximum number of outstanding sent packets tracked per quiche
+	/// connection. Omitting the override preserves the backend's memory limit.
+	pub max_outstanding_sent_packets: Option<std::num::NonZeroUsize>,
 	/// Initial congestion window, in packets (quiche). `None` = backend
 	/// default.
 	pub initial_cwnd_packets: Option<usize>,

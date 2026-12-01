@@ -119,6 +119,9 @@ fn quic_settings(t: &TransportConfig) -> QuicSettings {
 
 	// Per-algorithm congestion-control tuning. `None` leaves quiche's default.
 	let cc = &t.cc;
+	if let Some(limit) = cc.max_outstanding_sent_packets {
+		s.max_outstanding_sent_packets = Some(limit.get());
+	}
 	if let Some(packets) = cc.initial_cwnd_packets {
 		s.initial_congestion_window_packets = packets;
 	}
@@ -375,6 +378,17 @@ mod tests {
 	use super::*;
 
 	const MIB: u64 = 1024 * 1024;
+
+	#[test]
+	fn quiche_outstanding_packet_limit() {
+		let mut t = TransportConfig::default();
+		assert_eq!(
+			quic_settings(&t).max_outstanding_sent_packets,
+			QuicSettings::default().max_outstanding_sent_packets
+		);
+		t.cc.max_outstanding_sent_packets = std::num::NonZeroUsize::new(100_000);
+		assert_eq!(quic_settings(&t).max_outstanding_sent_packets, Some(100_000));
+	}
 
 	#[test]
 	fn quic_settings_window_overrides() {
