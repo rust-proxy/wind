@@ -6201,6 +6201,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "vest",
+ "vest_lib",
+ "vstd",
  "wind-core",
  "windows-sys 0.61.2",
 ]

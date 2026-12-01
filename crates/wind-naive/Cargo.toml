@@ -3,6 +3,12 @@ name = "wind-naive"
 version.workspace = true
 edition.workspace = true
 
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
 [features]
 # Dynamic mode (default): load libcronet at runtime via dlopen / LoadLibrary.
 # Works on Linux, Windows, Android, and macOS with a shared library; iOS/tvOS
@@ -20,6 +26,8 @@ download = ["cronet-rs/download"]
 download-static = ["cronet-rs/download-static"]
 
 [dependencies]
+vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false, features = ["alloc"] }
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 # Cronet-based networking
 cronet-rs = { git = "https://github.com/rust-proxy/cronet-rs", rev = "e3ac0dd6b35b2d2b5af34f9ea67936762114ed25", default-features = false }
 
@@ -59,3 +67,6 @@ futures-util = "0.3"
 tar = { version = "0.4", default-features = false }
 url = "2"
 time = "0.3"
+
+[build-dependencies]
+vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6" }

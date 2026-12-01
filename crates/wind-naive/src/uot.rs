@@ -39,85 +39,24 @@ use std::io::{self, Read};
 
 use wind_core::types::TargetAddr;
 
+include!(concat!(env!("OUT_DIR"), "/uot.rs"));
+
 /// Magic CONNECT authority that signals UoT **v2** to a compatible server.
 pub const MAGIC_ADDRESS: &str = "sp.v2.udp-over-tcp.arpa";
 
 /// Protocol version implemented by this module.
 pub const VERSION: u8 = 2;
 
-// UoT packet codepoints differ from the SOCKS5 request header.
-const ATYP_IPV4: u8 = 0x00;
-const ATYP_DOMAIN: u8 = 0x02;
-const ATYP_IPV6: u8 = 0x01;
-
-/// Append an address (type + addr + 2-byte big-endian port), selecting the
-/// SOCKS5 request types or UoT packet types.
-///
-/// Returns an error for domains longer than 255 bytes, which cannot be encoded
-/// in the single length octet.
-fn write_addr(buf: &mut Vec<u8>, addr: &TargetAddr, request: bool) -> io::Result<()> {
+fn with_host<T>(addr: &TargetAddr, encode: impl FnOnce(generated::Host<'_>, u16) -> T) -> T {
 	match addr {
-		TargetAddr::IPv4(ip, port) => {
-			buf.push(if request { 0x01 } else { ATYP_IPV4 });
-			buf.extend_from_slice(&ip.octets());
-			buf.extend_from_slice(&port.to_be_bytes());
-		}
-		TargetAddr::IPv6(ip, port) => {
-			buf.push(if request { 0x04 } else { ATYP_IPV6 });
-			buf.extend_from_slice(&ip.octets());
-			buf.extend_from_slice(&port.to_be_bytes());
-		}
-		TargetAddr::Domain(host, port) => {
-			let bytes = host.as_bytes();
-			let len: u8 = bytes
-				.len()
-				.try_into()
-				.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "UoT domain longer than 255 bytes"))?;
-			buf.push(if request { 0x03 } else { ATYP_DOMAIN });
-			buf.push(len);
-			buf.extend_from_slice(bytes);
-			buf.extend_from_slice(&port.to_be_bytes());
-		}
+		TargetAddr::IPv4(ip, port) => encode(generated::Host::V4(&ip.octets()), *port),
+		TargetAddr::IPv6(ip, port) => encode(generated::Host::V6(&ip.octets()), *port),
+		TargetAddr::Domain(host, port) => encode(generated::Host::Domain(host.as_bytes()), *port),
 	}
-	Ok(())
 }
 
-/// Read a SOCKS5-encoded address from `r`.
-fn read_addr<R: Read>(r: &mut R) -> io::Result<TargetAddr> {
-	let mut atyp = [0u8; 1];
-	r.read_exact(&mut atyp)?;
-	match atyp[0] {
-		ATYP_IPV4 => {
-			let mut b = [0u8; 6];
-			r.read_exact(&mut b)?;
-			let ip = std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-			let port = u16::from_be_bytes([b[4], b[5]]);
-			Ok(TargetAddr::IPv4(ip, port))
-		}
-		ATYP_IPV6 => {
-			let mut b = [0u8; 18];
-			r.read_exact(&mut b)?;
-			let mut ip = [0u8; 16];
-			ip.copy_from_slice(&b[..16]);
-			let port = u16::from_be_bytes([b[16], b[17]]);
-			Ok(TargetAddr::IPv6(std::net::Ipv6Addr::from(ip), port))
-		}
-		ATYP_DOMAIN => {
-			let mut len = [0u8; 1];
-			r.read_exact(&mut len)?;
-			let len = len[0] as usize;
-			let mut buf = vec![0u8; len + 2];
-			r.read_exact(&mut buf)?;
-			let host = String::from_utf8(buf[..len].to_vec())
-				.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "UoT domain is not valid UTF-8"))?;
-			let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
-			Ok(TargetAddr::Domain(host, port))
-		}
-		other => Err(io::Error::new(
-			io::ErrorKind::InvalidData,
-			format!("UoT unknown address type {other:#04x}"),
-		)),
-	}
+fn domain_too_long() -> io::Error {
+	io::Error::new(io::ErrorKind::InvalidInput, "UoT domain longer than 255 bytes")
 }
 
 /// Encode the one-shot request header (`is_connect = false` + `destination`).
@@ -126,10 +65,7 @@ fn read_addr<R: Read>(r: &mut R) -> io::Result<TargetAddr> {
 /// routes each packet by its own per-packet address — but it must still be a
 /// well-formed address, so we pass the first datagram's target.
 pub fn encode_request(destination: &TargetAddr) -> io::Result<Vec<u8>> {
-	let mut buf = Vec::with_capacity(1 + 1 + 16 + 2);
-	buf.push(0u8); // is_connect = false
-	write_addr(&mut buf, destination, true)?;
-	Ok(buf)
+	with_host(destination, generated::request).ok_or_else(domain_too_long)
 }
 
 /// Encode a single packet frame: `address || u16 length || payload`.
@@ -137,19 +73,16 @@ pub fn encode_request(destination: &TargetAddr) -> io::Result<Vec<u8>> {
 /// Appends to `buf` so callers can coalesce the request header and the first
 /// packet into one write.
 pub fn encode_packet_into(buf: &mut Vec<u8>, destination: &TargetAddr, payload: &[u8]) -> io::Result<()> {
-	let len: u16 = payload
-		.len()
-		.try_into()
-		.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "UoT payload exceeds 65535 bytes"))?;
-	write_addr(buf, destination, false)?;
-	buf.extend_from_slice(&len.to_be_bytes());
-	buf.extend_from_slice(payload);
-	Ok(())
+	with_host(destination, |host, port| generated::append(buf, host, port, payload)).map_err(|err| match err {
+		generated::EncodeError::Domain => domain_too_long(),
+		generated::EncodeError::Payload => io::Error::new(io::ErrorKind::InvalidInput, "UoT payload exceeds 65535 bytes"),
+		generated::EncodeError::Capacity => io::Error::new(io::ErrorKind::InvalidInput, "UoT frame exceeds buffer capacity"),
+	})
 }
 
 /// Encode a single packet frame into a fresh buffer.
 pub fn encode_packet(destination: &TargetAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
-	let mut buf = Vec::with_capacity(19 + payload.len());
+	let mut buf = Vec::new();
 	encode_packet_into(&mut buf, destination, payload)?;
 	Ok(buf)
 }
@@ -158,14 +91,65 @@ pub fn encode_packet(destination: &TargetAddr, payload: &[u8]) -> io::Result<Vec
 ///
 /// A clean end-of-stream surfaces as [`io::ErrorKind::UnexpectedEof`].
 pub fn read_packet<R: Read>(r: &mut R) -> io::Result<(TargetAddr, Vec<u8>)> {
-	let addr = read_addr(r)?;
-	let mut len = [0u8; 2];
-	r.read_exact(&mut len)?;
-	let len = u16::from_be_bytes(len) as usize;
-	let mut payload = vec![0u8; len];
+	use generated::{PacketHeaderHost, PacketTag};
+
+	let mut buf = [0; generated::MAX_HEADER];
+	r.read_exact(&mut buf[..1])?;
+	let (_, tag) = generated::parse_tag(&buf[..1]).map_err(|_| {
+		io::Error::new(
+			io::ErrorKind::InvalidData,
+			format!("UoT unknown address type {:#04x}", buf[0]),
+		)
+	})?;
+	let is_domain = matches!(tag, PacketTag::Domain);
+	let start = if is_domain {
+		r.read_exact(&mut buf[1..2])?;
+		2
+	} else {
+		1
+	};
+	let end = generated::header_len(tag, buf[1]);
+	if is_domain {
+		// Preserve the address error before consuming the following payload
+		// length.
+		r.read_exact(&mut buf[start..end - 2])?;
+		std::str::from_utf8(&buf[2..end - 4]).map_err(|_| invalid_domain())?;
+		r.read_exact(&mut buf[end - 2..end])?;
+	} else {
+		r.read_exact(&mut buf[start..end])?;
+	}
+	let (_, header) = generated::parse_header(&buf[..end]).map_err(|_| invalid_header())?;
+	let addr = match header.host {
+		PacketHeaderHost::V4(ip) => {
+			let octets: [u8; 4] = ip.try_into().map_err(|_| invalid_header())?;
+			TargetAddr::IPv4(octets.into(), header.port)
+		}
+		PacketHeaderHost::V6(ip) => {
+			let octets: [u8; 16] = ip.try_into().map_err(|_| invalid_header())?;
+			TargetAddr::IPv6(octets.into(), header.port)
+		}
+		PacketHeaderHost::Domain(domain) => {
+			let host = String::from_utf8(domain.name.to_vec()).map_err(|_| invalid_domain())?;
+			TargetAddr::Domain(host, header.port)
+		}
+	};
+	let mut payload = vec![0; usize::from(header.length)];
 	r.read_exact(&mut payload)?;
+	generated::parse_data(header.length, &payload).map_err(|_| invalid_header())?;
 	Ok((addr, payload))
 }
+
+fn invalid_domain() -> io::Error {
+	io::Error::new(io::ErrorKind::InvalidData, "UoT domain is not valid UTF-8")
+}
+
+fn invalid_header() -> io::Error {
+	io::Error::new(io::ErrorKind::InvalidData, "Invalid UoT packet frame")
+}
+
+#[cfg(test)]
+#[path = "uot/tests.rs"]
+mod boundary_tests;
 
 #[cfg(test)]
 mod tests {

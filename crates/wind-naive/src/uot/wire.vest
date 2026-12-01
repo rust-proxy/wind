@@ -1,0 +1,26 @@
+!BIG_ENDIAN
+
+ipv4 = [u8; 4]
+ipv6 = [u8; 16]
+domain = { @length: u8, name: [u8; @length], }
+
+// The non-connect request uses SOCKS5 ATYP.
+const NON_CONNECT: u8 = 0
+request_tag = enum { V4 = 1, Domain = 3, V6 = 4, }
+request = {
+    const connect: NON_CONNECT,
+    @tag: request_tag,
+    host: choose(@tag) { V4 => ipv4, Domain => domain, V6 => ipv6, },
+    port: u16,
+}
+
+// Only the datagram header uses UoT address types. The next length bytes
+// belong to this packet, even when another packet is already on the stream.
+packet_tag = enum { V4 = 0, V6 = 1, Domain = 2, }
+packet_header = {
+    @tag: packet_tag,
+    host: choose(@tag) { V4 => ipv4, V6 => ipv6, Domain => domain, },
+    port: u16,
+    length: u16,
+}
+payload(@length: u16) = [u8; @length]

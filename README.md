@@ -28,10 +28,13 @@ preserve the routing decision, including the outbound or rejection reason, and t
 callbacks. The proof follows jumps, tail calls, returns, chain exhaustion and entry policy at the 64-level chain limit.
 The external domain/IP/protocol tests and legacy rule callbacks supply the connection-specific observations.
 Map indirection is iterative; an invalid index or a cycle produces a rejection within a number of lookups bounded by the map table length.
+The [UoT v2 schema](crates/wind-naive/src/uot/wire.vest) gives the Naive request and datagram their distinct address tags.
+For an encodable address and payload, reading an encoded datagram recovers its destination, port and payload and leaves the following bytes on the stream.
+
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh
-cargo +1.100.0 verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl --no-default-features --fwd-verus-args-to roots -- --no-cheating
+cargo +1.100.0 verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive --no-default-features --fwd-verus-args-to roots -- --no-cheating
 ```
 
 CI runs this command for x86_64 and i686 Linux.

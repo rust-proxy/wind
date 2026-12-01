@@ -1,3 +1,5 @@
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+
 //! Naive outbound using `cronet-rs` (Cronet-based CONNECT proxy).
 //!
 //! This crate provides [`NaiveOutbound`], an implementation of
