@@ -15,94 +15,49 @@ use tokio::{
 /// high bandwidth-delay-product links (a QUIC tunnel to a distant peer).
 const BUFFER_SIZE: usize = 64 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
-enum CopyPhase {
-	Reading,
-	Writing { position: usize, length: usize },
-	ShuttingDown,
-	Done,
+mod direction;
+use direction::{CopyDirection, Endpoints, Fault};
+
+struct TokioEndpoints<'io, 'task, R: ?Sized, W: ?Sized> {
+	reader: &'io mut R,
+	writer: &'io mut W,
+	cx: &'io mut Context<'task>,
 }
 
-struct CopyDirection {
-	buffer: Box<[u8]>,
-	phase: CopyPhase,
-	transferred: usize,
+fn completed<T>(poll: Poll<T>) -> Option<T> {
+	match poll {
+		Poll::Ready(value) => Some(value),
+		Poll::Pending => None,
+	}
 }
 
-impl CopyDirection {
-	fn new() -> Self {
-		Self {
-			buffer: vec![0; BUFFER_SIZE].into_boxed_slice(),
-			phase: CopyPhase::Reading,
-			transferred: 0,
-		}
+impl<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite + Unpin + ?Sized> Endpoints for TokioEndpoints<'_, '_, R, W> {
+	type Error = io::Error;
+
+	fn read(&mut self, buf: &mut [u8]) -> Option<io::Result<usize>> {
+		let mut buf = ReadBuf::new(buf);
+		completed(Pin::new(&mut *self.reader).poll_read(self.cx, &mut buf)).map(|result| result.map(|()| buf.filled().len()))
 	}
 
-	fn read_ended(&self) -> bool {
-		matches!(self.phase, CopyPhase::ShuttingDown | CopyPhase::Done)
+	fn write(&mut self, buf: &[u8]) -> Option<io::Result<usize>> {
+		completed(Pin::new(&mut *self.writer).poll_write(self.cx, buf))
 	}
 
-	// Each poll does at most one read and one write, keeping the other
-	// direction and the idle timer responsive even for always-ready streams.
-	fn poll_step<R, W>(
-		&mut self,
-		reader: &mut R,
-		writer: &mut W,
-		cx: &mut Context<'_>,
-		last_error: &mut Option<io::Error>,
-	) -> io::Result<bool>
-	where
-		R: AsyncRead + Unpin + ?Sized,
-		W: AsyncWrite + Unpin + ?Sized,
-	{
-		let mut progress = false;
-		if self.phase == CopyPhase::Reading {
-			let mut buffer = ReadBuf::new(&mut self.buffer);
-			let Poll::Ready(result) = Pin::new(reader).poll_read(cx, &mut buffer) else {
-				return Ok(false);
-			};
-			result?;
-			self.phase = match buffer.filled().len() {
-				0 => CopyPhase::ShuttingDown,
-				length => CopyPhase::Writing { position: 0, length },
-			};
-			progress = true;
-		}
+	fn shutdown(&mut self) -> Option<io::Result<()>> {
+		completed(Pin::new(&mut *self.writer).poll_shutdown(self.cx))
+	}
 
-		match &mut self.phase {
-			CopyPhase::Writing { position, length } => {
-				if let Poll::Ready(result) = Pin::new(writer).poll_write(cx, &self.buffer[*position..*length]) {
-					let written = result?;
-					if written == 0 {
-						return Err(io::ErrorKind::WriteZero.into());
-					}
-					*position += written;
-					self.transferred += written;
-					if *position == *length {
-						self.phase = CopyPhase::Reading;
-					}
-					progress = true;
-				}
-			}
-			CopyPhase::ShuttingDown => {
-				if let Poll::Ready(result) = Pin::new(writer).poll_shutdown(cx) {
-					if let Err(error) = result {
-						*last_error = Some(error);
-					}
-					self.phase = CopyPhase::Done;
-					progress = true;
-				}
-			}
-			CopyPhase::Done | CopyPhase::Reading => {}
+	fn fault(kind: Fault) -> io::Error {
+		match kind {
+			Fault::ZeroWrite => io::ErrorKind::WriteZero.into(),
+			Fault::InvalidCount => io::Error::new(io::ErrorKind::InvalidData, "stream reported more bytes than requested"),
 		}
-
-		Ok(progress)
 	}
 }
 
 /// Bidirectionally relay bytes between two duplex streams until BOTH sides
 /// have closed. The counts include bytes successfully written in each
-/// direction.
+/// direction and wrap modulo `usize::MAX + 1`.
 pub async fn copy_io<A, B>(a: &mut A, b: &mut B) -> (usize, usize, Option<std::io::Error>)
 where
 	A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -113,7 +68,8 @@ where
 
 /// Bidirectional relay with a half-close idle reaper. After either read half
 /// reaches EOF, the timeout also covers pending writes and shutdowns. A zero
-/// timeout disables the reaper. Counts include successfully written bytes.
+/// timeout disables the reaper. Counts include successfully written bytes and
+/// wrap modulo `usize::MAX + 1`.
 pub async fn copy_bidirectional<A, B>(
 	a: &mut A,
 	b: &mut B,
@@ -123,22 +79,38 @@ where
 	A: AsyncRead + AsyncWrite + Unpin + ?Sized,
 	B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-	let mut a2b = CopyDirection::new();
-	let mut b2a = CopyDirection::new();
+	let mut a2b = CopyDirection::new(vec![0; BUFFER_SIZE]);
+	let mut b2a = CopyDirection::new(vec![0; BUFFER_SIZE]);
 	let mut last_err = None;
 	let mut reaper: Option<Pin<Box<Sleep>>> = None;
 
 	poll_fn(|cx| {
-		let forward = a2b.poll_step(a, b, cx, &mut last_err);
-		let progress =
-			match forward.and_then(|forward| b2a.poll_step(b, a, cx, &mut last_err).map(|backward| forward || backward)) {
-				Ok(progress) => progress,
-				Err(error) => {
-					last_err = Some(error);
-					return Poll::Ready(());
-				}
-			};
-		if a2b.phase == CopyPhase::Done && b2a.phase == CopyPhase::Done {
+		let forward = a2b.poll_step(
+			&mut TokioEndpoints {
+				reader: a,
+				writer: b,
+				cx,
+			},
+			&mut last_err,
+		);
+		let progress = match forward.and_then(|forward| {
+			b2a.poll_step(
+				&mut TokioEndpoints {
+					reader: b,
+					writer: a,
+					cx,
+				},
+				&mut last_err,
+			)
+			.map(|backward| forward || backward)
+		}) {
+			Ok(progress) => progress,
+			Err(error) => {
+				last_err = Some(error);
+				return Poll::Ready(());
+			}
+		};
+		if a2b.is_done() && b2a.is_done() {
 			return Poll::Ready(());
 		}
 
@@ -160,7 +132,7 @@ where
 	})
 	.await;
 
-	(a2b.transferred, b2a.transferred, last_err)
+	(a2b.transferred(), b2a.transferred(), last_err)
 }
 
 #[cfg(test)]

@@ -35,10 +35,14 @@ The SOCKS5 UDP relay pins the preset or first observed client IP, including when
 IPv4 and its IPv4-mapped IPv6 form match the same client. A dropped datagram preserves the reply endpoint.
 A valid, unfragmented datagram within the payload limit can select a new port on that IP.
 
+For each direction of the TCP relay, successful writes form a prefix of the bytes read. A short write leaves the
+remaining suffix ready for the next poll. The relay requests shutdown for that writer only after EOF and after all
+bytes read in that direction have been written. Each returned byte count is the number of acknowledged bytes modulo `usize::MAX + 1`.
+
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh
-cargo +1.100.0 verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive -p wind-socks --no-default-features --fwd-verus-args-to roots -- --no-cheating
+cargo +1.100.0 verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core --no-default-features --fwd-verus-args-to roots -- --no-cheating
 ```
 
 CI runs this command for x86_64 and i686 Linux.
