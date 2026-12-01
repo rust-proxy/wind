@@ -67,14 +67,12 @@ impl FromStr for CongestionControl {
 }
 
 /// Build the quinn congestion-controller factory for `cc`.
-///
-/// `quinn-congestions` provides a single BBR implementation; both the `bbr`
-/// and `bbr3` config aliases map to it.
 pub fn congestion_controller_factory(
 	cc: CongestionControl,
 ) -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync + 'static> {
 	match cc {
-		CongestionControl::Bbr | CongestionControl::Bbr3 => Arc::new(quinn_congestions::bbr::BbrConfig::default()),
+		CongestionControl::Bbr => Arc::new(quinn_congestions::bbr::BbrConfig::default()),
+		CongestionControl::Bbr3 => Arc::new(quinn::congestion::Bbr3Config::default()),
 		CongestionControl::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
 		CongestionControl::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
 	}

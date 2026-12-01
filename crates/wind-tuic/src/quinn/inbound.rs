@@ -297,10 +297,13 @@ impl TuicInbound {
 	fn congestion_controller_factory(&self) -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync + 'static> {
 		let iw = self.opts.initial_window;
 		match self.opts.congestion_control {
-			// `quinn-congestions` provides a single BBR implementation; both
-			// the `bbr` and `bbr3` config aliases map to it.
-			CongestionControl::Bbr | CongestionControl::Bbr3 => {
+			CongestionControl::Bbr => {
 				let mut cfg = quinn_congestions::bbr::BbrConfig::default();
+				cfg.initial_window(iw);
+				Arc::new(cfg)
+			}
+			CongestionControl::Bbr3 => {
+				let mut cfg = quinn::congestion::Bbr3Config::default();
 				cfg.initial_window(iw);
 				Arc::new(cfg)
 			}
@@ -538,6 +541,32 @@ mod tests {
 				cert.signing_key.serialize_der(),
 			)),
 		}
+	}
+
+	#[test]
+	fn bbr3_builds_the_selected_controller_on_both_endpoints() {
+		use quinn::congestion::Bbr3;
+
+		let now = std::time::Instant::now();
+		let inbound = TuicInbound::new(
+			Arc::new(AppContext::default()),
+			TuicInboundOpts {
+				congestion_control: CongestionControl::Bbr3,
+				initial_window: 40_500,
+				..Default::default()
+			},
+		);
+		let controller = inbound.congestion_controller_factory().build(now, 1350);
+		assert_eq!(controller.initial_window(), 40_500);
+		assert!(controller.into_any().is::<Bbr3>());
+		let factory = super::super::utils::congestion_controller_factory;
+		assert!(factory(CongestionControl::Bbr3).build(now, 1350).into_any().is::<Bbr3>());
+		assert!(
+			factory(CongestionControl::Bbr)
+				.build(now, 1350)
+				.into_any()
+				.is::<quinn_congestions::bbr::Bbr>()
+		);
 	}
 
 	/// The server TLS config is built through `rustls`'s implicit
