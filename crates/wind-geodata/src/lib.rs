@@ -482,6 +482,34 @@ mod tests {
 	}
 
 	#[test]
+	fn ipv6_lookup_checks_only_the_selected_country_intervals() {
+		use crate::snapshot::RangeV6;
+
+		let split = 1u128 << 64;
+		let max = u128::MAX;
+		let mut snapshot = geoip_snapshot(Vec::new());
+		snapshot.geoip.countries[0].v6_start = 1;
+		snapshot.geoip.countries[0].v6_len = 3;
+		snapshot.geoip.v6_ranges = [(0, 1), (split - 2, split - 1), (split, split), (max - 1, max)]
+			.into_iter()
+			.map(|(start, end)| RangeV6 { start, end })
+			.collect();
+		let tmp = write_cache(&snapshot);
+		let geo = GeoData::open(tmp.path()).unwrap();
+		let lookup = geo.geoip_lookup();
+		for ip in [0, 1, split - 3, split - 2, split - 1, split, split + 1, max - 2, max - 1, max] {
+			let expected = snapshot.geoip.v6_ranges[1..].iter().any(|r| r.start <= ip && ip <= r.end);
+			assert_eq!(lookup("EVIL", IpAddr::V6(ip.into())), expected);
+		}
+
+		snapshot.geoip.v6_ranges[2].start = split - 1;
+		let invalid = write_cache(&snapshot);
+		assert!(
+			matches!(GeoData::open(invalid.path()), Err(GeoDataError::Validate(msg)) if msg.contains("geoip v6 ranges not sorted/disjoint"))
+		);
+	}
+
+	#[test]
 	fn open_accepts_ordered_slices() {
 		use crate::snapshot::{CategoryInfo, CountryInfo, GeoDataSnapshot, GeoIpIndex, GeoSiteIndex, RangeV4};
 

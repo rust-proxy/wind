@@ -10,6 +10,12 @@ impl ArchivedRangeV4 {
 	}
 }
 
+impl ArchivedRangeV6 {
+	fn bounds(&self) -> (u128, u128) {
+		(self.start.to_native(), self.end.to_native())
+	}
+}
+
 impl ArchivedGeoDataSnapshot {
 	/// Verify every category/country slice `[start, start + len)` lies within
 	/// its backing vector, that the name lists are sorted for the binary
@@ -44,17 +50,11 @@ impl ArchivedGeoDataSnapshot {
 		let mut prev: Option<&str> = None;
 		for c in gi.countries.iter() {
 			let v4_slice = check_slice(c.v4_start.to_native(), c.v4_len.to_native(), v4, "geoip v4")?;
-			ranges::validate_v4(v4_slice.start, v4_slice.end, |i| gi.v4_ranges[i].bounds()).map_err(|error| match error {
-				ranges::RangeError::Inverted(start, end) => format!("geoip v4 has an inverted range: {start} > {end}"),
-				ranges::RangeError::Overlap(start, prev) => {
-					format!("geoip v4 ranges not sorted/disjoint: {start} after {prev}")
-				}
-			})?;
+			ranges::v4::validate(v4_slice.start, v4_slice.end, |i| gi.v4_ranges[i].bounds())
+				.map_err(|e| e.message("geoip v4"))?;
 			let v6_slice = check_slice(c.v6_start.to_native(), c.v6_len.to_native(), v6, "geoip v6")?;
-			check_ranges(v6_slice, "geoip v6", |i| {
-				let r = &gi.v6_ranges[i];
-				(r.start.to_native(), r.end.to_native())
-			})?;
+			ranges::v6::validate(v6_slice.start, v6_slice.end, |i| gi.v6_ranges[i].bounds())
+				.map_err(|e| e.message("geoip v6"))?;
 			let name = c.name.as_str();
 			if let Some(p) = prev
 				&& p > name
@@ -93,31 +93,6 @@ fn check_ascending(v: &ArchivedVec<Archived<String>>, slice: Range<usize>, what:
 			return Err(format!("{what} not sorted: {p:?} before {cur:?}"));
 		}
 		prev = Some(cur);
-	}
-	Ok(())
-}
-
-/// Verify one country's slice of ranges is ascending and disjoint. The queries
-/// binary-search for the last range whose `start <= addr` and then assume at
-/// most one range can contain `addr`, so overlapping or out-of-order ranges
-/// would silently produce wrong answers.
-fn check_ranges<T: Ord + std::fmt::Debug + Copy>(
-	slice: Range<usize>,
-	what: &str,
-	get: impl Fn(usize) -> (T, T),
-) -> Result<(), String> {
-	let mut prev_end: Option<T> = None;
-	for i in slice {
-		let (start, end) = get(i);
-		if end < start {
-			return Err(format!("{what} has an inverted range: {start:?} > {end:?}"));
-		}
-		if let Some(pe) = prev_end
-			&& start <= pe
-		{
-			return Err(format!("{what} ranges not sorted/disjoint: {start:?} after {pe:?}"));
-		}
-		prev_end = Some(end);
 	}
 	Ok(())
 }
@@ -257,28 +232,11 @@ fn binary_search_country(cs: &ArchivedVec<ArchivedCountryInfo>, name: &str) -> O
 /// Snapshot validation checked these slice bounds and the order of its decoded
 /// intervals.
 fn range_contains_v4(ranges: &ArchivedVec<ArchivedRangeV4>, start: usize, len: usize, addr: u32) -> bool {
-	ranges::contains_v4(start, start + len, addr, |i| ranges[i].bounds())
+	ranges::v4::contains(start, start + len, addr, |i| ranges[i].bounds())
 }
 
 fn range_contains_v6(ranges: &ArchivedVec<ArchivedRangeV6>, start: usize, len: usize, addr: u128) -> bool {
-	if len == 0 {
-		return false;
-	}
-	let mut lo = start;
-	let mut hi = start + len;
-	while lo < hi {
-		let mid = lo + (hi - lo) / 2;
-		if ranges[mid].start.to_native() <= addr {
-			lo = mid + 1;
-		} else {
-			hi = mid;
-		}
-	}
-	if lo > start {
-		addr <= ranges[lo - 1].end.to_native()
-	} else {
-		false
-	}
+	ranges::v6::contains(start, start + len, addr, |i| ranges[i].bounds())
 }
 
 #[cfg(test)]
