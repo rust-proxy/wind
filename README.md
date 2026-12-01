@@ -39,6 +39,10 @@ For each direction of the TCP relay, successful writes form a prefix of the byte
 remaining suffix ready for the next poll. The relay requests shutdown for that writer only after EOF and after all
 bytes read in that direction have been written. Each returned byte count is the number of acknowledged bytes modulo `usize::MAX + 1`.
 
+The TUIC authentication state machine admits at most three attempts per connection. Credential results apply in
+admission order. A successful attempt publishes one identity, and closing the connection prevents a late result from
+publishing it again. Credential checks and disconnect notifications are inputs to the verified transitions.
+
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh

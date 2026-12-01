@@ -25,6 +25,10 @@ pub mod active;
 #[cfg(all(feature = "server", not(verus_only)))]
 pub use active::ActiveConnections;
 
+#[cfg(any(feature = "server", verus_only))]
+#[path = "server/authentication.rs"]
+mod authentication;
+
 #[cfg(all(feature = "server", not(verus_only)))]
 pub mod server;
 

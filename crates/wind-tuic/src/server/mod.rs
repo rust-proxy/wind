@@ -31,6 +31,7 @@ use wind_quic::{QuicConnection, QuicError};
 
 use crate::{
 	active::ActiveConnections,
+	authentication::{Admission, AuthState, Position, Rejection, Turn},
 	proto::{UdpStream, read_address_exact, read_header_exact, read_packet_exact},
 	wire::{self, CommandTag},
 };
@@ -146,20 +147,6 @@ async fn acceptor_loop<A, AccFut, HFut, AccFn, HFn>(
 	}
 }
 
-const MAX_AUTH_ATTEMPTS: u8 = 3;
-
-/// Complete Authenticate commands reserve a turn before any credential work.
-/// Only the next turn may verify or publish an identity on this connection.
-enum AuthState {
-	Pending { admitted: u8, failed: u8 },
-	Authenticated(UserId),
-	Closed(Option<UserId>),
-}
-
-impl AuthState {
-	const INITIAL: Self = Self::Pending { admitted: 0, failed: 0 };
-}
-
 struct InboundCtx<C: QuicConnection> {
 	fragment_gc: FragmentGc,
 	conn: C,
@@ -168,7 +155,7 @@ struct InboundCtx<C: QuicConnection> {
 	/// authenticated `user` onto it, so every later per-connection log line —
 	/// stream, datagram, relay — carries the user, not just the auth line.
 	conn_span: tracing::Span,
-	auth: watch::Sender<AuthState>,
+	auth: watch::Sender<AuthState<UserId>>,
 	users: Arc<HashMap<Uuid, String>>,
 	auth_timeout: Duration,
 	udp_sessions: Cache<u16, UdpSession<C>>,
@@ -193,36 +180,21 @@ struct InboundCtx<C: QuicConnection> {
 }
 
 impl<C: QuicConnection> InboundCtx<C> {
-	/// The authenticated user's identity, if the connection has authenticated.
+	/// The published identity remains available to already admitted requests,
+	/// the final traffic sample, and the disconnect hook.
 	fn user(&self) -> Option<UserId> {
-		match &*self.auth.borrow() {
-			AuthState::Authenticated(user) | AuthState::Closed(Some(user)) => Some(user.clone()),
-			_ => None,
-		}
+		self.auth.borrow().reported_user().cloned()
 	}
 
 	fn is_authenticated(&self) -> bool {
-		matches!(*self.auth.borrow(), AuthState::Authenticated(_))
+		self.auth.borrow().live_user().is_some()
 	}
 
-	async fn claim_authentication(&self) -> eyre::Result<()> {
-		enum Admission {
-			Turn(u8),
-			AlreadyAuthenticated,
-			Refused,
-		}
+	async fn claim_authentication(&self) -> eyre::Result<AuthAttempt<'_, C>> {
 		let mut admission = Admission::Refused;
-		self.auth.send_if_modified(|state| match state {
-			AuthState::Pending { admitted, .. } if *admitted < MAX_AUTH_ATTEMPTS => {
-				*admitted += 1;
-				admission = Admission::Turn(*admitted);
-				true
-			}
-			AuthState::Authenticated(_) => {
-				admission = Admission::AlreadyAuthenticated;
-				false
-			}
-			_ => false,
+		self.auth.send_if_modified(|state| {
+			admission = state.admit();
+			matches!(admission, Admission::Turn(_))
 		});
 		let turn = match admission {
 			Admission::Turn(turn) => turn,
@@ -233,80 +205,71 @@ impl<C: QuicConnection> InboundCtx<C> {
 			Admission::Refused => eyre::bail!("too many authentication attempts"),
 		};
 		let mut changes = self.auth.subscribe();
-		let state = changes
-			.wait_for(|state| match state {
-				AuthState::Pending { failed, .. } => *failed + 1 == turn,
-				_ => true,
-			})
-			.await?;
-		match *state {
-			AuthState::Pending { .. } => Ok(()),
+		let state = changes.wait_for(|state| state.position(&turn) != Position::Waiting).await?;
+		match state.position(&turn) {
+			Position::Ready => Ok(AuthAttempt { connection: self, turn }),
 			// An earlier turn succeeded while this command was queued.
-			AuthState::Authenticated(_) => eyre::bail!("already authenticated"),
-			AuthState::Closed(_) => eyre::bail!("connection closed"),
+			Position::AlreadyAuthenticated => eyre::bail!("already authenticated"),
+			Position::Closed => eyre::bail!("connection closed"),
+			Position::Waiting | Position::Spent => eyre::bail!("authentication turn is unavailable"),
 		}
-	}
-
-	fn reject_credentials(&self) {
-		let mut exhausted = false;
-		self.auth.send_if_modified(|state| {
-			let AuthState::Pending { failed, .. } = state else {
-				return false;
-			};
-			*failed += 1;
-			exhausted = *failed == MAX_AUTH_ATTEMPTS;
-			if exhausted {
-				*state = AuthState::Closed(None);
-			}
-			true
-		});
-		if exhausted {
-			self.conn.close(0, b"auth failed");
-		}
-	}
-
-	fn publish_identity(&self, user: UserId) -> bool {
-		self.auth.send_if_modified(|state| {
-			if !matches!(state, AuthState::Pending { .. }) {
-				return false;
-			}
-			// Serialize registration with teardown, including when a host auth
-			// hook resumes concurrently with peer disconnect.
-			if let Some(active) = &self.active {
-				active.register(self.conn_info.conn_id, user.clone(), self.conn_cancel.clone());
-			}
-			*state = AuthState::Authenticated(user);
-			true
-		})
 	}
 
 	fn finish_authentication(&self) {
-		let closed = self.auth.send_if_modified(|state| {
-			let user = match state {
-				AuthState::Closed(_) => return false,
-				AuthState::Authenticated(user) => Some(user.clone()),
-				AuthState::Pending { .. } => None,
-			};
-			*state = AuthState::Closed(user);
-			true
-		});
+		let closed = self.auth.send_if_modified(AuthState::disconnect);
 		if closed && let Some(active) = &self.active {
 			active.deregister(self.conn_info.conn_id);
 		}
 	}
 
-	fn close_pending_auth(&self, reason: &[u8]) -> bool {
-		let closed = self.auth.send_if_modified(|state| {
-			if matches!(state, AuthState::Pending { .. }) {
-				*state = AuthState::Closed(None);
-				return true;
-			}
-			false
-		});
+	fn close_pending_auth(&self, turn: Option<&Turn>, reason: &[u8]) -> bool {
+		let closed = self.auth.send_if_modified(|state| state.close_pending(turn));
 		if closed {
 			self.conn.close(0, reason);
 		}
 		closed
+	}
+}
+
+/// A credential turn stays bound to the connection that admitted it across
+/// every await. Results are checked again under the watch lock.
+struct AuthAttempt<'a, C: QuicConnection> {
+	connection: &'a InboundCtx<C>,
+	turn: Turn,
+}
+
+impl<C: QuicConnection> AuthAttempt<'_, C> {
+	fn reject_credentials(&self) {
+		let mut exhausted = false;
+		self.connection.auth.send_if_modified(|state| match state.reject(&self.turn) {
+			Rejection::Ignored => false,
+			Rejection::Retry => true,
+			Rejection::Exhausted => {
+				exhausted = true;
+				true
+			}
+		});
+		if exhausted {
+			self.connection.conn.close(0, b"auth failed");
+		}
+	}
+
+	fn publish_identity(&self, user: UserId) -> bool {
+		let connection = self.connection;
+		connection.auth.send_if_modified(|state| {
+			if !state.publish(&self.turn, user.clone()) {
+				return false;
+			}
+			// Registration and publication share the watch lock with teardown.
+			if let Some(active) = &connection.active {
+				active.register(connection.conn_info.conn_id, user, connection.conn_cancel.clone());
+			}
+			true
+		})
+	}
+
+	fn abort(&self, reason: &[u8]) {
+		self.connection.close_pending_auth(Some(&self.turn), reason);
 	}
 }
 
@@ -548,7 +511,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 		fragment_gc,
 		conn,
 		conn_span,
-		auth: watch::Sender::new(AuthState::INITIAL),
+		auth: watch::Sender::new(AuthState::initial()),
 		users,
 		auth_timeout,
 		udp_sessions,
@@ -578,7 +541,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 				tokio::select! {
 					_ = tokio::time::sleep(auth_timeout) => {
 						if !h3_phase.as_ref().is_some_and(|phase| *phase.borrow() == H3Phase::Active)
-							&& conn_auth.close_pending_auth(b"auth timeout")
+							&& conn_auth.close_pending_auth(None, b"auth timeout")
 						{
 							warn!("authentication timeout");
 						}
@@ -741,12 +704,12 @@ pub async fn serve_connection_with_gc<C, CB>(
 			info!("connection closed");
 		}
 	}
+	// Revoke outstanding credential turns before any asynchronous UDP cleanup.
+	connection.finish_authentication();
 	acceptor_cancel.cancel();
 	connection.udp_root_cancel.cancel();
 	connection.udp_sessions.invalidate_all();
 	connection.udp_sessions.run_pending_tasks().await;
-
-	connection.finish_authentication();
 
 	// Connection lifecycle: notify the disconnect hook (user is `None` if the
 	// connection never authenticated).
@@ -955,7 +918,7 @@ async fn handle_datagram<C: QuicConnection, CB: InboundCallback + Clone>(
 /// deadline. TLS errors and admission vetoes are terminal. Credential failures
 /// share a generic error for unknown users and incorrect tokens.
 async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, token: [u8; 32]) -> eyre::Result<()> {
-	connection.claim_authentication().await?;
+	let attempt = connection.claim_authentication().await?;
 
 	// Resolve the user's identity + password material via the auth hook,
 	// falling back to the static user map when no hook is set. Never
@@ -984,7 +947,7 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 	// resolves immediately. A failed handshake is reported as a generic auth
 	// failure so it does not leak whether the UUID exists.
 	if connection.conn.authenticated().await.is_err() {
-		connection.close_pending_auth(b"auth failed");
+		attempt.abort(b"auth failed");
 		return Err(eyre::eyre!("Invalid authentication"));
 	}
 
@@ -1003,11 +966,11 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 	let token_ok = diff == 0;
 
 	if !export_ok {
-		connection.close_pending_auth(b"auth failed");
+		attempt.abort(b"auth failed");
 		return Err(eyre::eyre!("Invalid authentication"));
 	}
 	let Some(user) = user.filter(|_| token_ok) else {
-		connection.reject_credentials();
+		attempt.reject_credentials();
 		return Err(eyre::eyre!("Invalid authentication"));
 	};
 
@@ -1019,11 +982,11 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 		&& let ConnectDecision::Reject(reason) = ch.on_authenticated(&connection.conn_info, &user).await
 	{
 		info!(uuid = %uuid, "authenticated user rejected by hook: {}", reason);
-		connection.close_pending_auth(b"rejected");
+		attempt.abort(b"rejected");
 		return Ok(());
 	}
 
-	if connection.publish_identity(user.clone()) {
+	if attempt.publish_identity(user.clone()) {
 		connection.conn_span.record("user", tracing::field::display(&user));
 		info!(uuid = %uuid, "authenticated");
 	}
@@ -1266,6 +1229,10 @@ async fn handle_dissociate<C: QuicConnection>(connection: &InboundCtx<C>, assoc_
 
 #[cfg(test)]
 pub(super) mod tests {
+	mod late_auth {
+		include!("auth_tests.rs");
+	}
+
 	use std::{
 		future, io,
 		net::Ipv4Addr,
@@ -2028,7 +1995,7 @@ pub(super) mod tests {
 			fragment_gc: FragmentGc::default(),
 			conn,
 			conn_span: tracing::Span::none(),
-			auth: watch::Sender::new(AuthState::INITIAL),
+			auth: watch::Sender::new(AuthState::initial()),
 			users: Arc::new(HashMap::new()),
 			auth_timeout: Duration::from_secs(1),
 			udp_sessions: Cache::builder().max_capacity(MAX_UDP_SESSIONS_PER_CONN).build(),
@@ -2060,13 +2027,13 @@ pub(super) mod tests {
 			let active = ActiveConnections::new();
 			let mut ctx = unauthenticated_test_ctx(DummyConn::default(), auth.clone());
 			ctx.active = Some(active.clone());
-			ctx.claim_authentication().await.unwrap();
+			let attempt = ctx.claim_authentication().await.unwrap();
 			if publish_first {
-				assert!(ctx.publish_identity(user.clone()));
+				assert!(attempt.publish_identity(user.clone()));
 				assert_eq!(active.count_for(&user), 1);
 			}
 			ctx.finish_authentication();
-			assert!(!ctx.publish_identity(user.clone()));
+			assert!(!attempt.publish_identity(user.clone()));
 			assert_eq!(active.count_for(&user), 0);
 			assert_eq!(ctx.user(), publish_first.then(|| user.clone()));
 			assert!(!ensure_authed(&ctx).await);
@@ -2146,7 +2113,7 @@ pub(super) mod tests {
 		});
 		let ctx = auth_test_ctx(conn, auth.clone());
 		// Hold the first turn as if its lookup were still running.
-		ctx.claim_authentication().await.unwrap();
+		let attempt = ctx.claim_authentication().await.unwrap();
 		let mut second = std::pin::pin!(handle_auth(&ctx, uuid, [0xFF; 32]));
 		let mut third = std::pin::pin!(handle_auth(&ctx, uuid, [0xAB; 32]));
 		assert!(futures_util::poll!(&mut second).is_pending());
@@ -2155,7 +2122,7 @@ pub(super) mod tests {
 		assert_eq!(auth.lookups.load(Ordering::SeqCst), 0);
 		assert!(obs.closes.lock().unwrap().is_empty());
 
-		ctx.reject_credentials();
+		attempt.reject_credentials();
 		assert!(second.await.is_err());
 		third.await.unwrap();
 		assert_eq!(ctx.user(), Some(UserId::from(uuid)));
