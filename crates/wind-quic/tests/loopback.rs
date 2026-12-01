@@ -219,6 +219,52 @@ async fn quinn_loopback() {
 }
 
 #[cfg(feature = "quiche")]
+#[tokio::test]
+async fn quiche_warns_on_nonzero_close_codes() {
+	use std::io::{Read, Seek};
+
+	use wind_quic::quiche;
+
+	let mut log = tempfile::tempfile().unwrap();
+	let subscriber = test_log::tracing_subscriber::fmt()
+		.with_max_level(tracing::Level::WARN)
+		.with_ansi(false)
+		.with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, transport) = configs(&cert, &key);
+	let addr = ([127, 0, 0, 1], 0).into();
+	let mut acceptor = quiche::bind_server(addr, &server_tls, &transport, None).await.unwrap();
+	let local = acceptor.local_addr();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		for code in [0, 37] {
+			let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(local, &client_tls, &transport));
+			let (server, client) = (server.unwrap(), client.unwrap());
+			client.close(code, b"test close");
+			tokio::join!(client.closed(), server.closed());
+		}
+	})
+	.await
+	.unwrap();
+
+	log.rewind().unwrap();
+	let mut output = String::new();
+	log.read_to_string(&mut output).unwrap();
+	let closes: Vec<_> = output
+		.lines()
+		.filter(|line| line.contains("QUIC connection closed with an error"))
+		.collect();
+	assert_eq!(closes.len(), 2, "{output}");
+	for side in ["local", "peer"] {
+		assert!(
+			closes.iter().any(|line| line.contains(side) && line.contains("code=37")),
+			"{output}"
+		);
+	}
+}
+
+#[cfg(feature = "quiche")]
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn quiche_loopback() {
 	use wind_quic::quiche;

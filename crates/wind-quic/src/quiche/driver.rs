@@ -923,7 +923,16 @@ impl ApplicationOverQuic for BridgeDriver {
 		Ok(())
 	}
 
-	fn on_conn_close<M: Metrics>(&mut self, qconn: &mut QuicheConnection, _metrics: &M, _result: &QuicResult<()>) {
+	fn on_conn_close<M: Metrics>(&mut self, qconn: &mut QuicheConnection, _metrics: &M, result: &QuicResult<()>) {
+		for (side, error) in [("local", qconn.local_error()), ("peer", qconn.peer_error())] {
+			if let Some(error) = error.filter(|error| error.error_code != 0) {
+				warn!(parent: &self.span, trace = qconn.trace_id(), side, code = error.error_code,
+					application = error.is_app, "QUIC connection closed with an error");
+			}
+		}
+		if let Err(error) = result {
+			warn!(parent: &self.span, trace = qconn.trace_id(), %error, "QUIC driver failed");
+		}
 		// Capture the final byte counts *before* waking `closed()` waiters: the
 		// traffic sampler's close-path read runs after this worker loop has
 		// exited, so this cached snapshot is its only source for the last
