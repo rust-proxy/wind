@@ -169,6 +169,7 @@ pub struct IrRule {
 
 /// An ordered list of rules plus a default policy verdict.
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub struct Chain {
 	pub name: String,
 	pub policy: Verdict,
@@ -177,6 +178,7 @@ pub struct Chain {
 
 /// The compiled program: sets, maps, chains, and the entry chain index.
 #[derive(Clone, Debug)]
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 pub struct Ruleset {
 	pub sets: Vec<NamedSet>,
 	pub maps: Vec<VerdictMap>,
@@ -184,11 +186,4 @@ pub struct Ruleset {
 	/// Index into [`Ruleset::chains`] of the base chain where evaluation
 	/// starts.
 	pub entry: usize,
-}
-
-impl Ruleset {
-	/// Find a chain index by name (used to resolve `Jump`/`Goto`).
-	pub(crate) fn chain_index(&self, name: &str) -> Option<usize> {
-		self.chains.iter().position(|c| c.name == name)
-	}
 }

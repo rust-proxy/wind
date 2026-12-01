@@ -575,6 +575,89 @@ MATCH,proxy
 }
 
 #[test]
+fn compile_preserves_repeated_nonterminal_verdicts_through_nested_maps() {
+	use std::cell::Cell;
+
+	// The first jump falls through. The identical second jump reaches a
+	// terminal verdict because its GeoIP lookup observes the second call.
+	let mut original = Ruleset::from_rules(parse("GEOIP,CN,second"), "unused");
+	original.chains[0].name = "probe".into();
+	original.maps = vec![
+		wind_acl::VerdictMap {
+			side: Side::Src,
+			field: MapField::Port,
+			entries: vec![],
+			default: Some(Verdict::Map(1)),
+		},
+		wind_acl::VerdictMap {
+			side: Side::Dst,
+			field: MapField::Port,
+			entries: vec![(80..=80, Verdict::Jump("probe".into()))],
+			default: None,
+		},
+	];
+	original.entry = 1;
+	original.chains.push(wind_acl::Chain {
+		name: "main".into(),
+		policy: Verdict::Forward("fallback".into()),
+		rules: vec![port_rule(80, Verdict::Map(0)), port_rule(80, Verdict::Map(0))],
+	});
+	for ruleset in [&original, &compile(original.clone())] {
+		let calls = Cell::new(0);
+		let lookup = |_: &str, _: IpAddr| {
+			calls.set(calls.get() + 1);
+			calls.get() == 2
+		};
+		let ctx = MatchContext {
+			dst_ip: Some("192.0.2.1".parse().unwrap()),
+			dst_port: Some(80),
+			geoip_lookup: Some(&lookup),
+			..Default::default()
+		};
+		assert_eq!(norm_action(&ruleset.route(&ctx)), Decision::Forward("second".into()));
+		assert_eq!(calls.get(), 2);
+	}
+}
+
+#[test]
+fn compile_preserves_the_chain_depth_boundary_after_a_port_fold() {
+	for (leaf_depth, expected) in [(63, "forward:leaf"), (64, "forward:policy")] {
+		let mut chains = vec![wind_acl::Chain {
+			name: "0".into(),
+			policy: Verdict::Forward("policy".into()),
+			rules: vec![
+				port_rule(80, Verdict::Goto("1".into())),
+				port_rule(81, Verdict::Jump("1".into())),
+			],
+		}];
+		for depth in 1..=leaf_depth {
+			let verdict = if depth == leaf_depth {
+				Verdict::Forward("leaf".into())
+			} else {
+				Verdict::Goto((depth + 1).to_string())
+			};
+			chains.push(wind_acl::Chain {
+				name: depth.to_string(),
+				policy: Verdict::Drop,
+				rules: vec![rule(Match::Always, verdict)],
+			});
+		}
+		let original = Ruleset {
+			chains,
+			sets: vec![],
+			maps: vec![],
+			entry: 0,
+		};
+		let compiled = compile(original.clone());
+		assert_eq!(compiled.maps.len(), 1);
+		for port in [80, 81] {
+			assert_eq!(decision_norm(&original, port), expected);
+			assert_eq!(decision_norm(&compiled, port), expected);
+		}
+	}
+}
+
+#[test]
 fn buckets_preserve_observable_predicate_order() {
 	use std::cell::Cell;
 

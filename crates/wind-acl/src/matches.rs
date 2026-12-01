@@ -19,6 +19,7 @@ pub(crate) enum Leaf<'a> {
     Ip(Side, &'a IpNet),
     Port(Side, &'a RangeInclusive<u16>),
     Proto(NetworkType),
+    #[cfg(verus_only)]
     Predicate(&'a Arc<Rule>),
 }
 
@@ -110,8 +111,8 @@ pub(crate) open spec fn interp<'a, F: Fn(Leaf<'a>) -> bool>(f: &F) -> Test<'a> {
     |l: Leaf<'a>| call_ensures(*f, (l,), true)
 }
 
-// Context-backed typed fields are stable. A legacy Predicate can call a
-// stateful lookup, so its return is deliberately unconstrained.
+// Context-backed typed fields are stable. The separate PredicateOracle owns
+// the observable effects of consulting a caller-supplied lookup.
 pub(crate) open spec fn fixed<'a, F: Fn(Leaf<'a>) -> bool>(f: &F) -> bool {
     forall|l: Leaf<'a>| {
         &&& #[trigger] call_requires(*f, (l,))
@@ -190,38 +191,154 @@ fn leaf<'a, F: Fn(Leaf<'a>) -> bool>(l: Leaf<'a>, f: &F) -> (hit: bool)
     b
 }
 
+#[cfg(verus_only)]
+pub(crate) type Effect = spec_fn(Arc<Rule>, int) -> (bool, int);
+
+// A legacy predicate can consult an external lookup. Equal environments return
+// the same answer and next environment; successive calls need not agree.
+pub(crate) trait PredicateOracle {
+    spec fn state(&self) -> int;
+    spec fn effect(&self) -> Effect;
+
+    fn predicate(&mut self, rule: &Arc<Rule>) -> (hit: bool)
+        ensures
+            final(self).effect() == old(self).effect(),
+            (hit, final(self).state()) == (old(self).effect())(*rule, old(self).state());
+}
+
+spec fn arity(m: Match) -> nat {
+    match m { Match::All(xs) | Match::Any(xs) => xs@.len(), _ => 0 }
+}
+
+// Evaluation of the remaining children of an All/Any starts at i. For
+// every other expression evaluation starts at its single node.
+spec fn eval_from(m: Match, i: nat, sets: Seq<NamedSet>, p: Test, e: Effect, s: int) -> (bool, int)
+    decreases m, arity(m) - i,
+{
+    match m {
+        Match::All(xs) | Match::Any(xs) => {
+            let all = m is All;
+            if i >= xs.len() { (all, s) } else {
+                let r = eval_from(xs@[i as int], 0, sets, p, e, s);
+                if r.0 != all { r } else { eval_from(m, i + 1, sets, p, e, r.1) }
+            }
+        },
+        Match::Not(x) => {
+            let r = eval_from(*x, 0, sets, p, e, s);
+            (!r.0, r.1)
+        },
+        Match::Predicate(rule) => e(rule, s),
+        _ => (truth(m, sets, p), s),
+    }
+}
+
+pub(crate) closed spec fn eval_effect(m: Match, sets: Seq<NamedSet>, p: Test, e: Effect, s: int) -> (bool, int) {
+    eval_from(m, 0, sets, p, e, s)
+}
+
+// Existing valid set IDs still refer to the same entries after compilation.
+proof fn extend_from(m: Match, i: nat, oldsets: Seq<NamedSet>, newsets: Seq<NamedSet>, p: Test, e: Effect, s: int)
+    requires valid(m, oldsets.len() as int), oldsets.is_prefix_of(newsets),
+    ensures eval_from(m, i, oldsets, p, e, s) == eval_from(m, i, newsets, p, e, s),
+    decreases m, arity(m) - i,
+{
+    reveal_with_fuel(eval_from, 2);
+    reveal_with_fuel(valid, 2);
+    match m {
+        Match::All(xs) | Match::Any(xs) => if i < xs.len() {
+            let child = xs@[i as int];
+            extend_from(child, 0, oldsets, newsets, p, e, s);
+            extend_from(m, i + 1, oldsets, newsets, p, e, eval_from(child, 0, oldsets, p, e, s).1);
+        },
+        Match::Not(x) => extend_from(*x, 0, oldsets, newsets, p, e, s),
+        Match::InSet { set, .. } => { assert(oldsets[set as int] == newsets[set as int]); },
+        _ => {},
+    }
+}
+
+pub(crate) proof fn extension(m: Match, oldsets: Seq<NamedSet>, newsets: Seq<NamedSet>, p: Test, e: Effect, s: int)
+    requires valid(m, oldsets.len() as int), oldsets.is_prefix_of(newsets),
+    ensures eval_effect(m, oldsets, p, e, s) == eval_effect(m, newsets, p, e, s),
+{
+    extend_from(m, 0, oldsets, newsets, p, e, s);
+}
+
+spec fn suffix_truth(m: Match, i: nat, sets: Seq<NamedSet>, p: Test) -> bool {
+    match m {
+        Match::Any(xs) => exists|j: int| i <= j < xs.len() && truth(#[trigger] xs@[j], sets, p),
+        Match::All(xs) => forall|j: int| i <= j < xs.len() ==> truth(#[trigger] xs@[j], sets, p),
+        _ => truth(m, sets, p),
+    }
+}
+
+proof fn pure_from(m: Match, i: nat, sets: Seq<NamedSet>, p: Test, e: Effect, s: int)
+    requires pure(m),
+    ensures eval_from(m, i, sets, p, e, s) == (suffix_truth(m, i, sets, p), s),
+    decreases m, arity(m) - i,
+{
+    reveal_with_fuel(eval_from, 2);
+    reveal_with_fuel(pure, 2);
+    reveal_with_fuel(truth, 2);
+    match m {
+        Match::All(xs) | Match::Any(xs) => if i < xs.len() {
+            let child = xs@[i as int];
+            pure_from(child, 0, sets, p, e, s);
+            assert(suffix_truth(child, 0, sets, p) == truth(child, sets, p)) by {
+                match child { Match::All(_) | Match::Any(_) => {}, _ => {} }
+            }
+            pure_from(m, i + 1, sets, p, e, s);
+        },
+        Match::Not(x) => {
+            pure_from(*x, 0, sets, p, e, s);
+            match *x { Match::All(_) | Match::Any(_) => {}, _ => {} }
+        },
+        _ => {},
+    }
+}
+
+pub(crate) proof fn pure_effect(m: Match, sets: Seq<NamedSet>, p: Test, e: Effect, s: int)
+    requires pure(m),
+    ensures eval_effect(m, sets, p, e, s) == (truth(m, sets, p), s),
+{
+    pure_from(m, 0, sets, p, e, s);
+    reveal_with_fuel(truth, 2);
+    match m { Match::All(_) | Match::Any(_) => {}, _ => {} }
+}
+
 #[verifier::loop_isolation(false)]
-pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool>(m: &'a Match, sets: &'a [NamedSet], f: &F) -> (hit: bool)
+pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
+    m: &'a Match, sets: &'a [NamedSet], f: &F, oracle: &mut O,
+) -> (hit: bool)
     requires valid(*m, sets.len() as int), fixed(f),
-    ensures pure(*m) ==> hit == truth(*m, sets@, interp(f)),
+    ensures
+        final(oracle).effect() == old(oracle).effect(),
+        (hit, final(oracle).state()) == eval_effect(*m, sets@, interp(f), old(oracle).effect(), old(oracle).state()),
     decreases *m,
 {
-    proof { reveal_with_fuel(valid, 2); reveal_with_fuel(truth, 2); reveal_with_fuel(pure, 2); }
+    proof {
+        reveal_with_fuel(eval_from, 2);
+        reveal_with_fuel(valid, 2);
+        reveal_with_fuel(truth, 2);
+    }
     match m {
-        Match::Any(xs) => {
+        Match::Any(xs) | Match::All(xs) => {
+            let all = matches!(m, Match::All(_));
             let mut i = 0;
             while i < xs.len()
-                invariant i <= xs.len(), forall|j: int| pure(*m) && 0 <= j < i ==> !truth(#[trigger] xs@[j], sets@, interp(f)),
-                decreases xs.len() - i,
-            {
-                if evaluate(&xs[i], sets, f) { return true; }
-                i += 1;
-            }
-            false
-        },
-        Match::All(xs) => {
-            let mut i = 0;
-            while i < xs.len()
-                invariant i <= xs.len(), forall|j: int| pure(*m) && 0 <= j < i ==> truth(#[trigger] xs@[j], sets@, interp(f)),
+                invariant
+                    i <= xs.len(),
+                    oracle.effect() == old(oracle).effect(),
+                    eval_from(*m, i as nat, sets@, interp(f), oracle.effect(), oracle.state())
+                        == eval_effect(*m, sets@, interp(f), old(oracle).effect(), old(oracle).state()),
                 decreases xs.len() - i,
             {
                 assert(valid(xs@[i as int], sets.len() as int));
-                if !evaluate(&xs[i], sets, f) { return false; }
+                if evaluate(&xs[i], sets, f, oracle) != all { return !all; }
                 i += 1;
             }
-            true
+            all
         },
-        Match::Not(x) => !evaluate(x, sets, f),
+        Match::Not(x) => !evaluate(x, sets, f, oracle),
         Match::Always => true,
         Match::Domain(DomainTest::Exact(d)) => leaf(Leaf::Exact(d), f),
         Match::Domain(DomainTest::Suffix(s)) => leaf(Leaf::Suffix(s), f),
@@ -229,7 +346,7 @@ pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool>(m: &'a Match, sets: &'a [Nam
         Match::Ip {side, net} => leaf(Leaf::Ip(*side, net), f),
         Match::Port {side, range} => leaf(Leaf::Port(*side, range), f),
         Match::Proto(n) => leaf(Leaf::Proto(*n), f),
-        Match::Predicate(r) => f(Leaf::Predicate(r)),
+        Match::Predicate(r) => oracle.predicate(r),
         Match::InSet {side, set} => in_set(&sets[*set].data, *side, f),
     }
 }

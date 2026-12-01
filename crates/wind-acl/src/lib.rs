@@ -38,20 +38,31 @@
 //!   asn, geosite, process, uid, dscp, inbound, domain wildcard/regex, and the
 //!   `AND`/`OR`/`NOT`/`SUB-RULE` compounds — is carried as [`Match::Predicate`]
 //!   and still evaluates correctly.
-//! * The optimizer implements Pass 1 (contiguous same-verdict bucketing, always
-//!   safe) and Pass 2 (port verdict maps over disjoint keys). IP/domain verdict
-//!   maps and the optional non-adjacent hoisting (spec §7.6) are future work.
+//! * The optimizer implements Pass 1 (contiguous typed leaves sharing a
+//!   terminal verdict) and Pass 2 (port verdict maps over disjoint keys).
+//!   IP/domain verdict maps and the optional non-adjacent hoisting (spec §7.6)
+//!   are future work.
 
 mod bucket;
 mod embed;
+#[cfg(not(verus_only))]
 mod engine;
+#[cfg(verus_only)]
+mod equivalence;
+#[cfg(not(verus_only))]
 mod eval;
 mod matches;
 mod model;
 mod optimize;
 mod port_map;
+#[cfg(verus_only)]
+mod route_equivalence;
+mod routing;
+#[cfg(verus_only)]
+mod scan_equivalence;
 pub mod syntax;
 
+#[cfg(not(verus_only))]
 pub use engine::{AclEngine, AclEngineBuilder, GuardConfig};
 pub use model::{
 	Chain, DomainSet, DomainTest, IrRule, MapField, Match, NamedSet, Ruleset, SetData, Side, Statement, Verdict, VerdictMap,

@@ -13,129 +13,46 @@
 //! (`::ffff:10.0.0.1`) is judged by the IPv4 CIDR it embeds — exactly as the
 //! legacy `Rule::matches` reference does for [`Match::Predicate`].
 
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
 
 use wind_core::RouteAction;
-use wind_rule::{MatchContext, net_contains_ip};
+use wind_rule::{MatchContext, Rule, net_contains_ip};
 
-use crate::model::{MapField, Match, Ruleset, Side, Verdict};
+use crate::{
+	matches::{Leaf, PredicateOracle},
+	model::{Ruleset, Side},
+	routing::{self, Resolution},
+};
 
-/// Guard against malformed `Jump`/`Goto` cycles.
-const MAX_CHAIN_DEPTH: usize = 64;
+struct LegacyPredicate<'ctx, 'data>(&'ctx MatchContext<'data>);
 
-/// The outcome of evaluating a chain.
-enum Resolution {
-	Forward(String),
-	Reject(String),
-	Drop,
-	/// The chain ran out of rules without a terminal verdict: scan the next
-	/// rule of the calling chain (or, for a `Goto` target, of the chain
-	/// containing the `Goto`), or apply the entry `policy` at the top
-	/// level.
-	Fallthrough,
-	/// [`Verdict::Return`]: pop out of the chain being evaluated instead of
-	/// scanning its remaining rules. The caller resumes at the rule after the
-	/// `Jump` that invoked the chain; past the entry chain, [`Ruleset::route`]
-	/// applies the entry `policy`.
-	Returned,
+impl PredicateOracle for LegacyPredicate<'_, '_> {
+	fn predicate(&mut self, rule: &Arc<Rule>) -> bool {
+		rule.matches(self.0)
+	}
 }
 
 impl Ruleset {
-	/// Classify a connection, returning a [`RouteAction`].
-	///
-	/// `Drop` is surfaced as a `Reject` (the legacy [`RouteAction`] has no drop
-	/// variant); the degenerate embedding never produces `Drop`, so this only
-	/// affects hand-built rulesets.
+	/// Classify a connection using the shared, depth-limited chain interpreter.
 	pub fn route(&self, ctx: &MatchContext) -> RouteAction {
-		match self.eval_chain(self.entry, ctx, 0) {
-			Resolution::Forward(o) => RouteAction::Forward(o),
-			Resolution::Reject(r) => RouteAction::Reject(r),
-			Resolution::Drop => RouteAction::Reject("dropped".to_string()),
-			// Both a chain that ran out of rules and a `Return` that popped
-			// past the entry chain apply the entry policy. `policy` is a
-			// terminal verdict by construction.
-			Resolution::Fallthrough | Resolution::Returned => match self.resolve_policy(self.entry, ctx) {
-				Resolution::Forward(o) => RouteAction::Forward(o),
-				Resolution::Reject(r) => RouteAction::Reject(r),
-				_ => RouteAction::Reject("no matching rule and non-terminal policy".to_string()),
-			},
-		}
-	}
-
-	fn resolve_policy(&self, chain: usize, ctx: &MatchContext) -> Resolution {
-		let policy = self.chains[chain].policy.clone();
-		self.apply_verdict(&policy, ctx, 0)
-	}
-
-	fn eval_chain(&self, chain: usize, ctx: &MatchContext, depth: usize) -> Resolution {
-		if depth >= MAX_CHAIN_DEPTH {
-			return Resolution::Fallthrough;
-		}
-		for rule in &self.chains[chain].rules {
-			if !self.match_expr(&rule.matches, ctx) {
-				continue;
-			}
-			// Statements are non-terminal side effects; routing ignores them.
-			let _ = &rule.stmts;
-			match self.apply_verdict(&rule.verdict, ctx, depth) {
-				// e.g. a verdict map with no hit: scan this chain's next rule.
-				Resolution::Fallthrough => continue,
-				// `Return` pops out of this chain: its remaining rules must not
-				// run, so the outcome travels to the caller untouched.
-				other => return other,
-			}
-		}
-		Resolution::Fallthrough
-	}
-
-	fn apply_verdict(&self, verdict: &Verdict, ctx: &MatchContext, depth: usize) -> Resolution {
-		match verdict {
-			Verdict::Forward(o) => Resolution::Forward(o.clone()),
-			Verdict::Reject(r) => Resolution::Reject(r.clone()),
-			Verdict::Drop => Resolution::Drop,
-			Verdict::Return => Resolution::Returned,
-			Verdict::Jump(name) => match self.chain_index(name) {
-				// A callee that falls through or returns resumes the caller at
-				// the rule after the jump.
-				Some(idx) => match self.eval_chain(idx, ctx, depth + 1) {
-					Resolution::Fallthrough | Resolution::Returned => Resolution::Fallthrough,
-					other => other,
-				},
-				None => Resolution::Fallthrough,
-			},
-			Verdict::Goto(name) => match self.chain_index(name) {
-				Some(idx) => self.eval_chain(idx, ctx, depth + 1),
-				None => Resolution::Fallthrough,
-			},
-			Verdict::Map(idx) => self.apply_map(*idx, ctx, depth),
-		}
-	}
-
-	fn apply_map(&self, idx: usize, ctx: &MatchContext, depth: usize) -> Resolution {
-		let map = &self.maps[idx];
-		let key = match map.field {
-			MapField::Port => match map.side {
-				Side::Dst => ctx.dst_port,
-				Side::Src => ctx.src_port,
-			},
-		};
-		match crate::port_map::lookup(map, key) {
-			Some(v) => self.apply_verdict(v, ctx, depth),
-			None => Resolution::Fallthrough,
-		}
-	}
-
-	fn match_expr(&self, m: &Match, ctx: &MatchContext) -> bool {
-		use crate::matches::Leaf;
-		crate::matches::evaluate(m, &self.sets, &|leaf| match leaf {
+		let ports = (ctx.src_port, ctx.dst_port);
+		let typed = |leaf: Leaf<'_>| match leaf {
 			Leaf::Exact(d) => ctx.domain.is_some_and(|host| host.eq_ignore_ascii_case(d)),
 			Leaf::Suffix(s) => ctx.domain.is_some_and(|host| ascii_ci_ends_with_dot_or_eq(host, s)),
 			Leaf::Keyword(k) => ctx.domain.is_some_and(|host| ascii_ci_contains(host, k)),
 			Leaf::Ip(side, net) => side_ip(ctx, side).is_some_and(|ip| net_contains_ip(net, ip)),
-			Leaf::Port(side, range) => crate::port_map::port_hit(range, side_port(ctx, side)),
+			Leaf::Port(side, range) => crate::port_map::port_hit(range, routing::key(ports, side)),
 			Leaf::Proto(n) => ctx.network.is_some_and(|nn| nn == n),
-			Leaf::Predicate(rule) => rule.matches(ctx),
-		})
+		};
+		match routing::route(self, ports, &typed, &mut LegacyPredicate(ctx)) {
+			Resolution::Forward(o) => RouteAction::Forward(o),
+			Resolution::Reject(r) => RouteAction::Reject(r),
+			Resolution::Drop => RouteAction::Reject("dropped".into()),
+			Resolution::InvalidMap => RouteAction::Reject("invalid verdict map reference or cycle".into()),
+			Resolution::Fallthrough | Resolution::Returned => {
+				RouteAction::Reject("no matching rule and non-terminal policy".into())
+			}
+		}
 	}
 }
 
@@ -143,13 +60,6 @@ fn side_ip(ctx: &MatchContext, side: Side) -> Option<IpAddr> {
 	match side {
 		Side::Dst => ctx.dst_ip,
 		Side::Src => ctx.src_ip,
-	}
-}
-
-fn side_port(ctx: &MatchContext, side: Side) -> Option<u16> {
-	match side {
-		Side::Dst => ctx.dst_port,
-		Side::Src => ctx.src_port,
 	}
 }
 
@@ -183,4 +93,44 @@ fn ascii_ci_contains(host: &str, needle_lc: &str) -> bool {
 		return false;
 	}
 	(0..=hb.len() - nb.len()).any(|i| hb[i..i + nb.len()].iter().zip(nb).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{Chain, IrRule, MapField, Match, Verdict, VerdictMap};
+
+	#[test]
+	fn invalid_verdict_maps_reject_at_the_rule_or_entry_policy() {
+		let map = |next| VerdictMap {
+			side: Side::Dst,
+			field: MapField::Port,
+			entries: Vec::new(),
+			default: Some(Verdict::Map(next)),
+		};
+		for maps in [vec![], vec![map(1), map(0)]] {
+			let mut rs = Ruleset {
+				entry: 0,
+				maps,
+				sets: Vec::new(),
+				chains: vec![Chain {
+					name: "entry".into(),
+					rules: vec![IrRule {
+						matches: Match::Always,
+						stmts: Vec::new(),
+						verdict: Verdict::Map(0),
+					}],
+					policy: Verdict::Forward("fallback".into()),
+				}],
+			};
+			let rejects = |rs: &Ruleset| {
+				matches!(rs.route(&MatchContext::default()), RouteAction::Reject(reason)
+				if reason == "invalid verdict map reference or cycle")
+			};
+			assert!(rejects(&rs));
+			rs.chains[0].rules.clear();
+			rs.chains[0].policy = Verdict::Map(0);
+			assert!(rejects(&rs));
+		}
+	}
 }

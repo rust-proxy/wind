@@ -23,6 +23,11 @@ search agrees with scanning its decoded closed intervals. The archive supplies t
 For ACL port verdict maps, the production fold and lookup preserve the matched verdict and fall through on a miss.
 For same-verdict ACL runs, folding typed domain, IP and port leaves into named sets preserves their disjunction.
 The scalar and set evaluators use the same leaf predicates. Opaque predicates retain their short-circuit order.
+For rulesets with a valid entry, valid set references and finite map lookups, the verified compiler and interpreter
+preserve the routing decision, including the outbound or rejection reason, and the final state of legacy predicate
+callbacks. The proof follows jumps, tail calls, returns, chain exhaustion and entry policy at the 64-level chain limit.
+The external domain/IP/protocol tests and legacy rule callbacks supply the connection-specific observations.
+Map indirection is iterative; an invalid index or a cycle produces a rejection within a number of lookups bounded by the map table length.
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh
