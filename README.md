@@ -6,11 +6,17 @@ The [runtime state machine index](STATE-MACHINES.md) lists the transitions each 
 
 ## TUIC wire format
 
-The [Vest schema](crates/wind-tuic/wire/tuic.vest) defines the header, five command bodies, four address
+The [Vest schema](crates/wind-tuic/src/wire/tuic.vest) defines the header, five command bodies, four address
 forms and length-delimited UDP payload. Cargo generates the codecs during the build. The Rust stream
 adapter reads just the address bytes so that TCP data following a Connect request stays on the stream.
-To check the codec contracts, install the Verus version pinned in the [workflow](.github/workflows/verus.yml)
-and run `cargo +1.100.0 verus verify --locked -p wind-tuic-wire --fwd-verus-args-to roots -- --no-cheating`.
+The same Verus run checks the codec contracts, fragment reassembly, and group eviction.
+Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
+
+```sh
+cargo +1.100.0 verus verify --locked -p wind-tuic --no-default-features --fwd-verus-args-to roots -- --no-cheating
+```
+
+CI runs this command for x86_64 and i686 Linux.
 
 ## QUIC backends
 

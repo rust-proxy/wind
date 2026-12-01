@@ -1,35 +1,15 @@
-//! Run from the Wind root with the Verus version in the Verus CI workflow.
-//!
-//! ```sh
-//! verus --crate-type lib --no-cheating crates/wind-tuic/proofs/udp_fragments.rs
-//! ```
-//!
-//! Verify the production slot operations using byte vectors for `bytes::Bytes`
-//! and `BytesMut`. The adapter relies on slice access preserving the bytes and
-//! `extend_from_slice` appending them. The lifecycle proof models one group
-//! table under its mutex and uses the same slot operations as the receiver.
-//! Native tests cover the wiring to HashMap and Instant.
-#![feature(proc_macro_hygiene)]
+//! Verification models byte buffers as vectors and monotonic time as ordered
+//! ticks. Native tests exercise Bytes/BytesMut, the clock and the group table
+//! under its mutex.
+use vstd::prelude::*;
 
-type Bytes = Vec<u8>;
-type BytesMut = Vec<u8>;
-// Ordered monotonic ticks for the eviction comparisons.
-type Instant = u128;
-type Duration = u128;
-
-#[path = "../src/udp/eviction.rs"]
-mod eviction;
-mod lifecycle;
-#[path = "../src/udp/slots.rs"]
-mod slots;
+pub(super) type Bytes = Vec<u8>;
+pub(super) type BytesMut = Vec<u8>;
+pub(super) type Duration = u128;
+pub(super) type Instant = u128;
 
 #[rustfmt::skip]
-mod spec {
-	use vstd::prelude::*;
-
-	use super::Bytes;
-
-	verus! {
+verus! {
 
 /// Number of unoccupied fragment IDs in the first n slots.
 pub open spec fn empty_count(s: Seq<Option<Bytes>>, n: nat) -> nat
@@ -97,4 +77,3 @@ pub open spec fn joined(s: Seq<Option<Bytes>>, n: nat) -> Seq<u8>
 }
 
 } // verus!
-	}

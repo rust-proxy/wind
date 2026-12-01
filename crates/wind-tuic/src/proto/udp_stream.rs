@@ -7,7 +7,8 @@ use std::{
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use wind_core::{types::TargetAddr, udp::UdpPacket};
-use wind_tuic_wire::Packet;
+
+use crate::wire::Packet;
 
 type UdpPacketTx = mpsc::Sender<UdpPacket>;
 
@@ -653,7 +654,7 @@ mod tests {
 		let mut buf = Bytes::copy_from_slice(frame);
 		assert_eq!(
 			crate::proto::decode_header(&mut buf, "test").unwrap(),
-			wind_tuic_wire::CommandTag::Packet
+			crate::wire::CommandTag::Packet
 		);
 		let (packet, addr, payload) = crate::proto::decode_packet(&mut buf).unwrap();
 		assert!(buf.is_empty());

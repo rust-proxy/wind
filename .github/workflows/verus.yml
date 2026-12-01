@@ -16,7 +16,13 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify TUIC wire format and fragment reassembly
+    name: Verify TUIC (${{ matrix.target }})
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -28,8 +34,7 @@ jobs:
           VERUS_SHA256: c955d5958877f4f907cce80aa996d4239a481984829d82e325938c7bf242b0db
         shell: bash
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup target add --toolchain 1.100.0 i686-unknown-linux-gnu
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$CARGO_BUILD_TARGET"
           archive="verus-${VERUS_VERSION}-x86-linux.zip"
           curl --fail --silent --show-error --location --retry 3 \
             "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/${archive}" \
@@ -37,14 +42,5 @@ jobs:
           echo "$VERUS_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
-      - name: Verify fragment reassembly
-        run: verus --crate-type lib --no-cheating crates/wind-tuic/proofs/udp_fragments.rs
-      - name: Verify Vest command and address codecs
-        env:
-          RUSTUP_TOOLCHAIN: 1.100.0
-        run: cargo verus verify --locked -p wind-tuic-wire --fwd-verus-args-to roots -- --no-cheating
-      - name: Verify Vest codecs with 32-bit lengths
-        env:
-          RUSTUP_TOOLCHAIN: 1.100.0
-          CARGO_BUILD_TARGET: i686-unknown-linux-gnu
-        run: cargo verus verify --locked -p wind-tuic-wire --fwd-verus-args-to roots -- --no-cheating
+      - name: Verify TUIC codecs and UDP fragment lifecycle
+        run: cargo verus verify --locked -p wind-tuic --no-default-features --fwd-verus-args-to roots -- --no-cheating

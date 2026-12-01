@@ -197,12 +197,12 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 		}
 	};
 
-	if header != wind_tuic_wire::CommandTag::Packet {
+	if header != crate::wire::CommandTag::Packet {
 		warn!(target: "tuic_out", "Received non-Packet command in datagram: {header:?}");
 		return;
 	}
 	let (
-		wind_tuic_wire::Packet {
+		crate::wire::Packet {
 			assoc_id,
 			pkt_id,
 			frag_total,

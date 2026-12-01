@@ -28,11 +28,11 @@ use wind_core::{
 	udp::{UdpPacket, UdpStream as CoreUdpStream},
 };
 use wind_quic::{QuicConnection, QuicError};
-use wind_tuic_wire::{self as wire, CommandTag};
 
 use crate::{
 	active::ActiveConnections,
 	proto::{UdpStream, read_address_exact, read_header_exact, read_packet_exact},
+	wire::{self, CommandTag},
 };
 
 #[cfg(feature = "masquerade")]

@@ -5,7 +5,8 @@ use eyre::{Result, eyre};
 #[cfg(feature = "server")]
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use wind_core::types::TargetAddr;
-use wind_tuic_wire as wire;
+
+use crate::wire;
 
 pub(crate) const VER: u8 = 5;
 
@@ -85,7 +86,7 @@ pub(crate) async fn read_address_exact<R: AsyncRead + Unpin>(recv: &mut R) -> ey
 
 	// Limit each read to address bytes. A Connect stream may already contain
 	// TCP application data after the port.
-	let mut raw = [0u8; wind_tuic_wire::MAX_ADDRESS_LEN];
+	let mut raw = [0u8; wire::MAX_ADDRESS_LEN];
 	recv.read_exact(&mut raw[..1]).await.wrap_err("Failed to read address type")?;
 	let (prefix, len) = match wire::parse_address_tag(&raw[..1])
 		.map_err(|_| eyre::eyre!("Unable to decode address due to type {}", raw[0]))?

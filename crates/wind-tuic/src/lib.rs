@@ -1,3 +1,5 @@
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+
 //! TUIC (TCP/UDP over QUIC) — a single crate supporting both the quinn and
 //! quiche (tokio-quiche) backends.
 //!
@@ -6,8 +8,11 @@
 //! modules are thin connection providers selected by the `quinn` and `quiche`
 //! features.
 
+#[cfg(not(verus_only))]
 pub mod proto;
 pub mod udp;
+#[cfg(any(verus_only, feature = "client", feature = "server", test))]
+mod wire;
 
 // Backend-neutral congestion-control config types (defined in `wind-quic`),
 // re-exported so config front-ends (e.g. the TUIC server) can build a
@@ -15,21 +20,21 @@ pub mod udp;
 // `wind-quic` directly. Available regardless of which backend feature is on.
 pub use wind_quic::{Bbr2gcConfig, BbrBwLoReductionStrategy, CongestionTuning};
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(verus_only)))]
 pub mod active;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(verus_only)))]
 pub use active::ActiveConnections;
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(verus_only)))]
 pub mod server;
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(verus_only)))]
 pub mod client;
 
-#[cfg(feature = "quinn")]
+#[cfg(all(feature = "quinn", not(verus_only)))]
 pub mod quinn;
 
-#[cfg(feature = "quiche")]
+#[cfg(all(feature = "quiche", not(verus_only)))]
 pub mod quiche;
 
 pub type Error = eyre::Report;

@@ -6327,18 +6327,11 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "wind-core",
- "wind-quic",
- "wind-tuic-wire",
-]
-
-[[package]]
-name = "wind-tuic-wire"
-version = "0.2.0"
-dependencies = [
  "vest",
  "vest_lib",
  "vstd",
+ "wind-core",
+ "wind-quic",
 ]
 
 [[package]]

@@ -1,12 +1,14 @@
 //! Vest codecs for the TUIC v5 wire formats.
 include!(concat!(env!("OUT_DIR"), "/tuic.rs"));
 
-pub use generated::{
-	Address, AddressBody, AddressTag, Auth, CommandTag, Domain, FrameBody, Header, Ipv4, Ipv6, MAX_ADDRESS_LEN, PACKET_LEN,
-	Packet, PacketPrefix, address_size, encode_frame, parse_address, parse_address_tag, parse_auth, parse_dissociate,
-	parse_header, parse_packet, parse_payload, payload_size,
+pub(crate) use generated::{
+	Address, AddressBody, AddressTag, Auth, CommandTag, Domain, FrameBody, Ipv4, Ipv6, MAX_ADDRESS_LEN, PACKET_LEN, Packet,
+	PacketPrefix, address_size, encode_frame, parse_address, parse_address_tag, parse_header, parse_packet, parse_payload,
+	payload_size,
 };
-pub use vest_lib::prelude::{ParseError, ParseErrorKind, PreSerializeError};
+#[cfg(feature = "server")]
+pub(crate) use generated::{parse_auth, parse_dissociate};
+pub(crate) use vest_lib::prelude::{ParseError, ParseErrorKind};
 
 #[cfg(test)]
 mod tests {

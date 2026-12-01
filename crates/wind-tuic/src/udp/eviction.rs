@@ -1,9 +1,9 @@
 #[cfg(verus_only)]
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 
-use super::{Duration, Instant};
 #[cfg(verus_only)]
-use crate::lifecycle::oldest_from;
+use super::lifecycle::oldest_from;
+use super::{Duration, Instant};
 
 #[cfg_attr(verus_only, verus_verify(dual_spec, open))]
 #[cfg_attr(verus_only, verus_spec)]

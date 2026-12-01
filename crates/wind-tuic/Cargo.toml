@@ -6,6 +6,9 @@ edition.workspace = true
 description.workspace = true
 license = "MIT OR Apache-2.0"
 
+[package.metadata.verus]
+verify = true
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
@@ -57,9 +60,9 @@ wind-core = { path = "../wind-core", features = ["quic"] }
 # `wind_quic::QuicConnection`; each backend is enabled by its matching feature.
 wind-quic = { path = "../wind-quic", default-features = false }
 
-# Wire codecs (formerly in tuic-core)
-wind-tuic-wire = { path = "wire" }
-hex = { package = "const-hex", version = "1" }
+# Pin the generator and runtime together for 32-bit TUIC targets.
+vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false }
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 
 # Async
 async-trait = "0.1"
@@ -69,6 +72,7 @@ tokio-stream = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
 # Utilities
+hex = { package = "const-hex", version = "1" }
 bytes = "1"
 eyre = "0.6"
 uuid = { version = "1", features = ["v4"] }
@@ -107,6 +111,9 @@ aws-lc-rs = { version = "1", optional = true, default-features = false }
 h3 = { version = "0.0.8", optional = true }
 http = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"], optional = true }
+
+[build-dependencies]
+vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util", "macros", "rt-multi-thread", "io-util"] }

@@ -7,7 +7,8 @@ use eyre::{Result, eyre};
 use tokio::io::AsyncWriteExt as _;
 use wind_core::types::TargetAddr;
 use wind_quic::{QuicConnection, QuicSendStream as _};
-use wind_tuic_wire::{self as wire, Address, AddressBody, AddressTag, FrameBody, Packet, PacketPrefix};
+
+use crate::wire::{self, Address, AddressBody, AddressTag, FrameBody, Packet, PacketPrefix};
 
 #[derive(Debug, thiserror::Error)]
 #[error("UDP payload size {0} does not fit into its wire field")]

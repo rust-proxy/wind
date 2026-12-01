@@ -1,9 +1,9 @@
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use super::{Bytes, BytesMut};
 #[cfg(verus_only)]
-use crate::spec::*;
+use super::spec::*;
+use super::{Bytes, BytesMut};
 
 /// Payload state for one live group. The caller validates fragment IDs before
 /// insertion.
