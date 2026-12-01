@@ -19,7 +19,7 @@ use wind_core::RouteAction;
 use wind_rule::{MatchContext, Rule, net_contains_ip};
 
 use crate::{
-	matches::{Leaf, PredicateOracle},
+	matches::{Leaf, PredicateOracle, TypedFields},
 	model::{Ruleset, Side},
 	routing::{self, Resolution},
 };
@@ -36,13 +36,21 @@ impl Ruleset {
 	/// Classify a connection using the shared, depth-limited chain interpreter.
 	pub fn route(&self, ctx: &MatchContext) -> RouteAction {
 		let ports = (ctx.src_port, ctx.dst_port);
-		let typed = |leaf: Leaf<'_>| match leaf {
+		let test = |leaf: Leaf<'_>| match leaf {
 			Leaf::Exact(d) => ctx.domain.is_some_and(|host| host.eq_ignore_ascii_case(d)),
 			Leaf::Suffix(s) => ctx.domain.is_some_and(|host| ascii_ci_ends_with_dot_or_eq(host, s)),
 			Leaf::Keyword(k) => ctx.domain.is_some_and(|host| ascii_ci_contains(host, k)),
 			Leaf::Ip(side, net) => side_ip(ctx, side).is_some_and(|ip| net_contains_ip(net, ip)),
 			Leaf::Port(side, range) => crate::port_map::port_hit(range, routing::key(ports, side)),
 			Leaf::Proto(n) => ctx.network.is_some_and(|nn| nn == n),
+		};
+		let typed = TypedFields {
+			domain: ctx.domain.is_some(),
+			src_ip: ctx.src_ip.is_some(),
+			dst_ip: ctx.dst_ip.is_some(),
+			src_port: ctx.src_port.is_some(),
+			dst_port: ctx.dst_port.is_some(),
+			test,
 		};
 		match routing::route(self, ports, &typed, &mut LegacyPredicate(ctx)) {
 			Resolution::Forward(o) => RouteAction::Forward(o),

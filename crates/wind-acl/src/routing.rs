@@ -245,7 +245,7 @@ pub(crate) open spec fn evaluator(sets: Seq<crate::model::NamedSet>, typed: crat
 
 #[verifier::loop_isolation(false)]
 fn eval_chain<'a,F:Fn(crate::matches::Leaf<'a>)->bool,O:crate::matches::PredicateOracle>(
-    rs: &'a Ruleset, chain: usize, fuel: usize, ports: Ports, typed: &F, env: &mut O,
+    rs: &'a Ruleset, chain: usize, fuel: usize, ports: Ports, typed: &crate::matches::TypedFields<F>, env: &mut O,
 ) -> (r: Resolution)
     requires legal_matches(*rs), crate::matches::fixed(typed),
     ensures
@@ -291,7 +291,7 @@ fn eval_chain<'a,F:Fn(crate::matches::Leaf<'a>)->bool,O:crate::matches::Predicat
 }
 
 fn eval_verdict<'a,F:Fn(crate::matches::Leaf<'a>)->bool,O:crate::matches::PredicateOracle>(
-    rs: &'a Ruleset, verdict: &'a Verdict, fuel: usize, ports: Ports, typed: &F, env: &mut O,
+    rs: &'a Ruleset, verdict: &'a Verdict, fuel: usize, ports: Ports, typed: &crate::matches::TypedFields<F>, env: &mut O,
 ) -> (r: Resolution)
     requires legal_matches(*rs), crate::matches::fixed(typed),
     ensures
@@ -322,7 +322,7 @@ fn eval_verdict<'a,F:Fn(crate::matches::Leaf<'a>)->bool,O:crate::matches::Predic
 }
 
 pub(crate) fn route<'a,F:Fn(crate::matches::Leaf<'a>)->bool,O:crate::matches::PredicateOracle>(
-    rs: &'a Ruleset, ports: Ports, typed: &F, env: &mut O,
+    rs: &'a Ruleset, ports: Ports, typed: &crate::matches::TypedFields<F>, env: &mut O,
 ) -> (result: Resolution)
     requires rs.entry < rs.chains.len(), legal_matches(*rs), crate::matches::fixed(typed),
     ensures

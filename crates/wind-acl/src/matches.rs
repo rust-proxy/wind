@@ -107,16 +107,51 @@ pub(crate) open spec fn truth(m: Match, sets: Seq<NamedSet>, p: Test) -> bool
     }
 }
 
-pub(crate) open spec fn interp<'a, F: Fn(Leaf<'a>) -> bool>(f: &F) -> Test<'a> {
-    |l: Leaf<'a>| call_ensures(*f, (l,), true)
+// Field availability is sampled once from the same context as the leaf test.
+pub(crate) struct TypedFields<F> {
+    pub(crate) domain: bool,
+    pub(crate) src_ip: bool,
+    pub(crate) dst_ip: bool,
+    pub(crate) src_port: bool,
+    pub(crate) dst_port: bool,
+    pub(crate) test: F,
+}
+
+impl<F> TypedFields<F> {
+    fn has_ip(&self, side: Side) -> (present: bool)
+        ensures present == (if side is Src { self.src_ip } else { self.dst_ip }),
+    {
+        match side { Side::Src => self.src_ip, Side::Dst => self.dst_ip }
+    }
+
+    fn has_port(&self, side: Side) -> (present: bool)
+        ensures present == (if side is Src { self.src_port } else { self.dst_port }),
+    {
+        match side { Side::Src => self.src_port, Side::Dst => self.dst_port }
+    }
+
+    pub(crate) open spec fn available(&self, l: Leaf) -> bool {
+        match l {
+            Leaf::Exact(_) | Leaf::Suffix(_) | Leaf::Keyword(_) => self.domain,
+            Leaf::Ip(Side::Src, _) => self.src_ip,
+            Leaf::Ip(Side::Dst, _) => self.dst_ip,
+            Leaf::Port(Side::Src, _) => self.src_port,
+            Leaf::Port(Side::Dst, _) => self.dst_port,
+            _ => true,
+        }
+    }
+}
+
+pub(crate) open spec fn interp<'a, F: Fn(Leaf<'a>) -> bool>(f: &TypedFields<F>) -> Test<'a> {
+    |l: Leaf<'a>| f.available(l) && call_ensures(f.test, (l,), true)
 }
 
 // Context-backed typed fields are stable. The separate PredicateOracle owns
 // the observable effects of consulting a caller-supplied lookup.
-pub(crate) open spec fn fixed<'a, F: Fn(Leaf<'a>) -> bool>(f: &F) -> bool {
+pub(crate) open spec fn fixed<'a, F: Fn(Leaf<'a>) -> bool>(f: &TypedFields<F>) -> bool {
     forall|l: Leaf<'a>| {
-        &&& #[trigger] call_requires(*f, (l,))
-        &&& !(l is Predicate) && call_ensures(*f, (l,), false) ==> !call_ensures(*f, (l,), true)
+        &&& #[trigger] call_requires(f.test, (l,))
+        &&& !(l is Predicate) && call_ensures(f.test, (l,), false) ==> !call_ensures(f.test, (l,), true)
     }
 }
 
@@ -146,11 +181,14 @@ fn scan<'a, T, F: Fn(&'a T) -> bool>(
     false
 }
 
-fn in_set<'a, F: Fn(Leaf<'a>) -> bool>(data: &'a SetData, side: Side, f: &F) -> (hit: bool)
+fn in_set<'a, F: Fn(Leaf<'a>) -> bool>(data: &'a SetData, side: Side, f: &TypedFields<F>) -> (hit: bool)
     requires fixed(f),
     ensures hit == members(*data, side, interp(f)),
 {
     match data {
+        SetData::Domains(_) if !f.domain => false,
+        SetData::Ips(_) if !f.has_ip(side) => false,
+        SetData::Ports(_) if !f.has_port(side) => false,
         SetData::Domains(ds) => {
             scan(
                 &ds.exact,
@@ -181,13 +219,13 @@ fn in_set<'a, F: Fn(Leaf<'a>) -> bool>(data: &'a SetData, side: Side, f: &F) -> 
     }
 }
 
-fn leaf<'a, F: Fn(Leaf<'a>) -> bool>(l: Leaf<'a>, f: &F) -> (hit: bool)
-    requires fixed(f), !(l is Predicate),
+fn leaf<'a, F: Fn(Leaf<'a>) -> bool>(l: Leaf<'a>, f: &TypedFields<F>) -> (hit: bool)
+    requires fixed(f), !(l is Predicate), f.available(l),
     ensures hit == interp(f)(l),
 {
-    assert(call_requires(*f, (l,)));
-    let b = f(l);
-    assert(call_ensures(*f, (l,), b));
+    assert(call_requires(f.test, (l,)));
+    let b = (f.test)(l);
+    assert(call_ensures(f.test, (l,), b));
     b
 }
 
@@ -307,7 +345,7 @@ pub(crate) proof fn pure_effect(m: Match, sets: Seq<NamedSet>, p: Test, e: Effec
 
 #[verifier::loop_isolation(false)]
 pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
-    m: &'a Match, sets: &'a [NamedSet], f: &F, oracle: &mut O,
+    m: &'a Match, sets: &'a [NamedSet], f: &TypedFields<F>, oracle: &mut O,
 ) -> (hit: bool)
     requires valid(*m, sets.len() as int), fixed(f),
     ensures
@@ -340,11 +378,11 @@ pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
         },
         Match::Not(x) => !evaluate(x, sets, f, oracle),
         Match::Always => true,
-        Match::Domain(DomainTest::Exact(d)) => leaf(Leaf::Exact(d), f),
-        Match::Domain(DomainTest::Suffix(s)) => leaf(Leaf::Suffix(s), f),
-        Match::Domain(DomainTest::Keyword(k)) => leaf(Leaf::Keyword(k), f),
-        Match::Ip {side, net} => leaf(Leaf::Ip(*side, net), f),
-        Match::Port {side, range} => leaf(Leaf::Port(*side, range), f),
+        Match::Domain(DomainTest::Exact(d)) => f.domain && leaf(Leaf::Exact(d), f),
+        Match::Domain(DomainTest::Suffix(s)) => f.domain && leaf(Leaf::Suffix(s), f),
+        Match::Domain(DomainTest::Keyword(k)) => f.domain && leaf(Leaf::Keyword(k), f),
+        Match::Ip {side, net} => f.has_ip(*side) && leaf(Leaf::Ip(*side, net), f),
+        Match::Port {side, range} => f.has_port(*side) && leaf(Leaf::Port(*side, range), f),
         Match::Proto(n) => leaf(Leaf::Proto(*n), f),
         Match::Predicate(r) => oracle.predicate(r),
         Match::InSet {side, set} => in_set(&sets[*set].data, *side, f),
@@ -352,3 +390,47 @@ pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+	use std::cell::Cell;
+
+	use super::*;
+	use crate::model::DomainSet;
+
+	#[test]
+	fn missing_fields_skip_all_set_members_on_the_selected_side() {
+		let domains = SetData::Domains(DomainSet {
+			exact: vec!["host.test".into()],
+			suffix: vec!["test".into()],
+			keyword: vec!["host".into()],
+		});
+		let ips = SetData::Ips(vec!["192.0.2.0/24".parse().unwrap()]);
+		let ports = SetData::Ports(vec![80..=80, 443..=443]);
+		let calls = Cell::new(0);
+		let mut fields = TypedFields {
+			domain: false,
+			src_ip: true,
+			dst_ip: false,
+			src_port: false,
+			dst_port: true,
+			test: |_: Leaf<'_>| {
+				calls.set(calls.get() + 1);
+				false
+			},
+		};
+
+		for (data, side) in [(&domains, Side::Dst), (&ips, Side::Dst), (&ports, Side::Src)] {
+			assert!(!in_set(data, side, &fields));
+		}
+		assert_eq!(calls.get(), 0);
+
+		assert!(!in_set(&ips, Side::Src, &fields));
+		assert_eq!(calls.get(), 1);
+		assert!(!in_set(&ports, Side::Dst, &fields));
+		assert_eq!(calls.get(), 3);
+		fields.domain = true;
+		assert!(!in_set(&domains, Side::Dst, &fields));
+		assert_eq!(calls.get(), 6);
+	}
+}
