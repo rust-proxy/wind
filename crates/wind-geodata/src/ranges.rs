@@ -122,6 +122,99 @@ pub(super) fn merge_ranges_v4(mut ranges: Vec<Interval>) -> (out: Vec<Interval>)
     merged
 }
 
+// The archive adapter supplies the two native-endian fields at an index.
+pub(super) open spec fn decoded<F: Fn(usize) -> Interval>(read: F, i: usize) -> Interval {
+    choose|r: Interval| call_ensures(read, (i,), r)
+}
+
+pub(super) open spec fn readable<F: Fn(usize) -> Interval>(read: F, start: usize, end: usize) -> bool {
+    forall|i: usize| start <= i < end ==> {
+        &&& #[trigger] call_requires(read, (i,))
+        &&& forall|r: Interval| #[trigger] call_ensures(read, (i,), r) ==> r == decoded(read, i)
+    }
+}
+
+pub(super) open spec fn ordered<F: Fn(usize) -> Interval>(read: F, start: usize, end: usize) -> bool {
+    &&& forall|i: usize| start <= i < end ==> (#[trigger] decoded(read, i)).0 <= decoded(read, i).1
+    &&& forall|i: usize, j: usize| #![trigger decoded(read, i), decoded(read, j)]
+        start <= i < j < end ==> decoded(read, i).1 < decoded(read, j).0
+}
+
+pub(super) enum RangeError {
+    Inverted(u32, u32),
+    Overlap(u32, u32),
+}
+
+pub(super) fn validate_v4<F: Fn(usize) -> Interval>(start: usize, end: usize, read: F)
+    -> (result: Result<(), RangeError>)
+    requires start <= end, readable(read, start, end),
+    ensures result.is_ok() == ordered(read, start, end),
+{
+    let mut i = start;
+    let mut prev_end = 0;
+    while i < end
+        invariant
+            start <= i <= end,
+            readable(read, start, end),
+            ordered(read, start, i),
+            start < i ==> prev_end == decoded(read, (i - 1) as usize).1,
+        decreases end - i,
+    {
+        proof { assert(call_requires(read, (i,))); }
+        let (low, high) = read(i);
+        proof { assert((low, high) == decoded(read, i)); }
+        if low > high {
+            return Err(RangeError::Inverted(low, high));
+        }
+        if i > start && low <= prev_end {
+            return Err(RangeError::Overlap(low, prev_end));
+        }
+        proof {
+            assert forall|j: usize| start <= j < i implies (#[trigger] decoded(read, j)).1 < low by {
+                if j < i - 1 {
+                    assert(decoded(read, j).1 < decoded(read, (i - 1) as usize).0);
+                }
+            }
+        }
+        prev_end = high;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Binary search of exactly one checked country slice. Adjacent intervals are legal.
+pub(super) fn contains_v4<F: Fn(usize) -> Interval>(start: usize, end: usize, addr: u32, read: F)
+    -> (found: bool)
+    requires start <= end, readable(read, start, end), ordered(read, start, end),
+    ensures found == (exists|i: usize| start <= i < end
+        && (#[trigger] decoded(read, i)).0 <= addr <= decoded(read, i).1),
+{
+    let mut lo = start;
+    let mut hi = end;
+    while lo < hi
+        invariant
+            start <= lo <= hi <= end,
+            readable(read, start, end),
+            ordered(read, start, end),
+            forall|i: usize| start <= i < lo ==> (#[trigger] decoded(read, i)).1 < addr,
+            forall|i: usize| hi <= i < end ==> addr < (#[trigger] decoded(read, i)).0,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        proof { assert(call_requires(read, (mid,))); }
+        let (low, high) = read(mid);
+        proof { assert((low, high) == decoded(read, mid)); }
+        if addr < low {
+            hi = mid;
+        } else if addr > high {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 } // verus!
 
 #[cfg(test)]

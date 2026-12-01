@@ -18,7 +18,8 @@ payload and destination, including when continuation fragments or duplicates arr
 ## Formal verification
 
 The GeoIP snapshot builder verifies that merging IPv4 ranges preserves membership and yields sorted,
-disjoint closed intervals with adjacent ranges coalesced.
+disjoint closed intervals with adjacent ranges coalesced. For each validated country slice, IPv4 binary
+search agrees with scanning its decoded closed intervals. The archive supplies the slice bounds and native-endian endpoints.
 Install the Verus version pinned in the [workflow](.github/workflows/verus.yml) and run
 
 ```sh

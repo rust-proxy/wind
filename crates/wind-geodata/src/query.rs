@@ -2,7 +2,13 @@ use std::{cmp::Ordering, ops::Range};
 
 use rkyv::{Archived, vec::ArchivedVec};
 
-use crate::snapshot::*;
+use crate::{ranges, snapshot::*};
+
+impl ArchivedRangeV4 {
+	fn bounds(&self) -> (u32, u32) {
+		(self.start.to_native(), self.end.to_native())
+	}
+}
 
 impl ArchivedGeoDataSnapshot {
 	/// Verify every category/country slice `[start, start + len)` lies within
@@ -38,9 +44,11 @@ impl ArchivedGeoDataSnapshot {
 		let mut prev: Option<&str> = None;
 		for c in gi.countries.iter() {
 			let v4_slice = check_slice(c.v4_start.to_native(), c.v4_len.to_native(), v4, "geoip v4")?;
-			check_ranges(v4_slice, "geoip v4", |i| {
-				let r = &gi.v4_ranges[i];
-				(r.start.to_native(), r.end.to_native())
+			ranges::validate_v4(v4_slice.start, v4_slice.end, |i| gi.v4_ranges[i].bounds()).map_err(|error| match error {
+				ranges::RangeError::Inverted(start, end) => format!("geoip v4 has an inverted range: {start} > {end}"),
+				ranges::RangeError::Overlap(start, prev) => {
+					format!("geoip v4 ranges not sorted/disjoint: {start} after {prev}")
+				}
 			})?;
 			let v6_slice = check_slice(c.v6_start.to_native(), c.v6_len.to_native(), v6, "geoip v6")?;
 			check_ranges(v6_slice, "geoip v6", |i| {
@@ -246,29 +254,10 @@ fn binary_search_country(cs: &ArchivedVec<ArchivedCountryInfo>, name: &str) -> O
 	None
 }
 
-/// `ranges[start..start + len]` is disjoint and sorted by `start`, so at most
-/// one range can contain `addr`: the last one whose `start <= addr`.
+/// Snapshot validation checked these slice bounds and the order of its decoded
+/// intervals.
 fn range_contains_v4(ranges: &ArchivedVec<ArchivedRangeV4>, start: usize, len: usize, addr: u32) -> bool {
-	if len == 0 {
-		return false;
-	}
-	let mut lo = start;
-	let mut hi = start + len;
-	while lo < hi {
-		let mid = lo + (hi - lo) / 2;
-		if ranges[mid].start.to_native() <= addr {
-			lo = mid + 1;
-		} else {
-			hi = mid;
-		}
-	}
-	if lo > start {
-		// `ranges[lo - 1].start <= addr` by construction; check the upper
-		// bound.
-		addr <= ranges[lo - 1].end.to_native()
-	} else {
-		false
-	}
+	ranges::contains_v4(start, start + len, addr, |i| ranges[i].bounds())
 }
 
 fn range_contains_v6(ranges: &ArchivedVec<ArchivedRangeV6>, start: usize, len: usize, addr: u128) -> bool {
@@ -312,6 +301,23 @@ mod tests {
 
 	fn slice<T>(items: &[T], start: usize, len: usize) -> impl Iterator<Item = (usize, &T)> {
 		(start..start + len).filter_map(move |i| items.get(i).map(|item| (i, item)))
+	}
+
+	#[test]
+	fn ipv4_search_matches_scan_in_every_country_slice() {
+		let max = u32::MAX;
+		let intervals = [(0, 2), (3, 4), (7, 7), (max - 1, max)];
+		let native: Vec<_> = intervals.iter().map(|&(start, end)| RangeV4 { start, end }).collect();
+		let bytes = rkyv::to_bytes::<rancor::Error>(&native).unwrap();
+		let archive = rkyv::access::<ArchivedVec<ArchivedRangeV4>, rancor::Error>(&bytes).unwrap();
+		for start in 0..=intervals.len() {
+			for end in start..=intervals.len() {
+				for ip in [0, 1, 2, 3, 4, 5, 6, 7, 8, max - 2, max - 1, max] {
+					let expected = intervals[start..end].iter().any(|&(lo, hi)| lo <= ip && ip <= hi);
+					assert_eq!(range_contains_v4(archive, start, end - start, ip), expected);
+				}
+			}
+		}
 	}
 
 	/// Independent oracle for the search: a plain linear scan, not the binary

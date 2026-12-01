@@ -458,9 +458,8 @@ mod tests {
 	fn open_rejects_overlapping_or_inverted_ranges() {
 		use crate::snapshot::RangeV4;
 
-		// `range_contains_v4` finds the last range whose start <= addr and
-		// assumes at most one range can contain the address. Overlapping,
-		// descending, or inverted ranges break that assumption silently.
+		// Binary search relies on each country's intervals being ordered,
+		// disjoint, and non-inverted.
 		let cases: [(&str, Vec<RangeV4>); 3] = [
 			(
 				"overlapping",
