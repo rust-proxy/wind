@@ -4,6 +4,31 @@
 
 The [runtime state machine index](STATE-MACHINES.md) lists the transitions each component owns and links to its implementation.
 
+## HTTP and SOCKS proxies
+
+Each `[[inbounds]]` entry selects a listener with `type`, `tag`, and `listen_addr`.
+
+| Inbound type | Accepted requests |
+| --- | --- |
+| `http` | HTTP/1 absolute-form requests and CONNECT tunnels |
+| `socks` | SOCKS4/4a CONNECT, SOCKS5 CONNECT, and SOCKS5 UDP ASSOCIATE when `allow_udp` is enabled |
+| `mixed` | HTTP and SOCKS on the same TCP port |
+
+```toml
+[[inbounds]]
+type = "mixed"
+tag = "mixed"
+listen_addr = "127.0.0.1:1080"
+```
+
+HTTP Basic and SOCKS5 username/password authentication share the configured authenticator.
+A listener requiring a password rejects SOCKS4/4a. A `socks` outbound connects through
+a SOCKS5 proxy and supports UDP ASSOCIATE when explicitly enabled.
+
+Cargo builds the SOCKS codecs from the [Vest schema](crates/wind-socks/src/socks.vest).
+Library callers can select a listener mode with `SocksInbound::with_mode`.
+The existing `SocksInbound::new` constructor defaults to SOCKS5.
+
 ## TUIC wire format
 
 The [Vest schema](crates/wind-tuic/src/wire/tuic.vest) defines the header, five command bodies, four address

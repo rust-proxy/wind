@@ -4,7 +4,6 @@ use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use eyre::WrapErr;
-use fast_socks5::{AuthenticationMethod, Socks5Command, client::Socks5Stream, util::target_addr::TargetAddr as SocksTarget};
 use tokio::{
 	io::AsyncReadExt,
 	net::{TcpStream, UdpSocket},
@@ -15,7 +14,7 @@ use wind_core::{
 	udp::{UdpPacket, UdpStream},
 };
 
-use crate::{action::SocksOutboundOpts, convert_addr, convert_to_socks_addr};
+use crate::{action::SocksOutboundOpts, wire};
 
 const BUFFER_SIZE: usize = 65536;
 const MAX_TARGETS: usize = 4096;
@@ -54,13 +53,10 @@ impl SocksUdpOptions {
 	}
 }
 
-pub(crate) fn authentication(opts: &SocksOutboundOpts) -> eyre::Result<Option<AuthenticationMethod>> {
+pub(crate) fn authentication(opts: &SocksOutboundOpts) -> eyre::Result<Option<(&str, &str)>> {
 	match (&opts.username, &opts.password) {
 		(Some(username), Some(password)) if (1..=255).contains(&username.len()) && (1..=255).contains(&password.len()) => {
-			Ok(Some(AuthenticationMethod::Password {
-				username: username.clone(),
-				password: password.clone(),
-			}))
+			Ok(Some((username.as_str(), password.as_str())))
 		}
 		(None, None) => Ok(None),
 		_ => eyre::bail!("SOCKS5 username and password must be configured together and each contain 1 to 255 bytes"),
@@ -75,21 +71,18 @@ struct Association {
 impl Association {
 	async fn connect(opts: &SocksOutboundOpts) -> eyre::Result<Self> {
 		let auth = authentication(opts)?;
-		let control = TcpStream::connect(&opts.addr)
+		let mut control = TcpStream::connect(&opts.addr)
 			.await
 			.wrap_err("SOCKS5 control connection failed")?;
 		let peer = control.peer_addr()?;
-		let mut socks = Socks5Stream::use_stream(control, auth, Default::default())
-			.await
-			.map_err(|_| eyre::eyre!("SOCKS5 authentication failed"))?;
 		let unspecified: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse()?;
-		let bound = socks
-			.request(Socks5Command::UDPAssociate, SocksTarget::Ip(unspecified))
+		let bound = wire::client_request(&mut control, auth, 3, &unspecified.into())
 			.await
 			.wrap_err("SOCKS5 UDP ASSOCIATE failed")?;
 		let mut relay = match bound {
-			SocksTarget::Ip(addr) => addr,
-			SocksTarget::Domain(host, port) => tokio::net::lookup_host((host.as_str(), port))
+			TargetAddr::IPv4(ip, port) => SocketAddr::new(ip.into(), port),
+			TargetAddr::IPv6(ip, port) => SocketAddr::new(ip.into(), port),
+			TargetAddr::Domain(host, port) => tokio::net::lookup_host((host.as_str(), port))
 				.await?
 				.next()
 				.ok_or_else(|| eyre::eyre!("SOCKS5 UDP relay has no address"))?,
@@ -103,10 +96,7 @@ impl Association {
 		let bind = if relay.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
 		let udp = UdpSocket::bind(bind).await?;
 		udp.connect(relay).await?;
-		Ok(Self {
-			control: socks.get_socket(),
-			udp,
-		})
+		Ok(Self { control, udp })
 	}
 }
 
@@ -205,7 +195,7 @@ async fn relay(association: &mut Association, stream: &mut UdpStream, buffer_hin
 			request = stream.rx.recv() => {
 				let Some(request) = request else { return Ok(()); };
 				if targets.len() >= MAX_TARGETS && !targets.contains(&request.target) { continue; }
-				let header = fast_socks5::new_udp_header(convert_to_socks_addr(&request.target))?;
+				let header = wire::udp_header(&request.target)?;
 				if request.payload.len() + header.len() > 65507 { continue; }
 				packet.clear();
 				packet.extend_from_slice(&header);
@@ -215,8 +205,7 @@ async fn relay(association: &mut Association, stream: &mut UdpStream, buffer_hin
 			},
 			result = association.udp.recv(&mut incoming) => {
 				let size = result?;
-				let Ok((0, source, payload)) = fast_socks5::parse_udp_request(&incoming[..size]).await else { continue; };
-				let source = convert_addr(&source);
+				let Ok((0, source, payload)) = wire::parse_udp(&incoming[..size]) else { continue; };
 				if !accepts_reply(&targets, &source) { continue; }
 				let response = UdpPacket { source: Some(source.clone()), target: source, payload: Bytes::copy_from_slice(payload) };
 				match stream.tx.try_send(response) {

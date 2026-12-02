@@ -1,7 +1,8 @@
-use fast_socks5::server::Socks5ServerProtocol;
+use fast_socks5::{Socks5Command, server::Socks5ServerProtocol};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 
 use super::*;
+use crate::convert_addr;
 
 const LIMIT: Duration = Duration::from_secs(3);
 

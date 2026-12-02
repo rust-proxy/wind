@@ -35,7 +35,7 @@ macro_rules! try_notify {
     };
 }
 
-fn udp_bind_with_mode(addr: Option<IpAddr>, dual_stack: Option<bool>) -> io::Result<Socket> {
+pub(crate) fn udp_bind_with_mode(addr: Option<IpAddr>, dual_stack: Option<bool>) -> io::Result<Socket> {
 	if let Some(addr) = addr {
 		let sock_addr = SocketAddr::new(addr, 0);
 		let socket = Socket::new(Domain::for_address(sock_addr), Type::DGRAM, None)?;

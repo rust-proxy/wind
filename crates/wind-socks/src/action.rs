@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fast_socks5::client::{Config as Socks5Config, Socks5Stream};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tracing::Instrument;
 use wind_core::{
@@ -88,40 +87,21 @@ impl Outbound for SocksOutbound {
 }
 
 /// Connect to `target_addr` through the SOCKS5 proxy.
-async fn connect_socks5_tcp(
-	socks_addr: &str,
-	target_addr: &TargetAddr,
-	opts: &SocksOutboundOpts,
-) -> eyre::Result<Socks5Stream<TcpStream>> {
-	let config = Socks5Config::default();
-
-	let (target_host, target_port) = match target_addr {
-		TargetAddr::IPv4(ip, port) => (ip.to_string(), *port),
-		TargetAddr::IPv6(ip, port) => (ip.to_string(), *port),
-		TargetAddr::Domain(domain, port) => (domain.clone(), *port),
-	};
-
-	let stream = match (&opts.username, &opts.password) {
-		(Some(user), Some(pass)) => {
-			Socks5Stream::connect_with_password(socks_addr, target_host, target_port, user.clone(), pass.clone(), config)
-				.await
-				.map_err(|e| eyre::eyre!("SOCKS5 connect failed: {}", e))?
-		}
-		_ => Socks5Stream::connect(socks_addr, target_host, target_port, config)
-			.await
-			.map_err(|e| eyre::eyre!("SOCKS5 connect failed: {}", e))?,
-	};
+async fn connect_socks5_tcp(socks_addr: &str, target_addr: &TargetAddr, opts: &SocksOutboundOpts) -> eyre::Result<TcpStream> {
+	let auth = crate::udp_outbound::authentication(opts)?;
+	let mut stream = TcpStream::connect(socks_addr).await?;
+	crate::wire::client_request(&mut stream, auth, 1, target_addr).await?;
 
 	// Disable Nagle on the hop to the SOCKS proxy — the same small-write
 	// latency concern as the direct path (see
 	// `wind_base::direct::connect_direct_tcp`).
-	if let Err(e) = stream.get_socket_ref().set_nodelay(true) {
+	if let Err(e) = stream.set_nodelay(true) {
 		tracing::debug!(error = %e, "failed to set TCP_NODELAY on socks5 outbound");
 	}
 
 	// Enable TCP keepalive with the same rationale as the direct path.
 	if let Some(ref ka) = opts.tcp_keepalive
-		&& let Err(e) = apply_socks_keepalive(stream.get_socket_ref(), ka)
+		&& let Err(e) = apply_socks_keepalive(&stream, ka)
 	{
 		tracing::debug!(error = %e, "failed to set TCP keepalive on socks5 outbound");
 	}

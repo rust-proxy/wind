@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use wind_core::{
 	AbstractInbound, Dispatcher, FlowContext, Outbound, RouteAction, Router, tcp::AbstractTcpStream, udp::UdpStream,
 };
-use wind_socks::inbound::{AuthMode, SocksInbound, SocksInboundOpt};
+use wind_socks::inbound::{AuthMode, InboundMode, SocksInbound, SocksInboundOpt};
 
 /// Router that forwards everything to the `"default"` outbound handler.
 struct ForwardRouter;
@@ -77,30 +77,32 @@ async fn spawn_echo() -> SocketAddr {
 /// Spawn a SOCKS5 inbound with the given auth mode; returns its address and a
 /// cancel token to shut it down.
 async fn spawn_socks(auth: AuthMode) -> (SocketAddr, CancellationToken) {
-	let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-	let addr = probe.local_addr().unwrap();
-	drop(probe);
+	spawn_listener(InboundMode::Socks5, auth, Arc::new(RelayOutbound)).await
+}
+
+async fn spawn_listener(mode: InboundMode, auth: AuthMode, outbound: Arc<dyn Outbound>) -> (SocketAddr, CancellationToken) {
+	let (bound, mut address) = tokio::sync::watch::channel(None);
 
 	let opts = SocksInboundOpt {
-		listen_addr: addr,
+		listen_addr: "127.0.0.1:0".parse().unwrap(),
 		public_addr: None,
 		auth,
 		skip_auth: false,
 		allow_udp: false,
 		inbound_tag: "test-socks".into(),
 		hooks: Default::default(),
-		bound_addr: None,
+		bound_addr: Some(bound),
 	};
 	let cancel = CancellationToken::new();
-	let inbound = SocksInbound::new(opts, cancel.clone());
+	let inbound = SocksInbound::new(opts, cancel.clone()).with_mode(mode);
 	let mut dispatcher = Dispatcher::new(ForwardRouter);
-	dispatcher.add_handler("default", Arc::new(RelayOutbound));
+	dispatcher.add_handler("default", outbound);
 	tokio::spawn(async move {
 		let _ = inbound.listen(&dispatcher).await;
 	});
 
-	tokio::time::sleep(Duration::from_millis(200)).await;
-	(addr, cancel)
+	address.changed().await.unwrap();
+	(address.borrow().unwrap(), cancel)
 }
 
 /// Negotiate the no-auth method (0x00). Panics if the server doesn't select it.
@@ -241,4 +243,170 @@ async fn unsupported_command_is_rejected() {
 	let mut reply = [0u8; 10];
 	s.read_exact(&mut reply).await.unwrap();
 	assert_ne!(reply[1], 0x00, "BIND must not be reported as success");
+}
+
+async fn http_head(s: &mut TcpStream) -> String {
+	tokio::time::timeout(Duration::from_secs(3), async {
+		let mut head = Vec::new();
+		while !head.ends_with(b"\r\n\r\n") {
+			assert!(head.len() < 32768);
+			head.push(s.read_u8().await.unwrap());
+		}
+		String::from_utf8(head).unwrap()
+	})
+	.await
+	.unwrap()
+}
+
+#[tokio::test]
+async fn socks4_and_4a_relay_pipelined_payload_in_both_modes() {
+	let echo = spawn_echo().await;
+	for mode in [InboundMode::Socks, InboundMode::Mixed] {
+		let (addr, token) = spawn_listener(mode, AuthMode::NoAuth, Arc::new(RelayOutbound)).await;
+		for domain in [false, true] {
+			let mut client = TcpStream::connect(addr).await.unwrap();
+			let mut frame = vec![4, 1];
+			frame.extend_from_slice(&echo.port().to_be_bytes());
+			frame.extend_from_slice(if domain { &[0, 0, 0, 1] } else { &[127, 0, 0, 1] });
+			frame.extend_from_slice(b"uid\0");
+			if domain {
+				frame.extend_from_slice(b"localhost\0");
+			}
+			frame.extend_from_slice(b"early");
+			client.write_all(&frame).await.unwrap();
+			let mut reply = [0; 13];
+			tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut reply))
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(&reply[..2], &[0, 90]);
+			assert_eq!(&reply[8..], b"early");
+		}
+		let mut client = TcpStream::connect(addr).await.unwrap();
+		negotiate_no_auth(&mut client).await;
+		assert_eq!(
+			connect_request(&mut client, ipv4_body(Ipv4Addr::LOCALHOST, echo.port())).await,
+			0
+		);
+		assert_echo_roundtrip(&mut client).await;
+		token.cancel();
+	}
+}
+
+#[tokio::test]
+async fn http_connect_in_both_modes_through_authenticated_socks_outbound() {
+	use wind_socks::action::{SocksOutbound, SocksOutboundOpts};
+	let echo = spawn_echo().await;
+	let (hop, hop_token) = spawn_socks(AuthMode::Password {
+		username: "client".into(),
+		password: "demo".into(),
+	})
+	.await;
+	for mode in [InboundMode::Http, InboundMode::Mixed] {
+		let outbound = SocksOutbound::new(SocksOutboundOpts {
+			addr: hop.to_string(),
+			username: Some("client".into()),
+			password: Some("demo".into()),
+			allow_udp: None,
+			stream_timeout: Duration::ZERO,
+			tcp_keepalive: None,
+		});
+		let (addr, token) = spawn_listener(mode, AuthMode::NoAuth, Arc::new(outbound)).await;
+		let mut client = TcpStream::connect(addr).await.unwrap();
+		client
+			.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\nearly").as_bytes())
+			.await
+			.unwrap();
+		assert!(http_head(&mut client).await.starts_with("HTTP/1.1 200"));
+		let mut early = [0; 5];
+		tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut early))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(&early, b"early");
+		assert_echo_roundtrip(&mut client).await;
+		token.cancel();
+	}
+	hop_token.cancel();
+}
+
+#[tokio::test]
+async fn http_forward_streams_body_and_checks_credentials_for_every_request() {
+	let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let upstream = origin.local_addr().unwrap();
+	let (addr, token) = spawn_listener(
+		InboundMode::Mixed,
+		AuthMode::Password {
+			username: "u".into(),
+			password: "p".into(),
+		},
+		Arc::new(RelayOutbound),
+	)
+	.await;
+	let task = tokio::spawn(async move {
+		let (mut socket, _) = origin.accept().await.unwrap();
+		let head = http_head(&mut socket).await.to_ascii_lowercase();
+		assert!(head.starts_with("post /test?q=1 http/1.1\r\n"));
+		assert!(head.contains(&format!("host: {upstream}\r\n")));
+		assert!(!head.contains("proxy-authorization") && !head.contains("x-private"));
+		let mut body = [0; 4];
+		socket.read_exact(&mut body).await.unwrap();
+		assert_eq!(&body, b"body");
+		socket
+			.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			.await
+			.unwrap();
+	});
+	let mut client = TcpStream::connect(addr).await.unwrap();
+	client
+		.write_all(
+			format!(
+				"POST http://{upstream}/test?q=1 HTTP/1.1\r\nHost: ignored.invalid\r\nProxy-Authorization: Basic \
+				 dTpw\r\nConnection: X-Private\r\nX-Private: hidden\r\nContent-Length: 4\r\n\r\nbody"
+			)
+			.as_bytes(),
+		)
+		.await
+		.unwrap();
+	assert!(http_head(&mut client).await.starts_with("HTTP/1.1 201"));
+	let mut body = [0; 2];
+	client.read_exact(&mut body).await.unwrap();
+	assert_eq!(&body, b"ok");
+	client
+		.write_all(format!("GET http://{upstream}/ HTTP/1.1\r\nHost: {upstream}\r\n\r\n").as_bytes())
+		.await
+		.unwrap();
+	assert!(http_head(&mut client).await.starts_with("HTTP/1.1 407"));
+	task.await.unwrap();
+	let mut v4 = TcpStream::connect(addr).await.unwrap();
+	v4.write_all(&[4, 1, 0, 80, 127, 0, 0, 1, 0]).await.unwrap();
+	let mut reply = [0; 8];
+	v4.read_exact(&mut reply).await.unwrap();
+	assert_eq!(reply[1], 91);
+	token.cancel();
+}
+
+#[tokio::test]
+async fn single_protocol_modes_reject_other_protocols() {
+	let (socks, token) = spawn_listener(InboundMode::Socks, AuthMode::NoAuth, Arc::new(RelayOutbound)).await;
+	let mut client = TcpStream::connect(socks).await.unwrap();
+	client
+		.write_all(b"GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		.await
+		.unwrap();
+	let mut buf = [0; 32];
+	let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+		.await
+		.unwrap();
+	assert!(matches!(read, Ok(0) | Err(_)));
+	token.cancel();
+	let (http, token) = spawn_listener(InboundMode::Http, AuthMode::NoAuth, Arc::new(RelayOutbound)).await;
+	let mut client = TcpStream::connect(http).await.unwrap();
+	client.write_all(&[5, 1, 0]).await.unwrap();
+	client.shutdown().await.unwrap();
+	let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+		.await
+		.unwrap();
+	assert!(!matches!(read, Ok(n) if n >= 2 && buf[..2] == [5,0]));
+	token.cancel();
 }

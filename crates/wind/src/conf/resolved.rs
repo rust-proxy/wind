@@ -27,7 +27,7 @@ use std::{
 use wind_base::load_balance::LoadBalanceStrategy;
 use wind_core::{QuicCongestionControl, parse_congestion_control};
 use wind_naive::NaiveOutboundOpts;
-use wind_socks::inbound::{AuthMode, SocksInboundOpt};
+use wind_socks::inbound::{AuthMode, InboundMode, SocksInboundOpt};
 use wind_tuic::quinn::{
 	CongestionControl as TuicCongestionControl, UdpRelayMode as TuicUdpRelayMode, outbound::TuicOutboundOpts,
 };
@@ -56,7 +56,7 @@ pub struct ResolvedInbound {
 
 pub enum ResolvedInboundOpts {
 	Tunnel(crate::conf::persistent::TunnelInboundConfig),
-	Socks(SocksInboundOpt),
+	Socks(SocksInboundOpt, InboundMode),
 }
 
 /// One outbound protocol instance. The tag lives alongside the options
@@ -141,8 +141,10 @@ fn resolve_inbounds(inbounds: Vec<InboundConfig>) -> eyre::Result<Vec<ResolvedIn
 	let mut resolved = Vec::with_capacity(inbounds.len());
 
 	for ib in inbounds {
-		let s = match ib {
-			InboundConfig::Socks(s) => s,
+		let (s, mode) = match ib {
+			InboundConfig::Socks(s) => (s, InboundMode::Socks),
+			InboundConfig::Http(s) => (s, InboundMode::Http),
+			InboundConfig::Mixed(s) => (s, InboundMode::Mixed),
 			InboundConfig::Tunnel(t) => {
 				if !tags.insert(t.tag.clone()) {
 					eyre::bail!("duplicate inbound tag '{}'", t.tag);
@@ -165,19 +167,22 @@ fn resolve_inbounds(inbounds: Vec<InboundConfig>) -> eyre::Result<Vec<ResolvedIn
 		resolved.push(ResolvedInbound {
 			tag: s.tag.clone(),
 			outbound: s.outbound,
-			opts: ResolvedInboundOpts::Socks(SocksInboundOpt {
-				listen_addr: s.listen_addr,
-				public_addr: s.public_addr,
-				auth: match s.auth {
-					AuthConfig::NoAuth => AuthMode::NoAuth,
-					AuthConfig::Password { username, password } => AuthMode::Password { username, password },
+			opts: ResolvedInboundOpts::Socks(
+				SocksInboundOpt {
+					listen_addr: s.listen_addr,
+					public_addr: s.public_addr,
+					auth: match s.auth {
+						AuthConfig::NoAuth => AuthMode::NoAuth,
+						AuthConfig::Password { username, password } => AuthMode::Password { username, password },
+					},
+					skip_auth: s.skip_auth,
+					allow_udp: s.allow_udp,
+					inbound_tag: Arc::from(s.tag.as_str()),
+					hooks: Default::default(),
+					bound_addr: None,
 				},
-				skip_auth: s.skip_auth,
-				allow_udp: s.allow_udp,
-				inbound_tag: Arc::from(s.tag.as_str()),
-				hooks: Default::default(),
-				bound_addr: None,
-			}),
+				mode,
+			),
 		});
 	}
 
@@ -732,6 +737,26 @@ outbounds:
 		let (resolved, default_tag) = resolve_outbounds(vec![tuic("main")]).expect("one outbound must resolve");
 		assert_eq!(resolved.len(), 1);
 		assert_eq!(default_tag, "main", "the first declared outbound is the default");
+	}
+
+	#[test]
+	fn resolves_listener_modes_from_toml() {
+		for (kind, expected) in [
+			("http", InboundMode::Http),
+			("socks", InboundMode::Socks),
+			("mixed", InboundMode::Mixed),
+		] {
+			let text = format!(
+				r#"[[inbounds]]
+type = "{kind}"
+tag = "entry"
+listen_addr = "127.0.0.1:1080"
+"#
+			);
+			let parsed: PersistentConfig = toml::from_str(&text).unwrap();
+			let entries = resolve_inbounds(parsed.inbounds).unwrap();
+			assert!(matches!(entries[0].opts, ResolvedInboundOpts::Socks(_, mode) if mode == expected));
+		}
 	}
 
 	/// Load-balance serde defaults (strategy/url/interval) survive resolution,

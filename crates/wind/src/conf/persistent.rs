@@ -79,6 +79,10 @@ impl Default for PersistentConfig {
 pub enum InboundConfig {
 	#[serde(rename = "socks")]
 	Socks(SocksInboundConfig),
+	#[serde(rename = "http")]
+	Http(SocksInboundConfig),
+	#[serde(rename = "mixed")]
+	Mixed(SocksInboundConfig),
 	#[serde(rename = "tunnel")]
 	Tunnel(TunnelInboundConfig),
 	// Future: Tuic(TuicInboundConfig), etc.

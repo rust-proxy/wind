@@ -180,18 +180,18 @@ impl Plugin<WindRouter> for WindPlugin {
 						None => app.add_inbound_with(factory),
 					};
 				}
-				ResolvedInboundOpts::Socks(opts) => {
+				ResolvedInboundOpts::Socks(opts, mode) => {
 					let listen_addr = opts.listen_addr;
 					let factory = move |hooks: InboundHooks, ctx: Arc<AppContext>| {
 						let mut opts = opts;
 						opts.hooks = hooks;
-						SocksInbound::new(opts, ctx.token.child_token())
+						SocksInbound::new(opts, ctx.token.child_token()).with_mode(mode)
 					};
 					app = match ib.outbound {
 						Some(name) => app.add_inbound_with_outbound(name, factory),
 						None => app.add_inbound_with(factory),
 					};
-					info!(target: "wind_boot", "inbound '{tag}' [socks] ({listen_addr})");
+					info!(target: "wind_boot", "inbound '{tag}' [{mode:?}] ({listen_addr})");
 				}
 			}
 		}

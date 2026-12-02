@@ -399,39 +399,32 @@ pub async fn test_socks5_udp_large_packet(
 /// and UDP traffic by directly connecting to target addresses (no intermediary
 /// TUIC server needed).
 ///
-/// Returns the AppContext and server task handle
-
+/// Returns the AppContext and bound SOCKS address.
 #[cfg(test)]
-async fn start_test_proxy(socks_port: u16) -> eyre::Result<(Arc<wind_core::AppContext>, tokio::task::JoinHandle<()>)> {
+async fn start_test_proxy() -> eyre::Result<(Arc<wind_core::AppContext>, SocketAddr)> {
 	use wind_socks::inbound::SocksInboundOpt;
 
 	let ctx = Arc::new(wind_core::AppContext::default());
 
+	let (bound, mut address) = tokio::sync::watch::channel(None);
 	let config = TestConfig {
 		socks_opt: SocksInboundOpt {
-			listen_addr: format!("127.0.0.1:{}", socks_port).parse()?,
+			listen_addr: "127.0.0.1:0".parse()?,
 			public_addr: None,
 			auth: wind_socks::inbound::AuthMode::NoAuth,
 			skip_auth: false,
 			allow_udp: true,
 			inbound_tag: "test-socks".into(),
 			hooks: Default::default(),
-			bound_addr: None,
+			bound_addr: Some(bound),
 		},
 		tuic_port: 0, // Let OS assign a port
 	};
 
-	let ctx_clone = ctx.clone();
-	let server_handle = tokio::spawn(async move {
-		if let Err(e) = run_test_proxy(ctx_clone.clone(), config).await {
-			panic!("Server error: {}", e);
-		}
-	});
-
-	// Wait a bit for server to start
-	tokio::time::sleep(Duration::from_millis(500)).await;
-
-	Ok((ctx, server_handle))
+	run_test_proxy(ctx.clone(), config).await?;
+	tokio::time::timeout(Duration::from_secs(5), address.changed()).await??;
+	let addr = (*address.borrow()).ok_or_else(|| eyre::eyre!("missing SOCKS listen address"))?;
+	Ok((ctx, addr))
 }
 #[cfg(test)]
 struct TestConfig {
@@ -724,10 +717,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_tcp_through_proxy() {
-		let test_port = 16666;
-		let (ctx, _server_handle) = start_test_proxy(test_port).await.expect("Failed to start proxy");
+		let (ctx, proxy) = start_test_proxy().await.expect("Failed to start proxy");
 
-		let result = test_socks5_tcp(&format!("127.0.0.1:{}", test_port), "example.com", 80).await;
+		let result = test_socks5_tcp(&proxy.to_string(), "example.com", 80).await;
 
 		ctx.token.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await;
@@ -744,8 +736,7 @@ mod tests {
 
 		use tokio::net::UdpSocket;
 
-		let test_port = 16667;
-		let (ctx, _server_handle) = start_test_proxy(test_port).await.expect("Failed to start proxy");
+		let (ctx, proxy) = start_test_proxy().await.expect("Failed to start proxy");
 
 		let echo_server_running = Arc::new(AtomicBool::new(true));
 		let echo_server_running_clone = echo_server_running.clone();
@@ -786,7 +777,7 @@ mod tests {
 
 		tokio::time::sleep(Duration::from_millis(100)).await;
 
-		let result = test_socks5_udp(&format!("127.0.0.1:{}", test_port), "127.0.0.1", echo_port).await;
+		let result = test_socks5_udp(&proxy.to_string(), "127.0.0.1", echo_port).await;
 
 		echo_server_running.store(false, Ordering::Relaxed);
 		match tokio::time::timeout(Duration::from_secs(5), echo_task).await {
@@ -825,8 +816,7 @@ mod tests {
 
 		println!("Testing UDP functionality with {} byte packet", test_packet_size);
 
-		let test_port = 16668;
-		let (ctx, _server_handle) = start_test_proxy(test_port).await.expect("Failed to start proxy");
+		let (ctx, proxy) = start_test_proxy().await.expect("Failed to start proxy");
 
 		let echo_server_running = Arc::new(AtomicBool::new(true));
 		let echo_server_running_clone = echo_server_running.clone();
@@ -890,7 +880,7 @@ mod tests {
 
 		println!("\n=== Testing small packet through proxy (512 bytes) ===");
 		let result_small = test_socks5_udp_large_packet(
-			&format!("127.0.0.1:{}", test_port),
+			&proxy.to_string(),
 			"127.0.0.1", // Use localhost for echo test
 			echo_port,   // Use the dynamically allocated port
 			512,
@@ -903,7 +893,7 @@ mod tests {
 
 				println!("\n=== Testing large packet through proxy (2000 bytes) ===");
 				let result_large = test_socks5_udp_large_packet(
-					&format!("127.0.0.1:{}", test_port),
+					&proxy.to_string(),
 					"127.0.0.1",
 					echo_port,
 					2000, // This should trigger fragmentation
@@ -1079,8 +1069,7 @@ mod tests {
 
 		use tokio::net::UdpSocket;
 
-		let test_port = 16669;
-		let (ctx, _server_handle) = start_test_proxy(test_port).await.expect("Failed to start proxy");
+		let (ctx, proxy) = start_test_proxy().await.expect("Failed to start proxy");
 
 		// Test multiple packet sizes around MTU boundaries
 		let test_sizes = vec![
@@ -1139,7 +1128,7 @@ mod tests {
 		for size in test_sizes {
 			println!("\n--- Testing packet size: {} bytes ---", size);
 
-			let result = test_socks5_udp_large_packet(&format!("127.0.0.1:{}", test_port), "127.0.0.1", echo_port, size).await;
+			let result = test_socks5_udp_large_packet(&proxy.to_string(), "127.0.0.1", echo_port, size).await;
 
 			match &result {
 				Ok(_) => println!("✓ Packet size {} bytes: SUCCESS", size),

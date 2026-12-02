@@ -1,12 +1,11 @@
 use std::{
-	net::{IpAddr, Ipv4Addr, SocketAddr},
+	net::{Ipv4Addr, SocketAddr},
 	sync::Arc,
 };
 
 use async_trait::async_trait;
-use fast_socks5::{ReplyError, Socks5Command, server::Socks5ServerProtocol, util::target_addr::TargetAddr as SocksTargetAddr};
-use snafu::ResultExt;
 use tokio::{
+	io::AsyncReadExt,
 	net::{TcpListener, TcpStream},
 	sync::{mpsc, watch},
 };
@@ -17,11 +16,12 @@ use wind_core::{
 	StatsCollector, UserId,
 	hooks::{CountingStream, next_conn_id},
 	rule::{InboundType, NetworkType},
+	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{UdpPacket, UdpStream},
 };
 
-use crate::{CallbackSnafu, Error, IoSnafu, SocksSnafu};
+use crate::wire;
 
 pub struct SocksInboundOpt {
 	/// Bind on address address. eg. `127.0.0.1:1080`
@@ -56,7 +56,39 @@ pub enum AuthMode {
 	Password { username: String, password: String },
 }
 
+/// Protocols accepted by one TCP listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundMode {
+	Socks5,
+	Socks,
+	Http,
+	Mixed,
+}
+
+impl InboundMode {
+	async fn protocol(self, stream: &TcpStream) -> Option<Protocol> {
+		// Fixed modes can run admission hooks immediately on accept.
+		match self {
+			Self::Socks5 => Some(Protocol::Socks5),
+			Self::Http => Some(Protocol::Http),
+			Self::Socks | Self::Mixed => {
+				let mut first = [0];
+				if stream.peek(&mut first).await.ok()? != 1 {
+					return None;
+				}
+				match first[0] {
+					4 => Some(Protocol::Socks4),
+					5 => Some(Protocol::Socks5),
+					_ if self == Self::Mixed => Some(Protocol::Http),
+					_ => None,
+				}
+			}
+		}
+	}
+}
+
 pub struct SocksInbound {
+	mode: InboundMode,
 	dual_stack: Option<bool>,
 	max_packet_size: usize,
 	opts: Arc<SocksInboundOpt>,
@@ -111,13 +143,18 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 					let opts = self.opts.clone();
 					let max_packet_size = self.max_packet_size;
 					let dual_stack = self.dual_stack;
+					let mode = self.mode;
 					let cb = cb.clone();
 					let conn_cancel = self.cancel.child_token();
 					conn_tasks.spawn(
 						async move {
+							let protocol = tokio::select! {
+								_ = conn_cancel.cancelled() => return,
+								p = mode.protocol(&stream) => match p { Some(p) => p, None => return },
+							};
 							let conn_info = ConnInfo {
 								remote_addr: client_addr,
-								protocol: Protocol::Socks5,
+								protocol,
 								conn_id: next_conn_id(),
 							};
 
@@ -144,13 +181,13 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 							// session future below borrows `opts`, so `opts` itself is
 							// gone by the time the post-select hook runs.
 							let connection_hooks = opts.hooks.connection.clone();
-							let handler_cancel = conn_cancel.clone();
+
 							let result = tokio::select! {
 								_ = conn_cancel.cancelled() => {
 									info!(target: "socks_in_handler", "session aborted by shutdown");
 									Ok(())
 								}
-								res = handle_session(opts, stream, client_addr, cb, handler_cancel, record_auth, max_packet_size, dual_stack) => res,
+								res = handle_session(opts, stream, client_addr, cb, protocol, record_auth, max_packet_size, dual_stack) => res,
 							};
 							if let Err(err) = result {
 								error!(target: "socks_in_handler" , "{:}", err);
@@ -176,6 +213,11 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 }
 
 impl SocksInbound {
+	pub fn with_mode(mut self, mode: InboundMode) -> Self {
+		self.mode = mode;
+		self
+	}
+
 	/// Override IPv6 dual-stack mode and the maximum SOCKS UDP payload in bytes
 	/// (1..=65535).
 	pub fn with_socket_options(mut self, dual_stack: Option<bool>, max_packet_size: usize) -> Self {
@@ -189,6 +231,7 @@ impl SocksInbound {
 	pub fn new(opts: SocksInboundOpt, cancel: CancellationToken) -> Self {
 		Self {
 			opts: Arc::new(opts),
+			mode: InboundMode::Socks5,
 			dual_stack: None,
 			max_packet_size: 65535,
 			cancel,
@@ -196,113 +239,105 @@ impl SocksInbound {
 	}
 }
 
-/// Serve one accepted SOCKS5 connection through its command handling.
-///
-/// `record_auth` is invoked as soon as an identity is bound so the caller can
-/// report it through `on_disconnect` even if cancellation drops this future
-/// before it returns.
+impl SocksInboundOpt {
+	pub(crate) fn requires_password(&self) -> bool {
+		self.hooks.userpass_auth.is_some() || matches!(self.auth, AuthMode::Password { .. })
+	}
+
+	pub(crate) async fn authenticate(&self, name: &str, pass: &str) -> Option<UserId> {
+		if let Some(auth) = &self.hooks.userpass_auth {
+			return auth.authenticate(name, pass).await;
+		}
+		match &self.auth {
+			AuthMode::Password { username, password } if username == name && password == pass => Some(UserId::from(name)),
+			_ => None,
+		}
+	}
+}
+
+pub(crate) async fn dispatch_tcp(
+	cb: impl InboundCallback,
+	ctx: FlowContext,
+	stream: impl AbstractTcpStream + 'static,
+	stats: Option<Arc<StatsCollector>>,
+) -> eyre::Result<()> {
+	if let (Some(stats), Some(user)) = (stats, ctx.user.clone()) {
+		stats.record_request(&user);
+		cb.handle_tcpstream(ctx, CountingStream::new(stream, stats, user)).await
+	} else {
+		cb.handle_tcpstream(ctx, stream).await
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_session<C: InboundCallback>(
 	opts: Arc<SocksInboundOpt>,
-	stream: TcpStream,
+	mut stream: TcpStream,
 	client_addr: SocketAddr,
 	cb: C,
-	cancel: CancellationToken,
-	record_auth: impl Fn(&UserId),
+	protocol: Protocol,
+	record_auth: impl Fn(&UserId) + Send + Sync,
 	max_packet_size: usize,
 	dual_stack: Option<bool>,
-) -> Result<(), Error> {
-	// Identity bound by this session; `record_auth` mirrors it to the caller
-	// (which needs it for `on_disconnect`) while this future stays alive.
-	let mut user: Option<UserId> = None;
-
-	// Authenticate. If a `UserPassAuthenticator` hook is set it takes
-	// precedence: the client's credentials are captured during the SOCKS5
-	// password sub- negotiation and validated via the hook (NB: fast_socks5
-	// has already replied "auth success" by then, so a rejected user simply
-	// has its session dropped). Otherwise the static `AuthMode` is used and
-	// the username becomes the identity.
-	let proto = if let Some(auth) = &opts.hooks.userpass_auth {
-		let captured: Arc<std::sync::Mutex<Option<(String, String)>>> = Arc::new(std::sync::Mutex::new(None));
-		let cap = captured.clone();
-		let proto = Socks5ServerProtocol::accept_password_auth(stream, move |u, p| {
-			*cap.lock().unwrap() = Some((u.to_string(), p.to_string()));
-			true
-		})
-		.await
-		.context(SocksSnafu)?
-		.0;
-		let creds = captured.lock().unwrap().take();
-		match creds {
-			Some((u, p)) => match auth.authenticate(&u, &p).await {
-				Some(id) => {
-					record_auth(&id);
-					user = Some(id);
-				}
-				None => {
-					warn!(target: "socks_in_handler", "SOCKS5 auth rejected for user {:?} from {}", u, client_addr);
-					return Ok(());
-				}
-			},
-			None => return Ok(()),
+) -> eyre::Result<()> {
+	let bound = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 0);
+	let mut ctx = FlowContext {
+		target: bound.clone(),
+		network: NetworkType::Tcp,
+		source: Some(client_addr),
+		inbound_tag: opts.inbound_tag.clone(),
+		protocol,
+		user: None,
+		inbound_port: Some(stream.local_addr()?.port()),
+		inbound_type: Some(InboundType::Socks),
+	};
+	if protocol == Protocol::Http {
+		ctx.inbound_type = Some(InboundType::Http);
+		return crate::http::serve(stream, cb, ctx, &opts, record_auth).await;
+	}
+	if protocol == Protocol::Socks4 {
+		// SOCKS4 has a USERID but no password authentication.
+		let target = wire::read_v4(&mut stream).await;
+		if opts.requires_password() {
+			wire::v4_status(&mut stream, false).await?;
+			return Ok(());
 		}
-		proto
-	} else {
-		match &opts.auth {
-			AuthMode::NoAuth => Socks5ServerProtocol::accept_no_auth(stream).await.context(SocksSnafu)?,
-			AuthMode::Password { username, password } => {
-				let proto = Socks5ServerProtocol::accept_password_auth(stream, |u, p| u == *username && p == *password)
-					.await
-					.context(SocksSnafu)?
-					.0;
-				let id = UserId::from(username.as_str());
-				record_auth(&id);
-				user = Some(id);
-				proto
-			}
+		wire::v4_status(&mut stream, target.is_ok()).await?;
+		ctx.target = target?;
+		return dispatch_tcp(cb, ctx, stream, opts.hooks.stats.clone()).await;
+	}
+
+	let password = opts.requires_password();
+	wire::select_method(&mut stream, if password { 2 } else { 0 }).await?;
+	if password {
+		let (name, pass) = wire::read_credentials(&mut stream).await?;
+		ctx.user = opts.authenticate(&name, &pass).await;
+		wire::auth_status(&mut stream, ctx.user.is_some()).await?;
+		let Some(id) = &ctx.user else {
+			return Ok(());
+		};
+		record_auth(id);
+	}
+	let (cmd, target) = match wire::read_command(&mut stream).await {
+		Ok(command) => command,
+		Err(error) => {
+			let code = if error.kind() == std::io::ErrorKind::Unsupported {
+				8
+			} else {
+				1
+			};
+			wire::write_command(&mut stream, code, &bound).await?;
+			return Err(error.into());
 		}
 	};
 
-	let (proto, cmd, target_addr) = proto.read_command().await?;
-
 	match cmd {
-		Socks5Command::TCPConnect => {
-			let inner = proto
-				.reply_success(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0))
-				.await?;
-			let target_addr = match target_addr {
-				SocksTargetAddr::Ip(socket_addr) => match socket_addr {
-					SocketAddr::V4(socket_addr) => TargetAddr::IPv4(*socket_addr.ip(), socket_addr.port()),
-					SocketAddr::V6(socket_addr) => TargetAddr::IPv6(*socket_addr.ip(), socket_addr.port()),
-				},
-				SocksTargetAddr::Domain(domain, port) => TargetAddr::Domain(domain, port),
-			};
-
-			let ctx = FlowContext {
-				target: target_addr,
-				network: NetworkType::Tcp,
-				source: Some(client_addr),
-				inbound_tag: opts.inbound_tag.clone(),
-				protocol: Protocol::Socks5,
-				user: user.clone(),
-				inbound_port: Some(opts.listen_addr.port()),
-				inbound_type: Some(InboundType::Socks),
-			};
-
-			// Count per-user TCP traffic when stats are enabled and the client
-			// is identified (anonymous NoAuth sessions are not metered).
-			match (&opts.hooks.stats, user.as_ref()) {
-				(Some(stats), Some(uid)) => {
-					stats.record_request(uid);
-					let counted = CountingStream::new(inner, stats.clone(), uid.clone());
-					cb.handle_tcpstream(ctx, counted).await.context(CallbackSnafu)?;
-				}
-				_ => {
-					cb.handle_tcpstream(ctx, inner).await.context(CallbackSnafu)?;
-				}
-			}
+		1 => {
+			wire::write_command(&mut stream, 0, &bound).await?;
+			ctx.target = target;
+			dispatch_tcp(cb, ctx, stream, opts.hooks.stats.clone()).await?;
 		}
-		Socks5Command::UDPAssociate if opts.allow_udp => {
+		3 if opts.allow_udp => {
 			// RFC 1928 §6: the reply IP in BND.ADDR must be reachable by the
 			// client. Previously hardcoded to 127.0.0.1, which broke any
 			// non-loopback client. Prefer the operator-supplied `public_addr`;
@@ -327,87 +362,47 @@ async fn handle_session<C: InboundCallback>(
 			// Per-user UDP accounting (only when stats are enabled and the
 			// client is identified). One associate ≈ one request.
 			let stats = opts.hooks.stats.clone();
-			let stats_user = user.clone();
+			let stats_user = ctx.user.clone();
 			if let (Some(s), Some(u)) = (&stats, &stats_user) {
 				s.record_request(u);
 			}
-
-			// Session-level context: the destination is a placeholder — the
-			// dispatcher stamps the first packet's real target onto it before
-			// routing (mirrors the per-session routing decision).
-			let udp_ctx = FlowContext {
-				target: TargetAddr::IPv4(Ipv4Addr::UNSPECIFIED, 0),
-				network: NetworkType::Udp,
-				source: Some(client_addr),
-				inbound_tag: opts.inbound_tag.clone(),
-				protocol: Protocol::Socks5,
-				user: stats_user.clone(),
-				inbound_port: Some(opts.listen_addr.port()),
-				inbound_type: Some(InboundType::Socks),
+			ctx.network = NetworkType::Udp;
+			ctx.target = TargetAddr::IPv4(Ipv4Addr::UNSPECIFIED, 0);
+			let socket = match crate::ext::udp_bind_with_mode(dual_stack.map(|_| opts.listen_addr.ip()), dual_stack) {
+				Ok(socket) => socket,
+				Err(error) => {
+					wire::write_command(&mut stream, 1, &bound).await?;
+					return Err(error.into());
+				}
 			};
-
-			crate::ext::run_udp_proxy_with_mode(
-				proto,
-				&target_addr,
-				dual_stack.map(|_| opts.listen_addr.ip()),
-				reply_ip,
-				move |inbound| async move {
-					let (tx_to_out, rx_from_in) = mpsc::channel(100);
-					let (tx_to_in, rx_from_out) = mpsc::channel(100);
-
-					let udp_stream = UdpStream {
-						tx: tx_to_out,
-						rx: rx_from_out,
-					};
-
-					// Wrap the callback-facing stream so UDP payloads are
-					// metered.
-					let udp_stream = match (stats, stats_user) {
-						(Some(s), Some(u)) => count_udp(udp_stream, s, u),
-						_ => udp_stream,
-					};
-
-					let serve_stream = UdpStream {
-						tx: tx_to_in,
-						rx: rx_from_in,
-					};
-
-					let cb = cb.clone();
-					// Detached from the session task, so it needs its own
-					// cancel guard — otherwise it would
-					// outlive shutdown until runtime drop.
-					let udp_cancel = cancel.clone();
-					tokio::spawn(
-						async move {
-							tokio::select! {
-								_ = udp_cancel.cancelled() => {}
-								res = cb.handle_udpstream(udp_ctx, udp_stream) => {
-									if let Err(e) = res {
-										error!(target: "socks_in_handler", "UDP association error: {}", e);
-									}
-								}
-							}
-						}
-						.in_current_span(),
-					);
-
-					crate::udp::serve_udp_with_client_limit(
-						inbound.into(),
-						serve_stream,
-						Some(expected_client_ip),
-						max_packet_size,
-					)
-					.await
-					.context(IoSnafu)
-				},
-				dual_stack,
-			)
-			.await?;
+			let local = socket
+				.local_addr()?
+				.as_socket()
+				.ok_or_else(|| eyre::eyre!("invalid relay address"))?;
+			wire::write_command(&mut stream, 0, &SocketAddr::new(reply_ip, local.port()).into()).await?;
+			let (tx_to_out, rx_from_in) = mpsc::channel(100);
+			let (tx_to_in, rx_from_out) = mpsc::channel(100);
+			let udp = UdpStream {
+				tx: tx_to_out,
+				rx: rx_from_out,
+			};
+			let udp = match (stats, stats_user) {
+				(Some(s), Some(u)) => count_udp(udp, s, u),
+				_ => udp,
+			};
+			let relay = UdpStream {
+				tx: tx_to_in,
+				rx: rx_from_in,
+			};
+			tokio::select! {
+				_ = stream.read_u8() => {}
+				// A callback can hand its channels to a worker and return successfully.
+				// The relay then lives until a channel or the control socket closes.
+				Err(error) = cb.handle_udpstream(ctx, udp) => return Err(error),
+				res = crate::udp::serve_udp_with_client_limit(socket.into(), relay, Some(expected_client_ip), max_packet_size) => res?,
+			}
 		}
-		_ => {
-			proto.reply_error(&ReplyError::CommandNotSupported).await?;
-			return Err(ReplyError::CommandNotSupported.into());
-		}
+		_ => wire::write_command(&mut stream, 7, &bound).await?,
 	};
 	Ok(())
 }

@@ -1,0 +1,28 @@
+!BIG_ENDIAN
+
+const V5: u8 = 5
+const V4: u8 = 4
+const V1: u8 = 1
+const ZERO: u8 = 0
+const ZEROS: u16 = 0
+
+octet_string = { @length: u8, data: [u8; @length], }
+greeting = { const version: V5, methods: octet_string, }
+selection = { const version: V5, method: u8, }
+credentials = { const version: V1, username: octet_string, password: octet_string, }
+auth_reply = { const version: V1, status: u8, }
+
+address_tag = enum { Ipv4 = 1, Domain = 3, Ipv6 = 4, }
+address = {
+    @tag: address_tag,
+    host: choose(@tag) {
+        Ipv4 => [u8; 4],
+        Domain => octet_string,
+        Ipv6 => [u8; 16],
+    },
+    port: u16,
+}
+command = { const version: V5, code: u8, const reserved: ZERO, target: address, }
+udp_header = { const reserved: ZEROS, frag: u8, target: address, }
+v4_request = { const version: V4, code: u8, port: u16, ip: [u8; 4], }
+v4_reply = { const version: ZERO, status: u8, port: u16, ip: [u8; 4], }

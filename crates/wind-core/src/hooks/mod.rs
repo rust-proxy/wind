@@ -102,6 +102,8 @@ impl fmt::Display for UserId {
 pub enum Protocol {
 	Tuic,
 	Socks5,
+	Socks4,
+	Http,
 	Naive,
 	/// Fixed-target port forwarder (tunnel inbound).
 	Tunnel,
