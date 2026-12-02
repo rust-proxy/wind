@@ -17,7 +17,7 @@ vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b
 
 [dependencies]
 vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false }
-base64 = "0.22"
+base64 = "0.23"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
