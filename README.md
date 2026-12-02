@@ -1,123 +1,151 @@
 # Wind
 
+[![CI](https://github.com/rust-proxy/wind/actions/workflows/ci.yml/badge.svg)](https://github.com/rust-proxy/wind/actions/workflows/ci.yml)
+[![Verus](https://github.com/rust-proxy/wind/actions/workflows/verus.yml/badge.svg)](https://github.com/rust-proxy/wind/actions/workflows/verus.yml)
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/rust-proxy/wind?utm_source=badge)
 
-The [runtime state machine index](STATE-MACHINES.md) lists the transitions each component owns and links to its implementation.
+Wind is a modular proxy framework and CLI written in Rust (Edition 2024). It provides shared transport, protocol, routing, DNS, GeoData, and ACME building blocks for proxy applications such as [TUIC](https://github.com/Itsusinn/tuic).
 
-## HTTP and SOCKS proxies
+[Documentation (中文)](https://rust-proxy.github.io/wind/) · [Specifications (EN)](https://rust-proxy.github.io/wind/specs/) · [Runtime State Machines](STATE-MACHINES.md) · [Formal Verification](VERSU.md)
 
-Each `[[inbounds]]` entry selects a listener with `type`, `tag`, and `listen_addr`.
+## Workspace layout
 
-| Inbound type | Accepted requests |
+Wind is organized as a layered Cargo workspace:
+
+| Crate | Kind | Responsibility |
+| --- | --- | --- |
+| `wind` | bin / lib | CLI entry point, configuration parsing and resolution, logging, and plugin wiring |
+| `wind-core` | lib | Core `App`, `Dispatcher`, `FlowContext`, inbound/outbound traits, TCP/UDP relay, hooks, and graceful shutdown |
+| `wind-base` | lib | Reusable primitives: direct, lazy, load-balanced, loopback, resolved outbounds, and TCP/UDP tunnel inbounds |
+| `wind-rule` | lib | Leaf crate for routing rule types, parsing, and matching (no internal Wind dependencies) |
+| `wind-acl` | lib | nftables-shaped ACL syntax, typed IR, compiler optimizations, and routing engine |
+| `wind-geodata` | lib | GeoSite/GeoIP decoding, `rkyv` zero-copy mmap snapshots, and query engine |
+| `wind-dns` | lib | DNS configuration and Hickory-based resolver integration |
+| `wind-socks` | lib | HTTP/1, SOCKS4/4a, SOCKS5, and mixed inbound listeners plus SOCKS5 TCP/UDP outbound |
+| `wind-quic` | lib | Backend-agnostic QUIC traits and `quinn` / `quiche` adapters, plus an HTTP/3 server surface |
+| `wind-tuic` | lib | TUIC v5 server and client implementations with `quinn` / `quiche` providers and HTTP/3 masquerade |
+| `wind-naive` | lib | Chromium Cronet-backed NaiveProxy outbound with UDP-over-TCP v2 ([details](crates/wind-naive/README.md)) |
+| `wind-acme` | lib | ACME resolvers, file-backed HTTP-01 provisioning/renewal, and self-signed certificate support |
+| `wind-test` | lib | Shared cross-crate integration tests and benchmarks |
+
+Two Git submodules live under `forks/` as reference and editing checkouts for upstream forks:
+
+- `forks/quiche`: patched `rust-proxy/quiche` supplying the workspace `[patch.crates-io]` entries for `quiche`, `tokio-quiche`, and `datagram-socket`.
+- `forks/rustls-acme`: forked `rustls-acme` consumed via a pinned Git dependency.
+
+## Quick start (CLI)
+
+Generate a starter configuration in YAML (default) or TOML and run `wind`:
+
+```sh
+cargo run -p wind -- init --format toml
+cargo run -p wind -- -c config.toml
+```
+
+Useful CLI flags:
+
+- `-c, -f, --config <PATH>`: load a `.toml`, `.yaml`, or `.yml` configuration file.
+- `-C, -d, --config-dir <PATH>`: search for `config.toml` and `config.yaml` in a directory.
+- `-D, --work-dir <PATH>`: change working directory before resolving relative paths.
+- `-l, --log-level <LEVEL>`: set log verbosity (`trace`, `debug`, `info`, `warn`, `error`; default `info`).
+- `WIND_*` environment variables override file values via Figment. Unknown keys are rejected (`deny_unknown_fields`), and TLS certificate verification is enabled by default (`skip_cert_verify = false`).
+
+### Inbounds and outbounds
+
+| Inbound `type` | Behavior |
 | --- | --- |
-| `http` | HTTP/1 absolute-form requests and CONNECT tunnels |
-| `socks` | SOCKS4/4a CONNECT, SOCKS5 CONNECT, and SOCKS5 UDP ASSOCIATE when `allow_udp` is enabled |
+| `http` | HTTP/1 absolute-form requests and `CONNECT` tunnels |
+| `socks` | SOCKS4/4a `CONNECT`, SOCKS5 `CONNECT`, and SOCKS5 `UDP ASSOCIATE` (when `allow_udp` is enabled) |
 | `mixed` | HTTP and SOCKS on the same TCP port |
+| `tunnel` | Fixed-destination TCP or UDP port forwarder; optionally pinned to a specific `outbound` for proxy chaining |
+
+| Outbound `type` | Behavior |
+| --- | --- |
+| `tuic` | TUIC v5 client over QUIC |
+| `naive` | NaiveProxy client over HTTP/2 or QUIC via Cronet (TCP + UoT v2) |
+| `socks` | Upstream SOCKS5 proxy with optional `UDP ASSOCIATE` (`allow_udp`) |
+| `load-balance` | Proxy group with health checks (`consistent-hashing`, `round-robin`, or `sticky-sessions`) |
+
+HTTP Basic and SOCKS5 username/password authentication share the configured authenticator; listeners requiring a password reject SOCKS4/4a. The first declared outbound acts as the default route.
+
+Example `config.toml`:
 
 ```toml
 [[inbounds]]
 type = "mixed"
-tag = "mixed"
+tag = "mixed-in"
 listen_addr = "127.0.0.1:1080"
+
+[[outbounds]]
+type = "tuic"
+tag = "tuic-out"
+server_addr = "example.com:443"
+sni = "example.com"
+uuid = "00000000-0000-0000-0000-000000000000"
+password = "change-me"
 ```
 
-HTTP Basic and SOCKS5 username/password authentication share the configured authenticator.
-A listener requiring a password rejects SOCKS4/4a. A `socks` outbound connects through
-a SOCKS5 proxy and supports UDP ASSOCIATE when explicitly enabled.
-
-Cargo builds the SOCKS codecs from the [Vest schema](crates/wind-socks/src/socks.vest).
-Library callers can select a listener mode with `SocksInbound::with_mode`.
-The existing `SocksInbound::new` constructor defaults to SOCKS5.
-
-The `wind-socks` helpers `ext::run_udp_proxy` and `ext::run_udp_proxy_with_mode` now take an authenticated
-stream positioned immediately after the UDP ASSOCIATE command and a `wind_core::types::TargetAddr`.
-Pass that address directly in place of the removed `convert_addr` and `convert_to_socks_addr` helpers.
-Callers matching `Error::Socks` or `Error::SocksReply` should handle relay I/O failures through `Error::Io`.
-
-## TUIC wire format
-
-The [Vest schema](crates/wind-tuic/src/wire/tuic.vest) defines the header, five command bodies, four address
-forms and length-delimited UDP payload. Cargo generates the codecs during the build. The Rust stream
-adapter reads just the address bytes so that TCP data following a Connect request stays on the stream.
-
-## Formal verification
-
-The [Verus index](VERSU.md) lists the guarantees for each component, links to the production code and proofs,
-and explains how to run the verifier locally.
+Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 
 ## QUIC backends
 
-Both `wind-quic` and `wind-tuic` enable the `quiche` feature by default.
-For a Quinn-only build, set `default-features = false` and enable `quinn`
-with a Rustls provider (`ring` or `aws-lc-rs`). For example, a TUIC client
-can select `features = ["client", "quinn", "ring"]`. Enable `quiche`
-explicitly to include it when defaults are disabled.
+Both `wind-quic` and `wind-tuic` enable `quiche` by default (`wind-tuic` enables both `quinn` and `quiche` by default). For a Quinn-only build, disable default features and pick a Rustls crypto provider (`ring` or `aws-lc-rs`):
 
-Building the Quiche backend requires the target's BoringSSL C/C++ toolchain,
-CMake and libclang; Windows builds also require NASM. Cross builds need the
-corresponding compiler and sysroot. The workspace patches the core `quiche`,
-`tokio-quiche` and `datagram-socket` crates to the same pinned Git revision of
-`rust-proxy/quiche` so every backend consumer receives the same portability
-fixes. The `forks/quiche` submodule is the reference and editing checkout.
-
-## Naive / cronet
-
-The first successful dynamic load selects the Cronet library for the process. An explicit
-request for another library logs the active path once, including after a configuration
-reload. Restart the process to switch libraries.
-
-The `naive` outbound (`crates/wind-naive`) uses Chromium Cronet through the
-[`cronet-rs`](https://github.com/rust-proxy/cronet-rs) bindings, which need a
-`libcronet` shared library at runtime. To avoid a manual install, build with the
-opt-in `download` feature:
-
-```bash
-cargo build -p wind --features download
+```toml
+wind-tuic = { git = "https://github.com/rust-proxy/wind", default-features = false, features = ["client", "quinn", "ring"] }
 ```
 
-`cronet-sys`'s build script then fetches the prebuilt matching the target from
-[`rust-proxy/cronet-binaries`](https://github.com/rust-proxy/cronet-binaries/releases)
-into `OUT_DIR` and verifies its SHA-256 against a pinned checksum. The feature is
-off by default so ordinary builds never touch the network. See
-[`crates/wind-naive/README.md`](crates/wind-naive/README.md) for details.
+Enable `quiche` explicitly when defaults are disabled and the Quiche backend is needed.
 
-To embed a locally built Cronet archive instead of loading a shared library:
+Building the Quiche backend requires the target's BoringSSL C/C++ toolchain, CMake, and `libclang`; Windows builds also require NASM, and cross builds require the corresponding compiler and sysroot. The workspace patches `quiche`, `tokio-quiche`, and `datagram-socket` to the same pinned Git revision of `rust-proxy/quiche` so every backend consumer receives the same portability fixes.
 
-```bash
-CRONET_LIB_DIR=/path/to/native/lib cargo build -p wind --features naive-static
-```
+## Naive / Cronet
 
-On desktop, `naive-dynamic` selects runtime loading even when `naive-static` is enabled. Use a matching glibc or
-musl archive on Linux, or `cronet.lib` and its generated `link_flags.txt` on
-Windows MSVC. Existing Apple/Android archives also support static linking.
-A supplied `CRONET_LIB_DIR` takes precedence over automatic downloads.
+The `naive` outbound (`crates/wind-naive`) uses Chromium Cronet through [`cronet-rs`](https://github.com/rust-proxy/cronet-rs). By default it dynamically loads `libcronet` at runtime so ordinary builds never touch the network. The first successful dynamic load pins the Cronet library for the lifetime of the process; switching libraries requires a restart.
 
-Windows downloads automatically match Rust's CRT. The default `/MD` archive
-needs no extra `RUSTFLAGS`; it statically links Cronet and uses the MSVC runtime
-DLLs. Explicit `+crt-static` builds select the `/MT` archive and should also
-pass `--target`. A manually supplied archive must match the application's CRT.
+Build-time feature flags on the `wind` crate:
 
+| Mode | Command | Notes |
+| --- | --- | --- |
+| Dynamic + auto-download | `cargo build -p wind --features download` | Fetches the target's prebuilt library from [`rust-proxy/cronet-binaries`](https://github.com/rust-proxy/cronet-binaries/releases) into `OUT_DIR` with SHA-256 verification. |
+| Static (local archive) | `CRONET_LIB_DIR=/path/to/lib cargo build -p wind --features naive-static` | Links a local glibc/musl, Apple, Android, or Windows MSVC (`cronet.lib` + `link_flags.txt`) archive. `CRONET_LIB_DIR` always overrides downloads. |
+| Static + auto-download | `cargo build -p wind --features naive-static,naive-download` | Downloads and verifies the pinned `v154.0.8037.49` archive (and `.link-flags.txt` on Windows). Has no effect in dynamic mode. |
 
-### Optional static archive download
+Notes on linking and platform CRTs:
+
+- On desktop, enabling `naive-dynamic` selects runtime loading even if `naive-static` is also enabled.
+- On Windows, automatic downloads match Rust's CRT: default `/MD` builds need no extra `RUSTFLAGS`, while explicit `+crt-static` builds select `/MT` and should pass `--target`. Manually supplied archives must match the binary's CRT.
+- Custom unpinned assets require `CRONET_DOWNLOAD_SHA256` (and `CRONET_DOWNLOAD_LINK_FLAGS_SHA256` on Windows).
+
+See [`crates/wind-naive/README.md`](crates/wind-naive/README.md) for runtime options, library search order, UDP-over-TCP v2 framing, and Docker end-to-end tests.
+
+## Correctness and verification
+
+Wind documents its runtime state transitions and formally verifies core protocol, routing, and transport logic:
+
+- **Vest binary codecs**: Cargo generates parsers and serializers at build time from Vest schemas for [TUIC v5](crates/wind-tuic/src/wire/tuic.vest), [SOCKS4/4a/5](crates/wind-socks/src/socks.vest), and [Naive UoT v2](crates/wind-naive/src/uot/wire.vest).
+- **Verus proofs**: Seven workspace crates (`wind-tuic`, `wind-geodata`, `wind-acl`, `wind-naive`, `wind-socks`, `wind-core`, `wind-base`) carry machine-checked proofs verified on both `x86_64` and `i686` Linux in CI. See [VERSU.md](VERSU.md) for the full guarantee table and local verification command.
+- **State machine index**: [STATE-MACHINES.md](STATE-MACHINES.md) maps every connection, stream, routing, and lifecycle state machine to its owner and regression tests.
+
+## Development
+
+Requires Rust 1.85+ (Edition 2024). Code formatting uses nightly `rustfmt` with hard tabs (see [`rustfmt.toml`](rustfmt.toml)).
 
 ```sh
-cargo build -p wind --features naive-static,naive-download
+cargo +nightly fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
 ```
 
-The download switch does not select a backend. In dynamic mode it keeps
-runtime `libloading` and performs no download. With the static backend it fetches
-the target's archive and verifies SHA-256 before linking. A supplied
-`CRONET_LIB_DIR` overrides downloading. The legacy `download` feature retains
-its existing behavior.
+Initialize submodules only when working inside `forks/quiche` or `forks/rustls-acme`:
 
-Static archives for Linux (glibc/musl), Windows MSVC, Apple, and Android
-are pinned to the `v154.0.8037.49` release with SHA-256 verification.
-For manual installs, use the matching SagerNet Chromium 154.0.8037.49 library.
-Custom unpinned assets require `CRONET_DOWNLOAD_SHA256`. Windows also downloads
-the matching `.link-flags.txt` and requires its pinned checksum or
-`CRONET_DOWNLOAD_LINK_FLAGS_SHA256`.
+```sh
+git submodule update --init --recursive
+```
 
-## Acknowledgments
+AI-assisted contributions must include the `Assisted-by:` commit trailer described in [LLM.md](LLM.md).
 
-- [fast-socks5](https://github.com/dizda/fast-socks5)
-- [yimu-rs](https://github.com/yfaming/yimu-rs)
+## License
+
+- The `wind` CLI application crate (`crates/wind`) is licensed under **AGPL-3.0-or-later** ([LICENSE-AGPLv3](LICENSE-AGPLv3)).
+- The library crates in this workspace are dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
