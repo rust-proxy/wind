@@ -12,35 +12,13 @@ use wind_quic::QuicConnection;
 use super::ClientTaskExt;
 use crate::proto::{ClientProtoExt, UdpStream as TuicUdpStream};
 
+mod policy;
+pub(crate) use policy::SessionTransition;
+use policy::{Heartbeat, SessionEnd};
+
 /// Upper bound on a single TUIC UDP command frame read from a uni stream:
 /// header (2) + command (8) + longest address (259) + max payload (`u16`).
 const MAX_PACKET_FRAME: usize = crate::proto::MAX_PACKET_PREFIX + u16::MAX as usize;
-
-#[derive(Debug, PartialEq, Eq)]
-enum SessionEnd {
-	Shutdown,
-	Lost,
-}
-
-/// The supervisor closes the old connection before it may publish a
-/// replacement.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SessionTransition {
-	Shutdown,
-	StopAfterLoss,
-	Reconnect,
-}
-
-impl SessionTransition {
-	fn decide(end: SessionEnd, shutting_down: bool, reconnect: bool) -> Self {
-		match end {
-			SessionEnd::Shutdown => Self::Shutdown,
-			SessionEnd::Lost if shutting_down => Self::Shutdown,
-			SessionEnd::Lost if reconnect => Self::Reconnect,
-			SessionEnd::Lost => Self::StopAfterLoss,
-		}
-	}
-}
 
 /// The first replacement is dialed immediately. Each subsequent dial follows
 /// the delay recorded for its preceding failure.
@@ -122,45 +100,26 @@ pub(crate) async fn run_session<C: QuicConnection>(
 			b"reconnecting"
 		}
 	};
+	// The supervisor closes the old connection before it may publish a
+	// replacement.
 	conn.close(0, reason);
 	transition
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Heartbeat {
-	Healthy,
-	Retrying(u8),
-	Lost,
-}
-
 impl Heartbeat {
-	/// A successful heartbeat clears the streak. The third consecutive
-	/// failure ends the session and lets its supervisor decide whether to
-	/// retry.
 	fn observe(self, result: eyre::Result<()>) -> Self {
-		const LIMIT: u8 = 3;
-		let previous = match self {
-			Self::Healthy => 0,
-			Self::Retrying(failures) => failures,
-			Self::Lost => return Self::Lost,
-		};
-		match result {
-			Ok(()) => {
-				if previous > 0 {
-					info!(target: "tuic_out", "Heartbeat succeeded after {previous} failures");
-				}
-				Self::Healthy
+		let next = self.advance(result.is_ok());
+		match (self, result) {
+			(Self::Retrying(previous), Ok(())) if previous > 0 => {
+				info!(target: "tuic_out", "Heartbeat succeeded after {previous} failures");
 			}
-			Err(error) => {
-				let failures = previous.saturating_add(1);
-				info!(target: "tuic_out", "Heartbeat failed ({failures}/{LIMIT}): {error}");
-				if failures >= LIMIT {
-					Self::Lost
-				} else {
-					Self::Retrying(failures)
-				}
+			(Self::Healthy | Self::Retrying(_), Err(error)) => {
+				let failures = next.failures();
+				info!(target: "tuic_out", "Heartbeat failed ({failures}/{}): {error}", policy::FAILURE_LIMIT);
 			}
+			_ => {}
 		}
+		next
 	}
 }
 
@@ -177,7 +136,7 @@ async fn poll_session<C: QuicConnection>(
 	let (mut datagram_rx, mut bi_rx, mut uni_rx) = conn.handle_incoming(ctx.clone(), session_cancel.clone()).await?;
 
 	let mut hb_interval = tokio::time::interval(heartbeat_interval);
-	let mut heartbeat = Heartbeat::Healthy;
+	let mut heartbeat = Heartbeat::initial();
 	hb_interval.tick().await;
 
 	loop {
@@ -364,15 +323,22 @@ mod tests {
 	}
 
 	#[test]
-	fn only_consecutive_failures_end_the_session() {
-		let failed = || Err(eyre::eyre!("send failed"));
-		let retry = Heartbeat::Healthy.observe(failed()).observe(failed());
-		assert_eq!(retry, Heartbeat::Retrying(2));
-		let recovered = retry.observe(Ok(()));
-		assert_eq!(recovered, Heartbeat::Healthy);
-		assert_eq!(recovered.observe(failed()), Heartbeat::Retrying(1));
-		let lost = retry.observe(failed());
-		assert_eq!(lost, Heartbeat::Lost);
-		assert_eq!(lost.observe(Ok(())), Heartbeat::Lost);
+	fn heartbeat_send_outcomes_match_the_failure_history() {
+		for mask in 0..=u8::MAX {
+			let outcomes: [bool; 8] = std::array::from_fn(|i| mask & (1 << i) != 0);
+			let mut state = Heartbeat::initial();
+			for (i, &ok) in outcomes.iter().enumerate() {
+				state = state.observe(if ok { Ok(()) } else { Err(eyre::eyre!("send failed")) });
+				let history = &outcomes[..=i];
+				let expected = if history.windows(3).any(|window| window == [false; 3]) {
+					Heartbeat::Lost
+				} else if ok {
+					Heartbeat::Healthy
+				} else {
+					Heartbeat::Retrying(history.iter().rev().take_while(|&&success| !success).count() as u8)
+				};
+				assert_eq!(state, expected, "{history:?}");
+			}
+		}
 	}
 }
