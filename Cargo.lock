@@ -6019,6 +6019,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "vstd",
  "wind-core",
 ]
 

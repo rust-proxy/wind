@@ -19,6 +19,8 @@ use wind_core::{
 	FlowContext, Outbound, hooks::Protocol, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
 };
 
+mod ring;
+
 // ---------------------------------------------------------------------------
 // Configuration types
 // ---------------------------------------------------------------------------
@@ -219,17 +221,11 @@ impl LoadBalanceOutbound {
 	/// `hash` is returned, matching the full-set fallback of
 	/// [`Self::alive_indices`].
 	fn select_consistent_hash(&self, hash: u64) -> usize {
-		let start = self.ring.partition_point(|(position, _)| *position < hash);
-
-		for offset in 0..self.ring.len() {
-			let (_, index) = self.ring[(start + offset) % self.ring.len()];
-			if self.proxies[index].is_alive() {
-				return index;
-			}
+		let choice = ring::select(&self.ring, hash, |index| self.proxies[index].is_alive());
+		if choice.fallback {
+			tracing::warn!("all load-balance proxies are dead; falling back to full set");
 		}
-
-		tracing::warn!("all load-balance proxies are dead; falling back to full set");
-		self.ring[start % self.ring.len()].1
+		choice.proxy
 	}
 
 	/// Pick a proxy index for `target` according to the configured strategy.
@@ -590,6 +586,41 @@ mod tests {
 	}
 
 	// ---- consistent-hashing ----------------------------------------------
+
+	#[test]
+	fn consistent_hash_collisions_wrap_and_fallback() {
+		let mut lb = make_lb(LoadBalanceStrategy::ConsistentHashing, 3);
+		lb.ring = vec![(10, 0), (10, 2), (20, 1), (30, 0)];
+		for (hash, order) in [
+			(0, [0, 2, 1, 0]),
+			(10, [0, 2, 1, 0]),
+			(11, [1, 0, 0, 2]),
+			(30, [0, 0, 2, 1]),
+			(u64::MAX, [0, 2, 1, 0]),
+		] {
+			for mask in 0u8..8 {
+				for (proxy, state) in lb.proxies.iter().enumerate() {
+					state.set_alive(mask & (1 << proxy) != 0);
+				}
+				let expected = order.into_iter().find(|&proxy| mask & (1 << proxy) != 0).unwrap_or(order[0]);
+				assert_eq!(lb.select_consistent_hash(hash), expected, "hash={hash}, mask={mask}");
+			}
+		}
+	}
+
+	#[test]
+	fn consistent_hash_samples_health_at_each_visited_node() {
+		let ring = [(10, 0), (20, 1), (30, 0), (40, 2)];
+		let visits = std::cell::RefCell::new(Vec::new());
+		let choice = ring::select(&ring, 10, |proxy| {
+			let mut visits = visits.borrow_mut();
+			visits.push(proxy);
+			visits.len() == 3
+		});
+		assert!(!choice.fallback);
+		assert_eq!(choice.proxy, 0);
+		assert_eq!(visits.into_inner(), [0, 1, 0]);
+	}
 
 	#[tokio::test]
 	async fn consistent_hashing_same_target_same_proxy() {

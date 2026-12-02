@@ -18,6 +18,7 @@ This index links each Verus guarantee to the code that implements it and identif
 
 | Component | Verified behavior | Scope |
 | --- | --- | --- |
+| [TCP consistent-hash outbound selection](crates/wind-base/src/load_balance/ring.rs) | The walk starts at the first position at or above the hash, including the first of any ties, and wraps at the end. It selects the first owner observed healthy or falls back to the starting owner after a full turn. On a fixed ring with stable health in each scan, failing one proxy can change the selection only for targets that previously selected it. | The [load balancer](crates/wind-base/src/load_balance.rs) supplies a nonempty ring sorted by position with valid proxy indices. It reads health separately at each visited virtual node. |
 | [Private-address classifier](crates/wind-core/src/utils/private_ip.rs) | IPv4 classification covers exactly the RFC 1918, link-local and shared CGNAT ranges. IPv4-mapped IPv6 addresses share their IPv4 classification. Other IPv6 addresses match only unique-local and link-local space. | Rust supplies the address bits. The [ACL engine](crates/wind-acl/src/engine.rs) uses this result for `drop_private` and checks `drop_loopback` separately. |
 | [ACL port verdict maps](crates/wind-acl/src/port_map.rs) | Folding eligible rules with disjoint ranges on the same port field preserves the matched verdict and falls through on a miss. A failed fold identifies the candidate starts the compiler can safely skip. | The [optimizer](crates/wind-acl/src/optimize.rs) uses the skip count. Its regression test separately checks the number of candidate checks. |
 | [ACL named-set folding](crates/wind-acl/src/bucket.rs) and [match evaluation](crates/wind-acl/src/matches.rs) | Grouping eligible domain, IP and port leaves with the same verdict preserves their disjunction. Scalar and set evaluation agree. Opaque predicates retain their short-circuit order. | The [runtime evaluator](crates/wind-acl/src/eval.rs) supplies connection fields, leaf predicate results and legacy callback effects. |
@@ -41,7 +42,7 @@ This index links each Verus guarantee to the code that implements it and identif
 From the Wind root, use the Rust toolchain and Verus release pinned in the [verification workflow](.github/workflows/verus.yml). CI runs the following command once for each `CARGO_BUILD_TARGET`, `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu`.
 
 ```sh
-cargo verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core --no-default-features --fwd-verus-args-to roots -- --no-cheating
+cargo verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core -p wind-base --no-default-features --fwd-verus-args-to roots -- --no-cheating
 ```
 
 Update the corresponding row when a production guarantee or its assumptions change. When adding a verified crate, enable `package.metadata.verus.verify` in its manifest and include it in the workflow and command above.

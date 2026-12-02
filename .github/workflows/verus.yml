@@ -43,4 +43,4 @@ jobs:
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
       - name: Verify protocol and routing code
-        run: cargo verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core --no-default-features --fwd-verus-args-to roots -- --no-cheating
+        run: cargo verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core -p wind-base --no-default-features --fwd-verus-args-to roots -- --no-cheating
