@@ -287,6 +287,7 @@ mod tests {
 		#[default]
 		Ready,
 		Pending,
+		PendingThenError,
 		Error,
 	}
 
@@ -346,7 +347,10 @@ mod tests {
 			match self.shutdown_behavior {
 				ShutdownBehavior::Ready => Poll::Ready(Ok(())),
 				ShutdownBehavior::Pending => Poll::Pending,
-				ShutdownBehavior::Error => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+				ShutdownBehavior::PendingThenError if self.shutdown_calls == 1 => Poll::Pending,
+				ShutdownBehavior::Error | ShutdownBehavior::PendingThenError => {
+					Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+				}
 			}
 		}
 	}
@@ -355,6 +359,65 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(2), copy_bidirectional(a, b, Duration::from_millis(30)))
 			.await
 			.expect("the half-close idle reaper must remain responsive")
+	}
+
+	#[test]
+	fn relay_self_wakes_only_on_progress_in_either_direction() {
+		use std::{
+			sync::{
+				Arc,
+				atomic::{AtomicUsize, Ordering},
+			},
+			task::{Wake, Waker},
+		};
+
+		#[derive(Default)]
+		struct WakeCount(AtomicUsize);
+		impl Wake for WakeCount {
+			fn wake(self: Arc<Self>) {
+				self.0.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+
+		for reverse in [false, true] {
+			for (write_behavior, shutdown_behavior, wakes) in [
+				// Three writes drain five bytes, then the next read observes
+				// EOF.
+				(WriteBehavior::Partial, ShutdownBehavior::Pending, [1, 1, 1, 1, 0, 0]),
+				(WriteBehavior::Partial, ShutdownBehavior::PendingThenError, [1, 1, 1, 1, 1, 0]),
+				// The first read makes progress even though its write is
+				// pending.
+				(WriteBehavior::Pending, ShutdownBehavior::Pending, [1, 0, 0, 0, 0, 0]),
+			] {
+				let mut sender = TestStream {
+					input: b"abcde",
+					..Default::default()
+				};
+				let mut receiver = TestStream {
+					read_end: ReadEnd::Pending,
+					write_behavior,
+					shutdown_behavior,
+					..Default::default()
+				};
+				let (a, b) = if reverse {
+					(&mut receiver, &mut sender)
+				} else {
+					(&mut sender, &mut receiver)
+				};
+				let mut relay = std::pin::pin!(copy_io(a, b));
+				let counter = Arc::new(WakeCount::default());
+				let waker = Waker::from(counter.clone());
+				let mut cx = Context::from_waker(&waker);
+				for (poll, expected) in wakes.into_iter().enumerate() {
+					assert!(relay.as_mut().poll(&mut cx).is_pending());
+					assert_eq!(
+						counter.0.swap(0, Ordering::Relaxed),
+						expected,
+						"reverse={reverse}, poll={poll}"
+					);
+				}
+			}
+		}
 	}
 
 	#[tokio::test]

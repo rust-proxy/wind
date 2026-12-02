@@ -26,7 +26,7 @@ enum Phase { Reading, Writing { position: usize, length: usize }, ShuttingDown, 
 ghost struct Events {
     read: Option<Seq<u8>>,
     write: Option<(Seq<u8>, nat)>,
-    shutdown: bool,
+    shutdown_ready: Option<bool>,
 }
 
 pub(super) struct CopyDirection {
@@ -83,7 +83,7 @@ impl CopyDirection {
         Self {
             buffer, phase: Phase::Reading, transferred: 0,
             read: Ghost(Seq::empty()), written: Ghost(Seq::empty()), eof: Ghost(false),
-            events: Ghost(Events { read: None, write: None, shutdown: false }),
+            events: Ghost(Events { read: None, write: None, shutdown_ready: None }),
         }
     }
 
@@ -109,6 +109,13 @@ impl CopyDirection {
         matches!(self.phase, Phase::Done)
     }
 
+    pub(super) closed spec fn made_progress(before: Self, after: Self) -> bool {
+        ||| before.read@.len() < after.read@.len()
+        ||| before.written@.len() < after.written@.len()
+        ||| !before.has_eof() && after.has_eof()
+        ||| !before.finished() && after.finished()
+    }
+
     // The actual write call offers every outstanding byte and only its
     // acknowledged prefix advances the history, even after a short write.
     pub(super) closed spec fn transition(before: Self, after: Self, failed: bool) -> bool {
@@ -122,7 +129,8 @@ impl CopyDirection {
             },
             None => after.written@ == before.written@,
         }
-        &&& after.events@.shutdown ==> after.eof@ && after.read@ == after.written@
+        &&& after.events@.shutdown_ready.is_some() ==> after.eof@ && after.read@ == after.written@
+        &&& after.finished() == (before.finished() || after.events@.shutdown_ready == Some(true))
         &&& failed ==> after.written@ == before.written@
     }
 
@@ -131,9 +139,13 @@ impl CopyDirection {
     pub(super) fn poll_step<I: Endpoints>(&mut self, io: &mut I, last_error: &mut Option<I::Error>)
         -> (outcome: Result<bool, I::Error>)
         requires old(self).valid(),
-        ensures final(self).valid(), Self::transition(*old(self), *final(self), outcome.is_err()),
+        ensures
+            final(self).valid(),
+            Self::transition(*old(self), *final(self), outcome.is_err()),
+            outcome matches Ok(progress) ==> progress == Self::made_progress(*old(self), *final(self)),
+            old(self).finished() ==> outcome == Ok(false),
     {
-        self.events = Ghost(Events { read: None, write: None, shutdown: false });
+        self.events = Ghost(Events { read: None, write: None, shutdown_ready: None });
         let mut progress = false;
         if matches!(self.phase, Phase::Reading) {
             let poll = io.read(self.buffer.as_mut_slice());
@@ -187,9 +199,9 @@ impl CopyDirection {
             },
             Phase::ShuttingDown => {
                 assert(self.eof@ && self.written@ == self.read@);
-                self.events = Ghost(Events { shutdown: true, ..self.events@ });
-                assert(Self::transition(*old(self),*self,false));
-                if let Some(result) = io.shutdown() {
+                let shutdown = io.shutdown();
+                self.events = Ghost(Events { shutdown_ready: Some(shutdown.is_some()), ..self.events@ });
+                if let Some(result) = shutdown {
                     if let Err(e) = result { *last_error = Some(e); }
                     self.phase = Phase::Done;
                     progress = true;
