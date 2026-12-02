@@ -112,37 +112,37 @@ fn eligible_run(run: &[IrRule]) -> (res: Result<Side, usize>)
     },
 {
     let last = run.len() - 1;
-    let Match::Port { side, .. } = &run[last].matches else {
+    let Match::Port { side: last_side, .. } = &run[last].matches else {
         assert(blocked(run@, run.len() as int));
         return Err(run.len());
     };
     let mut start = run.len();
     while start > 0
         invariant start <= run.len(), last + 1 == run.len(),
-            run@[last as int].matches matches Match::Port { side: s, .. } && s == *side,
-            eligible_from(run@, start as int, *side),
+            run@[last as int].matches matches Match::Port { side: s, .. } && s == *last_side,
+            eligible_from(run@, start as int, *last_side),
         decreases start,
     {
         let i = start - 1;
         let rule = &run[i];
-        let Match::Port { side: actual, range } = &rule.matches else {
+        let Match::Port { side: actual, range: candidate } = &rule.matches else {
             assert(blocked(run@, start as int));
             return Err(start);
         };
-        if !same_side(*actual, *side) || !rule.stmts.is_empty() {
+        if !same_side(*actual, *last_side) || !rule.stmts.is_empty() {
             assert(blocked(run@, start as int));
             return Err(start);
         }
         let mut j = start;
         while j < run.len()
             invariant i + 1 == start <= j <= run.len(), *rule == run@[i as int],
-                *range == port(*rule),
-                eligible_from(run@, start as int, *side),
-                forall|b: int| start <= b < j ==> separate(*range, port(#[trigger] run@[b])),
+                *candidate == port(*rule),
+                eligible_from(run@, start as int, *last_side),
+                forall|b: int| start <= b < j ==> separate(*candidate, port(#[trigger] run@[b])),
             decreases run.len() - j,
         {
             let Match::Port { range: other, .. } = &run[j].matches else { return Err(start); };
-            if !disjoint(range, other) {
+            if !disjoint(candidate, other) {
                 assert(!separate(port(run@[i as int]), port(run@[j as int])));
                 assert(blocked(run@, start as int));
                 return Err(start);
@@ -155,7 +155,7 @@ fn eligible_run(run: &[IrRule]) -> (res: Result<Side, usize>)
         }
         start = i;
     }
-    Ok(*side)
+    Ok(*last_side)
 }
 
 pub(crate) fn try_port_vmap(run: &mut [IrRule], maps: &mut Vec<VerdictMap>) -> (result: Result<IrRule, usize>)
@@ -189,8 +189,8 @@ pub(crate) fn try_port_vmap(run: &mut [IrRule], maps: &mut Vec<VerdictMap>) -> (
         // verdicts, including strings, without cloning.
         let mut source = IrRule { matches: Match::Always, stmts: Vec::new(), verdict: Verdict::Return };
         std::mem::swap(&mut source, &mut run[i]);
-        let Match::Port { range, .. } = source.matches else { return Err(run.len()); };
-        entries.push((range, source.verdict));
+        let Match::Port { range: ports, .. } = source.matches else { return Err(run.len()); };
+        entries.push((ports, source.verdict));
         i += 1;
     }
     let map_id = maps.len();

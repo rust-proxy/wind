@@ -110,13 +110,13 @@ fn port_end(rules: &[IrRule], i: usize) -> (end: usize)
     ensures i < end <= rules.len(),
 {
     let mut j = i + 1;
-    let Match::Port { side, .. } = &rules[i].matches else { return j; };
+    let Match::Port { side: first_side, .. } = &rules[i].matches else { return j; };
     while j < rules.len()
         invariant i < j <= rules.len(),
         decreases rules.len() - j,
     {
         let Match::Port { side: next, .. } = &rules[j].matches else { break; };
-        if !crate::port_map::same_side(*side, *next) { break; }
+        if !crate::port_map::same_side(*first_side, *next) { break; }
         j += 1;
     }
     j

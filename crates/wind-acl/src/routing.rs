@@ -2,11 +2,14 @@
 //! map consumes only map fuel. A finite map path visits each map at most once.
 use vstd::prelude::*;
 
-#[cfg(verus_only)]
-use crate::port_map::{hits, selected};
 use crate::{
-	model::{Chain, IrRule, Match, Ruleset, Side, Verdict, VerdictMap},
+	model::{Chain, Ruleset, Side, Verdict, VerdictMap},
 	port_map::lookup,
+};
+#[cfg(verus_only)]
+use crate::{
+	model::{IrRule, Match},
+	port_map::{hits, selected},
 };
 
 #[rustfmt::skip]
