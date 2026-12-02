@@ -16,7 +16,9 @@ use tokio::{
 const BUFFER_SIZE: usize = 64 * 1024;
 
 mod direction;
+mod half_close;
 use direction::{CopyDirection, Endpoints, Fault};
+use half_close::{Clock, ClockPoll, HalfCloseTimer};
 
 struct TokioEndpoints<'io, 'task, R: ?Sized, W: ?Sized> {
 	reader: &'io mut R,
@@ -66,36 +68,24 @@ where
 	copy_bidirectional(a, b, Duration::ZERO).await
 }
 
-enum HalfCloseTimer {
-	Disabled,
-	AwaitingEof(Duration),
-	Armed { timeout: Duration, timer: Pin<Box<Sleep>> },
+struct TokioClock<'a, 'task> {
+	timeout: Duration,
+	cx: &'a mut Context<'task>,
 }
 
-impl HalfCloseTimer {
-	fn new(timeout: Duration) -> Self {
-		if timeout.is_zero() {
-			Self::Disabled
-		} else {
-			Self::AwaitingEof(timeout)
-		}
+impl Clock for TokioClock<'_, '_> {
+	type Sleep = Pin<Box<Sleep>>;
+
+	fn arm(&mut self) -> Self::Sleep {
+		Box::pin(tokio::time::sleep(self.timeout))
 	}
 
-	fn expired(&mut self, cx: &mut Context<'_>, read_ended: bool, progress: bool) -> bool {
-		if let Self::AwaitingEof(timeout) = *self {
-			if !read_ended {
-				return false;
-			}
-			*self = Self::Armed {
-				timeout,
-				timer: Box::pin(tokio::time::sleep(timeout)),
-			};
-		}
-		let Self::Armed { timeout, timer } = self else { return false };
-		if progress {
-			timer.as_mut().reset(Instant::now() + *timeout);
-		}
-		timer.as_mut().poll(cx).is_ready()
+	fn renew(&mut self, timer: &mut Self::Sleep) {
+		timer.as_mut().reset(Instant::now() + self.timeout);
+	}
+
+	fn ready(&mut self, timer: &mut Self::Sleep) -> bool {
+		timer.as_mut().poll(self.cx).is_ready()
 	}
 }
 
@@ -115,7 +105,7 @@ where
 	let mut a2b = CopyDirection::new(vec![0; BUFFER_SIZE]);
 	let mut b2a = CopyDirection::new(vec![0; BUFFER_SIZE]);
 	let mut last_err = None;
-	let mut reaper = HalfCloseTimer::new(half_close_timeout);
+	let mut reaper = HalfCloseTimer::new(half_close_timeout.is_zero());
 
 	poll_fn(|cx| {
 		let forward = a2b.poll_step(
@@ -149,7 +139,11 @@ where
 
 		// Keep the reaper active while a FIN is pending too: shutdown can
 		// encounter backpressure just like a write.
-		if reaper.expired(cx, a2b.read_ended() || b2a.read_ended(), progress) {
+		let mut clock = ClockPoll::new(TokioClock {
+			timeout: half_close_timeout,
+			cx,
+		});
+		if reaper.expired(&mut clock, a2b.read_ended() || b2a.read_ended(), progress) {
 			return Poll::Ready(());
 		}
 		if progress {
@@ -437,6 +431,40 @@ mod tests {
 		assert_eq!(a.writes, b"reply");
 		assert!(b.writes.is_empty());
 		assert_eq!(a.shutdown_calls, 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn progress_at_half_close_deadline_renews_before_expiry() {
+		let idle = Duration::from_secs(10);
+		for reverse in [false, true] {
+			for reply_at_deadline in [false, true] {
+				let (mut client, mut a) = tokio::io::duplex(16);
+				let (mut b, mut target) = tokio::io::duplex(16);
+				let (a, b) = if reverse { (&mut b, &mut a) } else { (&mut a, &mut b) };
+				client.shutdown().await.unwrap();
+				let mut relay = std::pin::pin!(copy_bidirectional(a, b, idle));
+				let mut cx = Context::from_waker(std::task::Waker::noop());
+				assert!(relay.as_mut().poll(&mut cx).is_pending());
+				tokio::time::advance(idle).await;
+				if reply_at_deadline {
+					target.write_all(b"x").await.unwrap();
+					assert!(relay.as_mut().poll(&mut cx).is_pending());
+					assert!(matches!(
+						std::pin::pin!(client.read_u8()).poll(&mut cx),
+						Poll::Ready(Ok(b'x'))
+					));
+					tokio::time::advance(idle - Duration::from_millis(1)).await;
+					assert!(relay.as_mut().poll(&mut cx).is_pending());
+					tokio::time::advance(Duration::from_millis(1)).await;
+				}
+				let Poll::Ready((forward, backward, error)) = relay.as_mut().poll(&mut cx) else {
+					panic!("idle relay still pending at its deadline");
+				};
+				let bytes = usize::from(reply_at_deadline);
+				assert_eq!((forward, backward), if reverse { (bytes, 0) } else { (0, bytes) });
+				assert!(error.is_none());
+			}
+		}
 	}
 
 	#[tokio::test]

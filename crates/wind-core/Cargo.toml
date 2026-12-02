@@ -44,6 +44,7 @@ async-trait = "0.1"
 bytesize = "2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 socket2 = "0.6"
 rand = "0.10"
 quinn-udp = "0.6"
