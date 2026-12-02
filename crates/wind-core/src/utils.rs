@@ -2,6 +2,8 @@ use std::{net::IpAddr, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
+mod private_ip;
+
 /// IP stack preference for address resolution.
 ///
 /// Determines which IP version to prefer when resolving domain names.
@@ -76,25 +78,9 @@ impl FromStr for StackPrefer {
 /// an explicit `IP-CIDR,...,REJECT` rule.
 #[inline]
 pub fn is_private_ip(ip: &IpAddr) -> bool {
-	match ip.to_canonical() {
-		IpAddr::V4(ipv4) => {
-			// 10.0.0.0/8
-			ipv4.octets()[0] == 10
-				// 172.16.0.0/12
-				|| (ipv4.octets()[0] == 172 && (ipv4.octets()[1] >= 16 && ipv4.octets()[1] <= 31))
-				// 192.168.0.0/16
-				|| (ipv4.octets()[0] == 192 && ipv4.octets()[1] == 168)
-				// 169.254.0.0/16 (Link-local)
-				|| (ipv4.octets()[0] == 169 && ipv4.octets()[1] == 254)
-				// 100.64.0.0/10 (CGNAT, RFC 6598)
-				|| (ipv4.octets()[0] == 100 && (ipv4.octets()[1] & 0xc0) == 0x40)
-		}
-		IpAddr::V6(ipv6) => {
-			// fc00::/7 (Unique Local Address)
-			ipv6.octets()[0] & 0xfe == 0xfc
-				// fe80::/10 (Link-local)
-				|| (ipv6.octets()[0] == 0xfe && (ipv6.octets()[1] & 0xc0) == 0x80)
-		}
+	match ip {
+		IpAddr::V4(ipv4) => private_ip::v4(ipv4.to_bits()),
+		IpAddr::V6(ipv6) => private_ip::v6(ipv6.to_bits()),
 	}
 }
 

@@ -173,6 +173,54 @@ async fn drop_private_alone_leaves_loopback_to_drop_loopback() {
 }
 
 #[tokio::test]
+async fn private_guard_classifies_native_and_mapped_range_boundaries() {
+	let engine = AclEngine::builder("direct")
+		.guards(wind_acl::GuardConfig {
+			drop_loopback: false,
+			drop_private: true,
+		})
+		.resolver(Arc::new(SystemResolver::new(StackPrefer::V4first)))
+		.build()
+		.unwrap();
+	for cidr in [
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"100.64.0.0/10",
+	] {
+		let net: ipnet::Ipv4Net = cidr.parse().unwrap();
+		let first = net.network().to_bits();
+		let last = net.broadcast().to_bits();
+		for bits in [first - 1, first, last, last + 1] {
+			let addr = Ipv4Addr::from_bits(bits);
+			for (target, rejected) in [
+				(TargetAddr::IPv4(addr, 80), net.contains(&addr)),
+				(TargetAddr::IPv6(addr.to_ipv6_mapped(), 80), net.contains(&addr)),
+				(TargetAddr::IPv6(Ipv6Addr::from_bits(u128::from(bits)), 80), false),
+			] {
+				let action = engine.route(&fc(&target, true)).await.unwrap();
+				assert_eq!(matches!(action, RouteAction::Reject(_)), rejected, "{cidr}, {target}");
+			}
+		}
+	}
+	for cidr in ["fc00::/7", "fe80::/10"] {
+		let net: ipnet::Ipv6Net = cidr.parse().unwrap();
+		let first = net.network().to_bits();
+		let last = net.broadcast().to_bits();
+		for bits in [first - 1, first, last, last + 1] {
+			let addr = Ipv6Addr::from_bits(bits);
+			let action = engine.route(&fc(&TargetAddr::IPv6(addr, 80), true)).await.unwrap();
+			assert_eq!(
+				matches!(action, RouteAction::Reject(_)),
+				net.contains(&addr),
+				"{cidr}, {addr}"
+			);
+		}
+	}
+}
+
+#[tokio::test]
 async fn ipv6_target_routes() {
 	let engine = AclEngine::builder("direct")
 		.clash_rules(["IP-CIDR6,2001:db8::/32,proxy"])
