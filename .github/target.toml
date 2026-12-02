@@ -145,8 +145,9 @@ mold = true
 
 # Apple Silicon macOS (ARM64)
 [[target]]
-os = "macos-latest"
+os = "macos-15-intel"
 target = "aarch64-apple-darwin"
 release-name = "aarch64-darwin"
+skip-test = true
 extra-args = "--features wind/naive-download"
 
