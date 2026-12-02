@@ -26,8 +26,6 @@ wind-core = { path = "../wind-core"}
 # Async
 tokio = { version = "1", default-features = false, features = ["net", "time", "sync", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-fast-socks5 = "1.0"
 
 # Pattern
 arc-swap = "1"

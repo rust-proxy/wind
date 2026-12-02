@@ -368,18 +368,9 @@ async fn handle_session<C: InboundCallback>(
 			}
 			ctx.network = NetworkType::Udp;
 			ctx.target = TargetAddr::IPv4(Ipv4Addr::UNSPECIFIED, 0);
-			let socket = match crate::ext::udp_bind_with_mode(dual_stack.map(|_| opts.listen_addr.ip()), dual_stack) {
-				Ok(socket) => socket,
-				Err(error) => {
-					wire::write_command(&mut stream, 1, &bound).await?;
-					return Err(error.into());
-				}
-			};
-			let local = socket
-				.local_addr()?
-				.as_socket()
-				.ok_or_else(|| eyre::eyre!("invalid relay address"))?;
-			wire::write_command(&mut stream, 0, &SocketAddr::new(reply_ip, local.port()).into()).await?;
+			let socket =
+				crate::ext::open_udp_relay(&mut stream, dual_stack.map(|_| opts.listen_addr.ip()), reply_ip, dual_stack)
+					.await?;
 			let (tx_to_out, rx_from_in) = mpsc::channel(100);
 			let (tx_to_in, rx_from_out) = mpsc::channel(100);
 			let udp = UdpStream {

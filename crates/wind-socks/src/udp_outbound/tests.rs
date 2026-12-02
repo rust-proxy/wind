@@ -1,8 +1,6 @@
-use fast_socks5::{Socks5Command, server::Socks5ServerProtocol};
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+use tokio::{io::AsyncWriteExt, net::TcpListener, sync::mpsc, task::JoinHandle};
 
 use super::*;
-use crate::convert_addr;
 
 const LIMIT: Duration = Duration::from_secs(3);
 
@@ -70,9 +68,9 @@ async fn request(case: &Case, target: TargetAddr, payload: &[u8]) -> eyre::Resul
 		.await?;
 	let mut buffer = vec![0; BUFFER_SIZE];
 	let (size, _) = tokio::time::timeout(LIMIT, case.proxy.recv_from(&mut buffer)).await??;
-	let (frag, received, data) = fast_socks5::parse_udp_request(&buffer[..size]).await?;
+	let (frag, received, data) = wire::parse_udp(&buffer[..size])?;
 	assert_eq!(frag, 0);
-	assert_eq!(convert_addr(&received), target);
+	assert_eq!(received, target);
 	assert_eq!(data, payload);
 	Ok(())
 }
@@ -82,14 +80,14 @@ async fn malformed_fragmented_wrong_target_and_wrong_source_replies_are_dropped(
 	let mut case = case(0).await?;
 	let target: SocketAddr = "127.0.0.1:443".parse()?;
 	request(&case, target.into(), b"request").await?;
-	let mut valid = fast_socks5::new_udp_header(target)?;
+	let mut valid = wire::udp_header(&target.into())?;
 	valid.extend_from_slice(b"valid");
 	let mut reserved = valid.clone();
 	reserved[0] = 1;
 	let mut fragmented = valid.clone();
 	fragmented[2] = 1;
-	let wrong = fast_socks5::new_udp_header(("127.0.0.1", 444))?;
-	let domain = fast_socks5::new_udp_header(("localhost", 443))?;
+	let wrong = wire::udp_header(&SocketAddr::from(([127, 0, 0, 1], 444)).into())?;
+	let domain = wire::udp_header(&TargetAddr::Domain("localhost".into(), 443))?;
 	for packet in [vec![], vec![0], vec![0, 0, 0, 1], reserved, fragmented, wrong, domain] {
 		case.proxy.send_to(&packet, case.peer).await?;
 	}
@@ -120,7 +118,7 @@ async fn domains_ipv6_and_extreme_buffer_hints_preserve_whole_datagrams() -> eyr
 			let payload = vec![0xa5; 65000];
 			request(&case, target, &payload).await?;
 			// Domain requests legitimately receive an IP-literal response.
-			let mut packet = fast_socks5::new_udp_header("[::1]:443".parse::<SocketAddr>()?)?;
+			let mut packet = wire::udp_header(&"[::1]:443".parse::<SocketAddr>()?.into())?;
 			packet.extend_from_slice(&payload);
 			case.proxy.send_to(&packet, case.peer).await?;
 			let reply = tokio::time::timeout(LIMIT, case.replies.recv())
@@ -139,14 +137,27 @@ async fn proxy_session(port_zero: bool) -> eyre::Result<(SocksOutboundOpts, Join
 	Ok((opts(addr), task))
 }
 
+async fn read_association_request(listener: &TcpListener) -> eyre::Result<TcpStream> {
+	let (mut stream, _) = listener.accept().await?;
+	// Independent RFC 1928 peer for the outbound control handshake.
+	let mut greeting = [0; 3];
+	stream.read_exact(&mut greeting).await?;
+	assert_eq!(greeting, [5, 1, 0]);
+	stream.write_all(&[5, 0]).await?;
+	let mut request = [0; 10];
+	stream.read_exact(&mut request).await?;
+	assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+	Ok(stream)
+}
+
 async fn accept_association(listener: &TcpListener, port_zero: bool) -> eyre::Result<(TcpStream, UdpSocket)> {
-	let (stream, _) = listener.accept().await?;
-	let proto = Socks5ServerProtocol::accept_no_auth(stream).await?;
-	let (proto, command, _) = proto.read_command().await?;
-	assert_eq!(command, Socks5Command::UDPAssociate);
+	let mut stream = read_association_request(listener).await?;
 	let udp = UdpSocket::bind("127.0.0.1:0").await?;
-	let reply = SocketAddr::from(([0, 0, 0, 0], if port_zero { 0 } else { udp.local_addr()?.port() }));
-	Ok((proto.reply_success(reply).await?, udp))
+	let port = if port_zero { 0 } else { udp.local_addr()?.port() };
+	let mut reply = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+	reply[8..].copy_from_slice(&port.to_be_bytes());
+	stream.write_all(&reply).await?;
+	Ok((stream, udp))
 }
 
 #[tokio::test]
@@ -185,8 +196,8 @@ async fn relays_udp_replies_after_control_connection_is_replaced() -> eyre::Resu
 					}
 				}
 			};
-			let (frag, dest, data) = fast_socks5::parse_udp_request(&buffer[..size]).await?;
-			assert_eq!((frag, convert_addr(&dest), data), (0, target.into(), payload));
+			let (frag, dest, data) = wire::parse_udp(&buffer[..size])?;
+			assert_eq!((frag, dest, data), (0, target.into(), payload));
 			relay.send_to(&buffer[..size], peer).await?;
 			let reply = replies.recv().await.ok_or_else(|| eyre::eyre!("missing reply"))?;
 			assert_eq!(reply.payload.as_ref(), payload);
@@ -258,11 +269,9 @@ async fn closing_input_ends_reconnect_while_negotiation_is_pending() -> eyre::Re
 	let server = async {
 		let (control, relay) = accept_association(&listener, false).await?;
 		drop(control);
-		let (stream, _) = listener.accept().await?;
 		// Hold the second negotiation open while a disconnected packet is
 		// drained.
-		let proto = Socks5ServerProtocol::accept_no_auth(stream).await?;
-		let (proto_after_command, ..) = proto.read_command().await?;
+		let stream = read_association_request(&listener).await?;
 		requests
 			.send(UdpPacket {
 				source: None,
@@ -273,7 +282,7 @@ async fn closing_input_ends_reconnect_while_negotiation_is_pending() -> eyre::Re
 		drop(requests.reserve().await?);
 		drop(requests);
 		stopped_rx.await?;
-		drop(proto_after_command);
+		drop(stream);
 		eyre::Ok(())
 	};
 	tokio::time::timeout(LIMIT, async { tokio::try_join!(client, server) }).await??;

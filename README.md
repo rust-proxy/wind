@@ -29,6 +29,11 @@ Cargo builds the SOCKS codecs from the [Vest schema](crates/wind-socks/src/socks
 Library callers can select a listener mode with `SocksInbound::with_mode`.
 The existing `SocksInbound::new` constructor defaults to SOCKS5.
 
+The `wind-socks` helpers `ext::run_udp_proxy` and `ext::run_udp_proxy_with_mode` now take an authenticated
+stream positioned immediately after the UDP ASSOCIATE command and a `wind_core::types::TargetAddr`.
+Pass that address directly in place of the removed `convert_addr` and `convert_to_socks_addr` helpers.
+Callers matching `Error::Socks` or `Error::SocksReply` should handle relay I/O failures through `Error::Io`.
+
 ## TUIC wire format
 
 The [Vest schema](crates/wind-tuic/src/wire/tuic.vest) defines the header, five command bodies, four address

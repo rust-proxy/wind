@@ -29,7 +29,6 @@ tokio = { version = "1", default-features = false, features = ["net"] }
 rustls = "0.23"
 rcgen = "0.14"
 aws-lc-rs = { version = "1", optional = true, default-features = false }
-fast-socks5 = "1.0"
 eyre = "0.6"
 async-trait = "0.1"
 tracing = { version = "0.1", default-features = false, features = ["attributes"] }

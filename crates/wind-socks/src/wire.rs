@@ -6,7 +6,7 @@ use std::{
 };
 
 use tokio::{
-	io::{AsyncReadExt, AsyncWriteExt},
+	io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
 	net::TcpStream,
 };
 use vest_lib::prelude::{Parser, Prepare, SerializerExt};
@@ -117,7 +117,7 @@ pub(super) async fn read_command(stream: &mut TcpStream) -> io::Result<(u8, Targ
 	Ok((frame.code, target(frame.target)?))
 }
 
-pub(super) async fn write_command(stream: &mut TcpStream, code: u8, addr: &TargetAddr) -> io::Result<()> {
+pub(super) async fn write_command(stream: &mut (impl AsyncWrite + Unpin), code: u8, addr: &TargetAddr) -> io::Result<()> {
 	let bytes = with_address(addr, |target| {
 		encode!(
 			CommandFmt,
@@ -129,7 +129,8 @@ pub(super) async fn write_command(stream: &mut TcpStream, code: u8, addr: &Targe
 			}
 		)
 	})?;
-	stream.write_all(&bytes).await
+	stream.write_all(&bytes).await?;
+	stream.flush().await
 }
 
 pub(super) async fn select_method(stream: &mut TcpStream, method: u8) -> io::Result<()> {

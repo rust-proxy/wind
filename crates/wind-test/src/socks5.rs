@@ -1,3 +1,5 @@
+mod peer;
+
 use std::net::SocketAddr;
 #[cfg(test)]
 use std::{sync::Arc, time::Duration};
@@ -71,20 +73,14 @@ pub async fn test_direct_udp(target_host: &str, target_port: u16) -> eyre::Resul
 }
 
 pub async fn test_socks5_tcp(proxy_addr: &str, target_host: &str, target_port: u16) -> eyre::Result<()> {
-	use fast_socks5::client::Socks5Stream;
-
 	println!("\n========== SOCKS5 TCP Test ==========");
 	println!("Proxy address: {}", proxy_addr);
 	println!("Target address: {}:{}", target_host, target_port);
 
-	let mut stream = Socks5Stream::connect(
-		proxy_addr,
-		target_host.to_string(),
-		target_port,
-		fast_socks5::client::Config::default(),
-	)
-	.await
-	.map_err(|e| eyre::eyre!("SOCKS5 connection failed: {}", e))?;
+	let mut stream = TcpStream::connect(proxy_addr).await?;
+	peer::request(&mut stream, 1, target_host, target_port)
+		.await
+		.context("SOCKS5 connection failed")?;
 
 	println!("✓ Connected to target through proxy");
 
@@ -123,26 +119,16 @@ pub async fn test_socks5_tcp(proxy_addr: &str, target_host: &str, target_port: u
 pub async fn test_socks5_udp(proxy_addr: &str, target_host: &str, target_port: u16) -> eyre::Result<()> {
 	use std::time::Duration;
 
-	use fast_socks5::client::Socks5Datagram;
-
 	println!("\n========== SOCKS5 UDP Test ==========");
 	println!("Proxy address: {}", proxy_addr);
 	println!("Target address: {}:{}", target_host, target_port);
 
-	let backing_socket = TcpStream::connect(proxy_addr)
-		.await
-		.map_err(|e| eyre::eyre!("Failed to connect to proxy: {}", e))?;
-	println!("✓ TCP connection established with proxy");
-
-	// Use 127.0.0.1:0 to bind to any available interface and let the system
-	// choose an available port
-	let udp_socket_addr = "127.0.0.1:0".parse::<SocketAddr>()?;
-	let socket = Socks5Datagram::bind(backing_socket, udp_socket_addr)
+	let socket = peer::Datagram::associate(proxy_addr)
 		.await
 		.context("SOCKS5 UDP association failed")?;
 
 	println!("✓ UDP association established through proxy");
-	println!("✓ Local UDP socket bound to: {}", socket.get_ref().local_addr()?);
+	println!("✓ Local UDP socket bound to: {}", socket.local_addr()?);
 
 	let dns_query: Vec<u8> = vec![
 		0xAB, 0xCD, // Transaction ID
@@ -207,8 +193,6 @@ pub async fn test_socks5_udp_large_packet(
 ) -> eyre::Result<()> {
 	use std::time::Duration;
 
-	use fast_socks5::client::Socks5Datagram;
-
 	println!("\n========== SOCKS5 UDP Large Packet Test ==========");
 	println!("Proxy address: {}", proxy_addr);
 	println!("Target address: {}:{}", target_host, target_port);
@@ -232,18 +216,12 @@ pub async fn test_socks5_udp_large_packet(
 		);
 	}
 
-	let backing_socket = TcpStream::connect(proxy_addr)
-		.await
-		.map_err(|e| eyre::eyre!("Failed to connect to proxy: {}", e))?;
-	println!("✓ TCP connection established with proxy");
-
-	let udp_socket_addr = "127.0.0.1:0".parse::<SocketAddr>()?;
-	let socket = Socks5Datagram::bind(backing_socket, udp_socket_addr)
+	let socket = peer::Datagram::associate(proxy_addr)
 		.await
 		.context("SOCKS5 UDP association failed")?;
 
 	println!("✓ UDP association established through proxy");
-	println!("✓ Local UDP socket bound to: {}", socket.get_ref().local_addr()?);
+	println!("✓ Local UDP socket bound to: {}", socket.local_addr()?);
 
 	let mut large_packet = Vec::with_capacity(packet_size);
 
