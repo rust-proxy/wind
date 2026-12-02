@@ -1,8 +1,10 @@
-use std::{cmp::Ordering, ops::Range};
+use std::ops::Range;
 
 use rkyv::{Archived, vec::ArchivedVec};
 
 use crate::{ranges, snapshot::*};
+
+mod search;
 
 impl ArchivedRangeV4 {
 	fn bounds(&self) -> (u32, u32) {
@@ -70,14 +72,10 @@ impl ArchivedGeoDataSnapshot {
 /// Validate a `[start, start + len)` slice against a backing vector length and
 /// return it as a `usize` range for the caller's ordering check.
 fn check_slice(start: u32, len: u32, total: usize, what: &str) -> Result<Range<usize>, String> {
-	let start = start as usize;
-	let end = start
-		.checked_add(len as usize)
-		.ok_or_else(|| format!("{what} slice offset overflow"))?;
-	if end > total {
-		return Err(format!("{what} slice [{start}, {end}) out of bounds (backing len {total})"));
-	}
-	Ok(start..end)
+	search::checked_slice(start, len, total).map_err(|error| match error {
+		search::SliceError::Overflow => format!("{what} slice offset overflow"),
+		search::SliceError::OutOfBounds(end) => format!("{what} slice [{start}, {end}) out of bounds (backing len {total})"),
+	})
 }
 
 /// Verify one category's slice of domain names is strictly ascending. The
@@ -128,34 +126,11 @@ impl ArchivedGeoSiteIndex {
 /// Case-insensitive binary search over the uppercase-stored category names.
 fn binary_search_cat(cats: &ArchivedVec<ArchivedCategoryInfo>, name: &str) -> Option<usize> {
 	let upper = name.to_ascii_uppercase();
-	let mut lo = 0usize;
-	let mut hi = cats.len();
-	while lo < hi {
-		let mid = lo + (hi - lo) / 2;
-		match cats[mid].name.as_str().cmp(upper.as_str()) {
-			Ordering::Less => lo = mid + 1,
-			Ordering::Greater => hi = mid,
-			Ordering::Equal => return Some(mid),
-		}
-	}
-	None
+	search::find(0, cats.len(), |i| cats[i].name.as_str().cmp(upper.as_str()))
 }
 
 fn binary_search_str(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, needle: &str) -> Option<usize> {
-	if len == 0 {
-		return None;
-	}
-	let mut lo = start;
-	let mut hi = start + len;
-	while lo < hi {
-		let mid = lo + (hi - lo) / 2;
-		match v[mid].as_str().cmp(needle) {
-			Ordering::Less => lo = mid + 1,
-			Ordering::Greater => hi = mid,
-			Ordering::Equal => return Some(mid),
-		}
-	}
-	None
+	search::find(start, start + len, |i| v[i].as_str().cmp(needle))
 }
 
 /// Matches `domain` against a v2ray "Domain" (suffix) list: the domain itself,
@@ -165,20 +140,9 @@ fn suffix_match(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, dom
 	if len == 0 {
 		return false;
 	}
-	// The full domain is a candidate ("google.com" matches the entry
-	// "google.com").
-	if binary_search_str(v, start, len, domain).is_some() {
-		return true;
-	}
-	// Each label boundary yields a parent candidate ("mail.google.com" →
-	// "google.com" → "com"). '.' is ASCII, so `i + 1` is always a valid UTF-8
-	// boundary.
-	for (i, &b) in domain.as_bytes().iter().enumerate() {
-		if b == b'.' && binary_search_str(v, start, len, &domain[i + 1..]).is_some() {
-			return true;
-		}
-	}
-	false
+	search::any_suffix(domain.as_bytes(), |offset| {
+		binary_search_str(v, start, len, &domain[offset..]).is_some()
+	})
 }
 
 /// Matches `domain` (already lowercase) against a v2ray "Plain" keyword list.
@@ -216,17 +180,7 @@ impl ArchivedGeoIpIndex {
 /// Case-insensitive binary search over the uppercase-stored country names.
 fn binary_search_country(cs: &ArchivedVec<ArchivedCountryInfo>, name: &str) -> Option<usize> {
 	let upper = name.to_ascii_uppercase();
-	let mut lo = 0usize;
-	let mut hi = cs.len();
-	while lo < hi {
-		let mid = lo + (hi - lo) / 2;
-		match cs[mid].name.as_str().cmp(upper.as_str()) {
-			Ordering::Less => lo = mid + 1,
-			Ordering::Greater => hi = mid,
-			Ordering::Equal => return Some(mid),
-		}
-	}
-	None
+	search::find(0, cs.len(), |i| cs[i].name.as_str().cmp(upper.as_str()))
 }
 
 /// Snapshot validation checked these slice bounds and the order of its decoded
@@ -359,6 +313,53 @@ mod tests {
 		assert_eq!(binary_search_str(v, 5, 0, "a.example"), None);
 		assert!(!suffix_match(v, 0, 0, "a.example"));
 		assert!(!suffix_match(v, 2, 0, "b.example"));
+	}
+
+	#[test]
+	fn snapshot_slice_checks_preserve_native_width_diagnostics() {
+		assert_eq!(check_slice(3, 0, 3, "test"), Ok(3..3));
+		assert_eq!(check_slice(1, 2, 3, "test"), Ok(1..3));
+		assert_eq!(
+			check_slice(4, 0, 3, "test").unwrap_err(),
+			"test slice [4, 4) out of bounds (backing len 3)"
+		);
+		let end = u64::from(u32::MAX) + 1;
+		if let Ok(end) = usize::try_from(end) {
+			assert_eq!(check_slice(u32::MAX, 1, end, "test"), Ok(u32::MAX as usize..end));
+		} else {
+			assert_eq!(
+				check_slice(u32::MAX, 1, usize::MAX, "test").unwrap_err(),
+				"test slice offset overflow"
+			);
+		}
+	}
+
+	#[test]
+	fn duplicate_country_names_keep_the_existing_midpoint_selection() {
+		let countries: Vec<_> = ["A", "US", "US", "US", "Z"]
+			.into_iter()
+			.map(|name| CountryInfo {
+				name: name.into(),
+				v4_start: 0,
+				v4_len: 0,
+				v6_start: 0,
+				v6_len: 0,
+			})
+			.collect();
+		let bytes = rkyv::to_bytes::<rancor::Error>(&countries).unwrap();
+		let archive = rkyv::access::<ArchivedVec<ArchivedCountryInfo>, rancor::Error>(&bytes).unwrap();
+		assert_eq!(binary_search_country(archive, "us"), Some(2));
+	}
+
+	#[test]
+	fn suffix_boundaries_preserve_utf8_and_empty_labels() {
+		let bytes = archived_domains(&["", ".example", "example", "例子"]);
+		let v = domains(&bytes);
+		assert!(suffix_match(v, 3, 1, "前缀.例子"));
+		assert!(!suffix_match(v, 3, 1, "前缀例子"));
+		assert!(suffix_match(v, 1, 1, "host..example"));
+		assert!(suffix_match(v, 0, 1, "host."));
+		assert!(suffix_match(v, 0, 1, ""));
 	}
 
 	#[test]
