@@ -246,6 +246,38 @@ mod tests {
 	}
 
 	#[test]
+	fn geoip_snapshot_lookups_match_cidr_prefix_bits() {
+		let v4 = [192, 0, 2, 181];
+		let v6 = 0x2001_0db8_1234_5678_9abc_def0_1357_2468u128;
+		let prefixes = (0..=129).chain([u32::MAX]);
+		let geoip = GeoIpList {
+			entry: prefixes
+				.clone()
+				.map(|prefix| GeoIp {
+					country_code: prefix.to_string(),
+					cidr: vec![cidr_v4(v4, prefix), cidr_v6(v6, prefix)],
+					..Default::default()
+				})
+				.collect(),
+		};
+		let tmp = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+		let geo = GeoData::build_and_open(&[], &encode_geoip(geoip), &tmp).unwrap();
+		let lookup = geo.geoip_lookup();
+		let addr4 = u32::from_be_bytes(v4);
+		for prefix in prefixes {
+			let country = prefix.to_string();
+			for ip in (0..u32::BITS).map(|bit| addr4 ^ (1 << bit)).chain([addr4, 0, u32::MAX]) {
+				let expected = (ip ^ addr4).leading_zeros() >= prefix.min(u32::BITS);
+				assert_eq!(lookup(&country, IpAddr::V4(ip.into())), expected, "IPv4 /{prefix}, {ip:#x}");
+			}
+			for ip in (0..u128::BITS).map(|bit| v6 ^ (1 << bit)).chain([v6, 0, u128::MAX]) {
+				let expected = (ip ^ v6).leading_zeros() >= prefix.min(u128::BITS);
+				assert_eq!(lookup(&country, IpAddr::V6(ip.into())), expected, "IPv6 /{prefix}, {ip:#x}");
+			}
+		}
+	}
+
+	#[test]
 	fn geoip_v4() {
 		let (_tmp, geo) = open_fixture();
 		let ip = geo.geoip_lookup();

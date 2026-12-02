@@ -128,13 +128,17 @@ fn build_geoip(list: &GeoIpList) -> Result<GeoIpIndex, GeoDataError> {
 			match cidr.ip.len() {
 				4 => {
 					let addr = u32::from_be_bytes(cidr.ip[..4].try_into().unwrap());
-					let prefix = cidr.prefix.min(32) as u8;
-					v4_by_country.get_mut(&name).unwrap().push(v4_range(addr, prefix));
+					v4_by_country
+						.get_mut(&name)
+						.unwrap()
+						.push(crate::ranges::v4::cidr_range(addr, cidr.prefix));
 				}
 				16 => {
 					let addr = u128::from_be_bytes(cidr.ip[..16].try_into().unwrap());
-					let prefix = cidr.prefix.min(128) as u8;
-					v6_by_country.get_mut(&name).unwrap().push(v6_range(addr, prefix));
+					v6_by_country
+						.get_mut(&name)
+						.unwrap()
+						.push(crate::ranges::v6::cidr_range(addr, cidr.prefix));
 				}
 				_ => {}
 			}
@@ -175,27 +179,6 @@ fn build_geoip(list: &GeoIpList) -> Result<GeoIpIndex, GeoDataError> {
 		v6_ranges,
 	})
 }
-
-/// Inclusive `[start, end]` range covered by an IPv4 CIDR.
-fn v4_range(addr: u32, prefix: u8) -> (u32, u32) {
-	if prefix == 0 {
-		return (0, u32::MAX);
-	}
-	let mask = u32::MAX << (32 - prefix as u32);
-	let start = addr & mask;
-	(start, start | !mask)
-}
-
-/// Inclusive `[start, end]` range covered by an IPv6 CIDR.
-fn v6_range(addr: u128, prefix: u8) -> (u128, u128) {
-	if prefix == 0 {
-		return (0, u128::MAX);
-	}
-	let mask = u128::MAX << (128 - prefix as u32);
-	let start = addr & mask;
-	(start, start | !mask)
-}
-
 
 #[cfg(test)]
 mod tests {

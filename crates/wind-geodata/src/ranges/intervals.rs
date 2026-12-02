@@ -5,6 +5,38 @@ verus! {
 
 type Interval = (Address, Address);
 
+pub(crate) open spec fn same_prefix(addr: Address, ip: Address, prefix: u32) -> bool {
+    if prefix == 0 { true }
+    else if prefix >= Address::BITS { ip == addr }
+    else { (ip >> (Address::BITS - prefix)) == (addr >> (Address::BITS - prefix)) }
+}
+
+pub(crate) fn cidr_range(addr: Address, prefix: u32) -> (r: Interval)
+    ensures
+        r.0 <= addr <= r.1,
+        forall|ip: Address| (r.0 <= ip <= r.1) == #[trigger] same_prefix(addr, ip, prefix),
+{
+    if prefix == 0 {
+        return (0, Address::MAX);
+    }
+    if prefix >= Address::BITS {
+        return (addr, addr);
+    }
+    let shift = Address::BITS - prefix;
+    let mask = Address::MAX << shift;
+    let start = addr & mask;
+    let end = start | !mask;
+    proof {
+        assert forall|ip: Address| (start <= ip <= end) == #[trigger] same_prefix(addr, ip, prefix) by {
+            assert((start <= ip <= end) == ((ip >> shift) == (addr >> shift))) by(bit_vector)
+                requires shift < Address::BITS, mask == Address::MAX << shift,
+                    start == addr & mask, end == start | !mask;
+        }
+        assert(same_prefix(addr, addr, prefix));
+    }
+    (start, end)
+}
+
 pub(crate) open spec fn covers(ranges: Seq<Interval>, ip: Address) -> bool {
     exists|r: Interval| #[trigger] ranges.contains(r) && r.0 <= ip <= r.1
 }
