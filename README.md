@@ -6,7 +6,7 @@
 
 Wind is a modular proxy framework and CLI written in Rust (Edition 2024). It provides shared transport, protocol, routing, DNS, GeoData, and ACME building blocks for proxy applications such as [TUIC](https://github.com/Itsusinn/tuic).
 
-[Documentation (中文)](https://rust-proxy.github.io/wind/) · [Specifications (EN)](https://rust-proxy.github.io/wind/specs/) · [Runtime State Machines](STATE-MACHINES.md) · [Formal Verification](VERSU.md)
+[Documentation (中文)](https://rust-proxy.github.io/wind/) · [Documentation (EN)](https://rust-proxy.github.io/wind/en/) · [Runtime State Machines](STATE-MACHINES.md) · [Formal Verification](VERSU.md)
 
 ## Workspace layout
 

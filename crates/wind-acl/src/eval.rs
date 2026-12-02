@@ -1,6 +1,6 @@
 //! Evaluation of a [`Ruleset`] against a `wind_rule::MatchContext`.
 //!
-//! Semantics follow <https://rust-proxy.github.io/wind/acl-ir/> §5: scan the entry chain top-to-bottom;
+//! Semantics follow <https://rust-proxy.github.io/wind/en/design/acl-ir/> §5: scan the entry chain top-to-bottom;
 //! on a match run the statements then apply the verdict; `Jump` pushes a return
 //! frame, `Goto` does not, and chain-exhaustion falls through to the next rule;
 //! `Return` pops out of the chain it was evaluated in (so a bare `Return` in

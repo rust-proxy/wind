@@ -1,4 +1,4 @@
-//! The order-preserving entry-chain optimizer (<https://rust-proxy.github.io/wind/acl-ir/> §7).
+//! The order-preserving entry-chain optimizer (<https://rust-proxy.github.io/wind/en/design/acl-ir/> §8).
 //!
 //! * A contiguous run of typed leaves with identical statements and terminal
 //!   verdicts becomes one set-backed disjunction. Termination matters because a
