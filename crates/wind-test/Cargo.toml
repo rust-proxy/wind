@@ -35,6 +35,7 @@ tracing = { version = "0.1", default-features = false, features = ["attributes"]
 criterion = { version = "5.0.2", package = "codspeed-criterion-compat" }
 
 [dev-dependencies]
+wind-acl = { path = "../wind-acl" }
 wind-socks = { path = "../wind-socks"}
 wind-tuic = { path = "../wind-tuic", features = ["quinn"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "net", "time"] }
@@ -48,4 +49,12 @@ tracing-test = { version = "0.2", features = ["no-env-filter"] }
 
 [[bench]]
 name = "arc_bench"
+harness = false
+
+[[bench]]
+name = "acl_routing"
+harness = false
+
+[[bench]]
+name = "tcp_relay"
 harness = false

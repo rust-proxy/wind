@@ -6182,6 +6182,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "uuid",
+ "wind-acl",
  "wind-core",
  "wind-socks",
  "wind-tuic",
