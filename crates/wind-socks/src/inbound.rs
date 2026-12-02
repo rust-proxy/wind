@@ -65,21 +65,38 @@ pub enum InboundMode {
 	Mixed,
 }
 
+#[derive(Clone, Copy)]
+enum SessionProtocol {
+	Http,
+	Socks4,
+	Socks5,
+}
+
+impl From<SessionProtocol> for Protocol {
+	fn from(selected: SessionProtocol) -> Self {
+		match selected {
+			SessionProtocol::Http => Self::Http,
+			SessionProtocol::Socks4 => Self::Socks4,
+			SessionProtocol::Socks5 => Self::Socks5,
+		}
+	}
+}
+
 impl InboundMode {
-	async fn protocol(self, stream: &TcpStream) -> Option<Protocol> {
+	async fn protocol(self, stream: &TcpStream) -> Option<SessionProtocol> {
 		// Fixed modes can run admission hooks immediately on accept.
 		match self {
-			Self::Socks5 => Some(Protocol::Socks5),
-			Self::Http => Some(Protocol::Http),
+			Self::Socks5 => Some(SessionProtocol::Socks5),
+			Self::Http => Some(SessionProtocol::Http),
 			Self::Socks | Self::Mixed => {
 				let mut first = [0];
 				if stream.peek(&mut first).await.ok()? != 1 {
 					return None;
 				}
 				match first[0] {
-					4 => Some(Protocol::Socks4),
-					5 => Some(Protocol::Socks5),
-					_ if self == Self::Mixed => Some(Protocol::Http),
+					4 => Some(SessionProtocol::Socks4),
+					5 => Some(SessionProtocol::Socks5),
+					_ if self == Self::Mixed => Some(SessionProtocol::Http),
 					_ => None,
 				}
 			}
@@ -154,7 +171,7 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 							};
 							let conn_info = ConnInfo {
 								remote_addr: client_addr,
-								protocol,
+								protocol: protocol.into(),
 								conn_id: next_conn_id(),
 							};
 
@@ -269,13 +286,36 @@ pub(crate) async fn dispatch_tcp(
 	}
 }
 
+enum Socks5Admission {
+	Rejected,
+	Admitted { stream: TcpStream, user: Option<UserId> },
+}
+
+async fn negotiate_socks5(mut stream: TcpStream, opts: &SocksInboundOpt) -> eyre::Result<Socks5Admission> {
+	let password = opts.requires_password();
+	wire::select_method(&mut stream, if password { 2 } else { 0 }).await?;
+	if !password {
+		return Ok(Socks5Admission::Admitted { stream, user: None });
+	}
+	let (name, pass) = wire::read_credentials(&mut stream).await?;
+	let user = opts.authenticate(&name, &pass).await;
+	wire::auth_status(&mut stream, user.is_some()).await?;
+	Ok(match user {
+		Some(user) => Socks5Admission::Admitted {
+			stream,
+			user: Some(user),
+		},
+		None => Socks5Admission::Rejected,
+	})
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_session<C: InboundCallback>(
 	opts: Arc<SocksInboundOpt>,
 	mut stream: TcpStream,
 	client_addr: SocketAddr,
 	cb: C,
-	protocol: Protocol,
+	protocol: SessionProtocol,
 	record_auth: impl Fn(&UserId) + Send + Sync,
 	max_packet_size: usize,
 	dual_stack: Option<bool>,
@@ -286,38 +326,36 @@ async fn handle_session<C: InboundCallback>(
 		network: NetworkType::Tcp,
 		source: Some(client_addr),
 		inbound_tag: opts.inbound_tag.clone(),
-		protocol,
+		protocol: protocol.into(),
 		user: None,
 		inbound_port: Some(stream.local_addr()?.port()),
 		inbound_type: Some(InboundType::Socks),
 	};
-	if protocol == Protocol::Http {
-		ctx.inbound_type = Some(InboundType::Http);
-		return crate::http::serve(stream, cb, ctx, &opts, record_auth).await;
-	}
-	if protocol == Protocol::Socks4 {
-		// SOCKS4 has a USERID but no password authentication.
-		let target = wire::read_v4(&mut stream).await;
-		if opts.requires_password() {
-			wire::v4_status(&mut stream, false).await?;
-			return Ok(());
+	match protocol {
+		SessionProtocol::Http => {
+			ctx.inbound_type = Some(InboundType::Http);
+			return crate::http::serve(stream, cb, ctx, &opts, record_auth).await;
 		}
-		wire::v4_status(&mut stream, target.is_ok()).await?;
-		ctx.target = target?;
-		return dispatch_tcp(cb, ctx, stream, opts.hooks.stats.clone()).await;
+		SessionProtocol::Socks4 => {
+			// SOCKS4 has a USERID but no password authentication.
+			let target = wire::read_v4(&mut stream).await;
+			if opts.requires_password() {
+				wire::v4_status(&mut stream, false).await?;
+				return Ok(());
+			}
+			wire::v4_status(&mut stream, target.is_ok()).await?;
+			ctx.target = target?;
+			return dispatch_tcp(cb, ctx, stream, opts.hooks.stats.clone()).await;
+		}
+		SessionProtocol::Socks5 => {}
 	}
-
-	let password = opts.requires_password();
-	wire::select_method(&mut stream, if password { 2 } else { 0 }).await?;
-	if password {
-		let (name, pass) = wire::read_credentials(&mut stream).await?;
-		ctx.user = opts.authenticate(&name, &pass).await;
-		wire::auth_status(&mut stream, ctx.user.is_some()).await?;
-		let Some(id) = &ctx.user else {
-			return Ok(());
-		};
+	let Socks5Admission::Admitted { mut stream, user } = negotiate_socks5(stream, &opts).await? else {
+		return Ok(());
+	};
+	if let Some(id) = &user {
 		record_auth(id);
 	}
+	ctx.user = user;
 	let (cmd, target) = match wire::read_command(&mut stream).await {
 		Ok(command) => command,
 		Err(error) => {

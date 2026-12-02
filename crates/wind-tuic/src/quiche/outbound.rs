@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use moka::future::Cache;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, info, warn};
+use tracing::{Instrument as _, info};
 use uuid::Uuid;
 use wind_core::{
 	AppContext, FlowContext, Outbound, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream as CoreUdpStream,
@@ -36,7 +36,7 @@ use crate::{
 	Error,
 	client::{
 		association::{self, AssociationOptions},
-		session::{SessionTransition, run_session},
+		session::{SessionTransition, redial, run_session},
 	},
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream, open_connect_stream},
 	quiche::utils::{ConnectionOpts, UdpRelayMode as TransportUdpRelayMode},
@@ -327,19 +327,12 @@ fn spawn_ticket_capture(
 	);
 }
 
-/// Next exponential-backoff delay: doubling never grows a zero delay, so a
-/// zero `current` is returned unchanged. [`validate_reconnect`] rejects a zero
-/// `initial_backoff` up front, which is what keeps the loop from hot-spinning.
-fn next_backoff(current: Duration, max: Duration) -> Duration {
-	current.saturating_mul(2).min(max)
-}
-
 /// Reject a [`ReconnectConfig`] whose backoff could never grow.
 ///
-/// Mirrors the quinn outbound's guard: [`next_backoff`] doubles the current
-/// delay, so a zero `initial_backoff` (or a zero `max_backoff`, which clamps
-/// every delay) makes [`reconnect_loop`] re-dial without waiting. The default
-/// config (500 ms → 30 s) is unaffected.
+/// Mirrors the quinn outbound's guard: the shared retry schedule doubles the
+/// current delay, so a zero `initial_backoff` (or a zero `max_backoff`, which
+/// clamps every delay) makes [`reconnect_loop`] re-dial without waiting. The
+/// default config (500 ms → 30 s) is unaffected.
 ///
 /// Checked regardless of `enabled`: a zero delay is invalid configuration
 /// either way, and failing at construction is cheaper to diagnose than a busy
@@ -362,32 +355,21 @@ async fn reconnect_loop(
 	shutdown: &CancellationToken,
 	factory: Option<&UdpSocketFactory>,
 ) -> Option<QuicheConnection> {
-	let mut backoff = opts.reconnect.initial_backoff;
-
-	loop {
-		let cached = if opts.connection.enable_0rtt {
-			session.lock().await.clone()
-		} else {
-			None
-		};
-
-		let attempt = tokio::select! {
-			_ = shutdown.cancelled() => return None,
-			r = establish(opts, cached, factory) => r,
-		};
-
-		match attempt {
-			Ok(conn) => return Some(conn),
-			Err(e) => {
-				warn!(target: "tuic_out", peer = %opts.peer_addr, "Reconnect failed: {e}; retrying in {backoff:?}");
-				tokio::select! {
-					_ = shutdown.cancelled() => return None,
-					_ = tokio::time::sleep(backoff) => {}
-				}
-				backoff = next_backoff(backoff, opts.reconnect.max_backoff);
-			}
-		}
-	}
+	redial(
+		opts.peer_addr,
+		shutdown,
+		opts.reconnect.initial_backoff,
+		opts.reconnect.max_backoff,
+		|peer| async move {
+			let cached = if opts.connection.enable_0rtt {
+				session.lock().await.clone()
+			} else {
+				None
+			};
+			establish(opts, cached, factory).await.map_err(|error| (peer, error))
+		},
+	)
+	.await
 }
 
 
@@ -573,7 +555,7 @@ impl Default for TuicheOutboundBuilder {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::client::session::dispatch_incoming_udp;
+	use crate::client::session::{dispatch_incoming_udp, next_backoff};
 
 	#[test]
 	fn next_backoff_doubles_until_capped() {

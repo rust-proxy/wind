@@ -87,6 +87,11 @@ fn remove_hop_headers(headers: &mut HeaderMap) {
 	}
 }
 
+enum HttpPhase {
+	Forwarding,
+	UpgradePending(hyper::upgrade::OnUpgrade, FlowContext),
+}
+
 pub(super) async fn serve(
 	stream: TcpStream,
 	cb: impl InboundCallback,
@@ -97,11 +102,11 @@ pub(super) async fn serve(
 	// The connection owns its upstream drivers. Dropping it cancels the
 	// drivers even if a client disconnects in the middle of a streamed body.
 	let drivers = Mutex::new(JoinSet::new());
-	let tunnel = Mutex::new(None);
+	let phase = Mutex::new(HttpPhase::Forwarding);
 	let service = service_fn(|mut req: Request<Incoming>| {
 		let cb = cb.clone();
 		let mut ctx = ctx.clone();
-		let (drivers, tunnel, record_auth) = (&drivers, &tunnel, &record_auth);
+		let (drivers, phase, record_auth) = (&drivers, &phase, &record_auth);
 		async move {
 			if opts.requires_password() {
 				if let Some((user, pass)) = credentials(req.headers()) {
@@ -121,7 +126,7 @@ pub(super) async fn serve(
 			};
 			ctx.target = target;
 			if connect {
-				*tunnel.lock().unwrap() = Some((hyper::upgrade::on(&mut req), ctx));
+				*phase.lock().unwrap() = HttpPhase::UpgradePending(hyper::upgrade::on(&mut req), ctx);
 				return Ok(empty(StatusCode::OK));
 			}
 			// Construct a fresh origin-form request for this destination. Hyper
@@ -167,7 +172,7 @@ pub(super) async fn serve(
 		.serve_connection(TokioIo::new(stream), service)
 		.with_upgrades()
 		.await?;
-	if let Some((upgrade, ctx)) = tunnel.into_inner().unwrap() {
+	if let HttpPhase::UpgradePending(upgrade, ctx) = phase.into_inner().unwrap() {
 		dispatch_tcp(cb, ctx, TokioIo::new(upgrade.await?), opts.hooks.stats.clone()).await?;
 	}
 	Ok(())

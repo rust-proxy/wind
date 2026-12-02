@@ -66,6 +66,39 @@ where
 	copy_bidirectional(a, b, Duration::ZERO).await
 }
 
+enum HalfCloseTimer {
+	Disabled,
+	AwaitingEof(Duration),
+	Armed { timeout: Duration, timer: Pin<Box<Sleep>> },
+}
+
+impl HalfCloseTimer {
+	fn new(timeout: Duration) -> Self {
+		if timeout.is_zero() {
+			Self::Disabled
+		} else {
+			Self::AwaitingEof(timeout)
+		}
+	}
+
+	fn expired(&mut self, cx: &mut Context<'_>, read_ended: bool, progress: bool) -> bool {
+		if let Self::AwaitingEof(timeout) = *self {
+			if !read_ended {
+				return false;
+			}
+			*self = Self::Armed {
+				timeout,
+				timer: Box::pin(tokio::time::sleep(timeout)),
+			};
+		}
+		let Self::Armed { timeout, timer } = self else { return false };
+		if progress {
+			timer.as_mut().reset(Instant::now() + *timeout);
+		}
+		timer.as_mut().poll(cx).is_ready()
+	}
+}
+
 /// Bidirectional relay with a half-close idle reaper. After either read half
 /// reaches EOF, the timeout also covers pending writes and shutdowns. A zero
 /// timeout disables the reaper. Counts include successfully written bytes and
@@ -82,7 +115,7 @@ where
 	let mut a2b = CopyDirection::new(vec![0; BUFFER_SIZE]);
 	let mut b2a = CopyDirection::new(vec![0; BUFFER_SIZE]);
 	let mut last_err = None;
-	let mut reaper: Option<Pin<Box<Sleep>>> = None;
+	let mut reaper = HalfCloseTimer::new(half_close_timeout);
 
 	poll_fn(|cx| {
 		let forward = a2b.poll_step(
@@ -116,14 +149,8 @@ where
 
 		// Keep the reaper active while a FIN is pending too: shutdown can
 		// encounter backpressure just like a write.
-		if !half_close_timeout.is_zero() && (a2b.read_ended() || b2a.read_ended()) {
-			let timer = reaper.get_or_insert_with(|| Box::pin(tokio::time::sleep(half_close_timeout)));
-			if progress {
-				timer.as_mut().reset(Instant::now() + half_close_timeout);
-			}
-			if timer.as_mut().poll(cx).is_ready() {
-				return Poll::Ready(());
-			}
+		if reaper.expired(cx, a2b.read_ended() || b2a.read_ended(), progress) {
+			return Poll::Ready(());
 		}
 		if progress {
 			cx.waker().wake_by_ref();

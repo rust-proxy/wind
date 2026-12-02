@@ -292,9 +292,13 @@ pub async fn watch_acme_cert(
 ) -> Result<watch::Receiver<Arc<CertificatePem>>> {
 	let cached = CertificatePem::cached(cert_path, key_path).await?;
 	let now = time::OffsetDateTime::now_utc();
-	let (initial, check_now) = match cached {
-		Some((pem, expiry)) if expiry > now => (pem, should_renew(expiry, now)),
-		_ => (issue_certificate(hostname, email, cert_path, key_path, staging).await?, false),
+	let (initial, schedule) = match cached {
+		Some((pem, expiry)) if expiry > now && should_renew(expiry, now) => (pem, RenewalCheck::Due),
+		Some((pem, expiry)) if expiry > now => (pem, RenewalCheck::Daily),
+		_ => (
+			issue_certificate(hostname, email, cert_path, key_path, staging).await?,
+			RenewalCheck::Daily,
+		),
 	};
 	let (sender, receiver) = watch::channel(Arc::new(initial));
 	let (hostname, email) = (hostname.to_owned(), email.map(str::to_owned));
@@ -304,7 +308,7 @@ pub async fn watch_acme_cert(
 		tokio::select! {
 			biased;
 			_ = sender.closed() => {}
-			_ = renew_loop(&sender, check_now, refresh) => {}
+			_ = renew_loop(&sender, schedule, refresh) => {}
 		}
 	});
 	Ok(receiver)
@@ -313,19 +317,31 @@ pub async fn watch_acme_cert(
 const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+#[derive(Clone, Copy)]
+enum RenewalCheck {
+	Due,
+	Daily,
+	Retry,
+}
+
+impl RenewalCheck {
+	fn delay(self) -> std::time::Duration {
+		match self {
+			Self::Due => std::time::Duration::ZERO,
+			Self::Daily => CHECK_INTERVAL,
+			Self::Retry => RETRY_INTERVAL,
+		}
+	}
+}
+
 async fn renew_loop<F: Future<Output = Result<CertificatePem>>>(
 	sender: &watch::Sender<Arc<CertificatePem>>,
-	check_now: bool,
+	mut schedule: RenewalCheck,
 	refresh: impl Fn() -> F,
 ) {
-	let mut delay = if check_now {
-		std::time::Duration::ZERO
-	} else {
-		CHECK_INTERVAL
-	};
 	loop {
-		tokio::time::sleep(delay).await;
-		match refresh().await {
+		tokio::time::sleep(schedule.delay()).await;
+		schedule = match refresh().await {
 			Ok(pem) => {
 				sender.send_if_modified(|current| {
 					if **current == pem {
@@ -334,13 +350,13 @@ async fn renew_loop<F: Future<Output = Result<CertificatePem>>>(
 					*current = Arc::new(pem);
 					true
 				});
-				delay = CHECK_INTERVAL;
+				RenewalCheck::Daily
 			}
 			Err(err) => {
 				warn!(error = %err, "HTTP-01 renewal check failed; retrying in one hour");
-				delay = RETRY_INTERVAL;
+				RenewalCheck::Retry
 			}
-		}
+		};
 	}
 }
 
@@ -421,13 +437,10 @@ async fn issue_certificate(
 		.await
 		.context("Failed to create ACME order")?;
 
-	let state = order.state();
-	if !matches!(state.status, OrderStatus::Pending | OrderStatus::Ready) {
-		eyre::bail!("Unexpected order state: {:?}", state.status);
-	}
-
-	if matches!(state.status, OrderStatus::Pending) {
-		complete_http01_challenges(&mut order).await?;
+	match order.state().status {
+		OrderStatus::Pending => complete_http01_challenges(&mut order).await?,
+		OrderStatus::Ready => {}
+		status => eyre::bail!("Unexpected order state: {:?}", status),
 	}
 
 	info!("finalizing order...");
@@ -543,7 +556,7 @@ mod tests {
 		let attempts = Arc::new(AtomicUsize::new(0));
 		let count = attempts.clone();
 		let task = tokio::spawn(async move {
-			renew_loop(&sender, true, || {
+			renew_loop(&sender, RenewalCheck::Due, || {
 				std::future::ready(match count.fetch_add(1, Ordering::SeqCst) {
 					0 => Err(eyre::eyre!("temporary CA failure")),
 					_ => Ok(pair(2)),

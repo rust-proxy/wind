@@ -48,10 +48,30 @@ const RECV_CHUNK: usize = 16 * 1024;
 
 type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// A boxed in-flight `open_bi` future. Aliased because the bidi case returns a
-/// `(SendStream, RecvStream)` tuple, which trips clippy's `type_complexity`
-/// lint when written inline in every slot/signature.
-type BoxBiFut<C> = BoxFut<Result<(<C as QuicConnection>::SendStream, <C as QuicConnection>::RecvStream), QuicError>>;
+enum OpenAttempt<T> {
+	Idle,
+	Opening(BoxFut<Result<T, QuicError>>),
+}
+
+impl<T> OpenAttempt<T> {
+	fn poll_with(
+		&mut self,
+		cx: &mut Context<'_>,
+		start: impl FnOnce() -> BoxFut<Result<T, QuicError>>,
+	) -> Poll<Result<T, QuicError>> {
+		let mut future = match std::mem::replace(self, Self::Idle) {
+			Self::Idle => start(),
+			Self::Opening(future) => future,
+		};
+		match future.as_mut().poll(cx) {
+			Poll::Pending => {
+				*self = Self::Opening(future);
+				Poll::Pending
+			}
+			result => result,
+		}
+	}
+}
 
 /// Channel of accepted (prefix-replayed) recv streams the `wind-tuic`
 /// per-stream router feeds to the masquerade h3 server.
@@ -73,11 +93,9 @@ type BidiRx<C> = mpsc::UnboundedReceiver<(
 /// accepted stream arrives the same way.
 pub fn server_connection<C: QuicConnection>(conn: C, recv_rx: RecvRx<C>, bidi_rx: BidiRx<C>) -> H3Conn<C> {
 	H3Conn {
-		conn,
+		opener: H3Opener::new(conn),
 		recv_rx,
 		bidi_rx,
-		open_uni_fut: None,
-		open_bi_fut: None,
 	}
 }
 
@@ -287,8 +305,18 @@ fn into_bidi<C: QuicConnection>((send, recv): (C::SendStream, C::RecvStream)) ->
 /// [`Connection::opener`].
 pub struct H3Opener<C: QuicConnection> {
 	conn: C,
-	open_uni_fut: Option<BoxFut<Result<C::SendStream, QuicError>>>,
-	open_bi_fut: Option<BoxBiFut<C>>,
+	uni: OpenAttempt<C::SendStream>,
+	bidi: OpenAttempt<(C::SendStream, C::RecvStream)>,
+}
+
+impl<C: QuicConnection> H3Opener<C> {
+	fn new(conn: C) -> Self {
+		Self {
+			conn,
+			uni: OpenAttempt::Idle,
+			bidi: OpenAttempt::Idle,
+		}
+	}
 }
 
 impl<C: QuicConnection> OpenStreams<Bytes> for H3Opener<C> {
@@ -296,11 +324,21 @@ impl<C: QuicConnection> OpenStreams<Bytes> for H3Opener<C> {
 	type SendStream = H3Send<C>;
 
 	fn poll_open_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
-		poll_open_bidi(&self.conn, &mut self.open_bi_fut, cx)
+		self.bidi
+			.poll_with(cx, || {
+				let conn = self.conn.clone();
+				Box::pin(async move { conn.open_bi().await })
+			})
+			.map(|result| result.map(into_bidi).map_err(stream_err))
 	}
 
 	fn poll_open_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
-		poll_open_send(&self.conn, &mut self.open_uni_fut, cx)
+		self.uni
+			.poll_with(cx, || {
+				let conn = self.conn.clone();
+				Box::pin(async move { conn.open_uni().await })
+			})
+			.map(|result| result.map(H3Send::new).map_err(stream_err))
 	}
 
 	fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
@@ -311,11 +349,9 @@ impl<C: QuicConnection> OpenStreams<Bytes> for H3Opener<C> {
 /// `h3::quic::Connection` over a [`QuicConnection`] handle. Accepts streams
 /// from the router's channels; opens streams directly on `conn`.
 pub struct H3Conn<C: QuicConnection> {
-	conn: C,
+	opener: H3Opener<C>,
 	recv_rx: RecvRx<C>,
 	bidi_rx: BidiRx<C>,
-	open_uni_fut: Option<BoxFut<Result<C::SendStream, QuicError>>>,
-	open_bi_fut: Option<BoxBiFut<C>>,
 }
 
 impl<C: QuicConnection> OpenStreams<Bytes> for H3Conn<C> {
@@ -323,15 +359,15 @@ impl<C: QuicConnection> OpenStreams<Bytes> for H3Conn<C> {
 	type SendStream = H3Send<C>;
 
 	fn poll_open_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
-		poll_open_bidi(&self.conn, &mut self.open_bi_fut, cx)
+		self.opener.poll_open_bidi(cx)
 	}
 
 	fn poll_open_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
-		poll_open_send(&self.conn, &mut self.open_uni_fut, cx)
+		self.opener.poll_open_send(cx)
 	}
 
 	fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
-		self.conn.close(h3_code_to_u32(code), reason);
+		self.opener.close(code, reason);
 	}
 }
 
@@ -367,11 +403,7 @@ impl<C: QuicConnection> Connection<Bytes> for H3Conn<C> {
 	}
 
 	fn opener(&self) -> Self::OpenStreams {
-		H3Opener {
-			conn: self.conn.clone(),
-			open_uni_fut: None,
-			open_bi_fut: None,
-		}
+		H3Opener::new(self.opener.conn.clone())
 	}
 }
 
@@ -384,48 +416,6 @@ fn stream_id(id: u64) -> StreamId {
 	// in the resolved request — so the wrong stream would be described silently
 	// instead of loudly. Fail instead, as `h3-quinn` does.
 	StreamId::try_from(id).unwrap_or_else(|_| panic!("backend stream id {id:#x} does not fit the h3 stream id range"))
-}
-
-fn poll_open_send<C: QuicConnection>(
-	conn: &C,
-	slot: &mut Option<BoxFut<Result<C::SendStream, QuicError>>>,
-	cx: &mut Context<'_>,
-) -> Poll<Result<H3Send<C>, StreamErrorIncoming>> {
-	let poll = {
-		let fut = slot.get_or_insert_with(|| {
-			let conn = conn.clone();
-			Box::pin(async move { conn.open_uni().await })
-		});
-		fut.as_mut().poll(cx)
-	};
-	match poll {
-		Poll::Ready(res) => {
-			*slot = None;
-			Poll::Ready(res.map(H3Send::new).map_err(stream_err))
-		}
-		Poll::Pending => Poll::Pending,
-	}
-}
-
-fn poll_open_bidi<C: QuicConnection>(
-	conn: &C,
-	slot: &mut Option<BoxBiFut<C>>,
-	cx: &mut Context<'_>,
-) -> Poll<Result<H3Bidi<C>, StreamErrorIncoming>> {
-	let poll = {
-		let fut = slot.get_or_insert_with(|| {
-			let conn = conn.clone();
-			Box::pin(async move { conn.open_bi().await })
-		});
-		fut.as_mut().poll(cx)
-	};
-	match poll {
-		Poll::Ready(res) => {
-			*slot = None;
-			Poll::Ready(res.map(into_bidi).map_err(stream_err))
-		}
-		Poll::Pending => Poll::Pending,
-	}
 }
 
 #[cfg(test)]
@@ -443,6 +433,27 @@ mod tests {
 
 	use super::*;
 	use crate::{QuicConnection, QuicError, QuicRecvStream, QuicSendStream};
+
+	#[test]
+	fn pending_open_resumes_the_same_attempt_and_can_restart_after_error() {
+		let mut attempt = OpenAttempt::Idle;
+		let mut cx = Context::from_waker(Waker::noop());
+		let (tx, rx) = tokio::sync::oneshot::channel();
+		assert!(
+			attempt
+				.poll_with(&mut cx, || Box::pin(async { rx.await.unwrap() }))
+				.is_pending()
+		);
+		tx.send(Err(QuicError::TimedOut)).unwrap();
+		assert!(matches!(
+			attempt.poll_with(&mut cx, || panic!("duplicate stream open")),
+			Poll::Ready(Err(QuicError::TimedOut))
+		));
+		assert!(matches!(
+			attempt.poll_with(&mut cx, || Box::pin(async { Ok(4) })),
+			Poll::Ready(Ok(4))
+		));
+	}
 
 	/// A send half the test drives directly: it counts the FINs handed to it
 	/// and can be told to fail `finish()`, so the adapter's finish path can

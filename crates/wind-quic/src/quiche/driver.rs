@@ -114,7 +114,7 @@ pub(crate) enum DriverCommand {
 	/// server's NewSessionTicket has arrived and been processed).
 	Session(oneshot::Sender<Option<Vec<u8>>>),
 	/// Shut down one direction of a stream with an error code.
-	StreamShutdown { sid: u64, write: bool, code: u64 },
+	StreamShutdown { sid: u64, direction: Shutdown, code: u64 },
 	/// Close the connection.
 	Close { code: u32, reason: Vec<u8> },
 	/// Wake the worker so it re-flushes a stream's buffered inbound bytes after
@@ -184,11 +184,10 @@ impl ReceiveHalf {
 #[derive(Debug)]
 enum SendPhase {
 	Absent,
-	/// At the queue limit the driver parks the back-channel here until space is
-	/// available.
-	Open {
-		parked: Option<mpsc::Receiver<Bytes>>,
-	},
+	Open,
+	/// The driver owns the receiver until the outbound queue falls below the
+	/// cap.
+	Backpressured(mpsc::Receiver<Bytes>),
 	Draining,
 	Finished,
 	/// A data write failed. The driver still attempts a best-effort FIN
@@ -198,12 +197,18 @@ enum SendPhase {
 }
 
 impl SendPhase {
-	fn open() -> Self {
-		Self::Open { parked: None }
+	fn resume_below_limit(&mut self, queued: usize) -> Option<mpsc::Receiver<Bytes>> {
+		if queued < MAX_PENDING_OUT
+			&& matches!(self, Self::Backpressured(_))
+			&& let Self::Backpressured(rx) = std::mem::replace(self, Self::Open)
+		{
+			return Some(rx);
+		}
+		None
 	}
 
 	fn writer_closed(&mut self) {
-		if matches!(self, Self::Open { .. }) {
+		if matches!(self, Self::Open | Self::Backpressured(_)) {
 			*self = Self::Draining;
 		}
 	}
@@ -321,7 +326,7 @@ pub(crate) struct BridgeDriver {
 	pending_opens: VecDeque<PendingOpen>,
 	pending_exports: VecDeque<ExportReq>,
 	pending_sessions: VecDeque<oneshot::Sender<Option<Vec<u8>>>>,
-	pending_shutdowns: VecDeque<(u64, bool, u64)>,
+	pending_shutdowns: VecDeque<(u64, Shutdown, u64)>,
 	pending_close: Option<(u32, Vec<u8>)>,
 
 	shared: Arc<Shared>,
@@ -441,7 +446,7 @@ impl BridgeDriver {
 		let sid = self.alloc_id(false);
 		let (in_tx, in_rx) = mpsc::channel(STREAM_CHAN_CAP);
 		let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-		self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::open()));
+		self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::Open));
 		self.waiters.push(WaitOut::new(sid, out_rx));
 		(
 			QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx),
@@ -453,7 +458,7 @@ impl BridgeDriver {
 		let sid = self.alloc_id(true);
 		let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
 		// Send-only: no inbound channel.
-		self.streams.insert(sid, StreamIo::new(None, SendPhase::open()));
+		self.streams.insert(sid, StreamIo::new(None, SendPhase::Open));
 		self.waiters.push(WaitOut::new(sid, out_rx));
 		QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx)
 	}
@@ -472,7 +477,7 @@ impl BridgeDriver {
 			let _ = self.accept_uni_tx.send(recv);
 		} else {
 			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-			self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::open()));
+			self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::Open));
 			self.waiters.push(WaitOut::new(sid, out_rx));
 			let send = QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx);
 			let recv = QuicheRecv::new(sid, self.cmd_tx_handles.clone(), in_rx);
@@ -606,11 +611,7 @@ impl BridgeDriver {
 			}
 			// Resume draining the handle's back-channel now that we're back
 			// under the outbound cap (see `MAX_PENDING_OUT`).
-			if st.out_queue_len < MAX_PENDING_OUT
-				&& let SendPhase::Open { parked } = &mut st.send
-			{
-				rearm = parked.take();
-			}
+			rearm = st.send.resume_below_limit(st.out_queue_len);
 		}
 		if let Some(rx) = rearm {
 			self.waiters.push(WaitOut::new(sid, rx));
@@ -654,7 +655,7 @@ impl BridgeDriver {
 				context,
 				reply,
 			} => self.pending_exports.push_back((out_len, label, context, reply)),
-			DriverCommand::StreamShutdown { sid, write, code } => self.pending_shutdowns.push_back((sid, write, code)),
+			DriverCommand::StreamShutdown { sid, direction, code } => self.pending_shutdowns.push_back((sid, direction, code)),
 			DriverCommand::Close { code, reason } => self.pending_close = Some((code, reason)),
 		}
 	}
@@ -774,12 +775,12 @@ impl ApplicationOverQuic for BridgeDriver {
 					// both `b` and `rx` — dropping `rx` closes the channel
 					// so the writer's next `poll_write` fails.
 					if let Some(st) = self.streams.get_mut(&sid)
-						&& let SendPhase::Open { parked } = &mut st.send
+						&& matches!(st.send, SendPhase::Open)
 					{
 						st.out_queue_len += b.len();
 						st.out_queue.push_back(b);
 						if st.out_queue_len >= MAX_PENDING_OUT {
-							*parked = Some(rx);
+							st.send = SendPhase::Backpressured(rx);
 						} else {
 							self.waiters.push(WaitOut::new(sid, rx));
 						}
@@ -873,14 +874,14 @@ impl ApplicationOverQuic for BridgeDriver {
 			}
 		}
 
-		while let Some((sid, write, code)) = self.pending_shutdowns.pop_front() {
-			let dir = if write { Shutdown::Write } else { Shutdown::Read };
+		while let Some((sid, dir, code)) = self.pending_shutdowns.pop_front() {
+			let reset_send = matches!(dir, Shutdown::Write);
 			let _ = qconn.stream_shutdown(sid, dir, code);
 			// A write-direction reset supersedes any pending FIN. Mark the send
 			// side finished/failed so `write_stream` doesn't later emit a clean
 			// FIN (which would race the RESET and could surface as a clean EOF
 			// at the peer).
-			if write && let Some(st) = self.streams.get_mut(&sid) {
+			if reset_send && let Some(st) = self.streams.get_mut(&sid) {
 				st.out_queue.clear();
 				st.out_queue_len = 0;
 				st.send = SendPhase::Failed;
@@ -949,6 +950,18 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn a_backpressured_writer_resumes_once_below_the_cap() {
+		let (tx, rx) = mpsc::channel(1);
+		let mut phase = SendPhase::Backpressured(rx);
+		assert!(phase.resume_below_limit(MAX_PENDING_OUT).is_none());
+		let mut rx = phase.resume_below_limit(MAX_PENDING_OUT - 1).expect("parked receiver");
+		assert!(matches!(phase, SendPhase::Open));
+		assert!(phase.resume_below_limit(0).is_none());
+		tx.try_send(Bytes::from_static(b"next")).unwrap();
+		assert_eq!(rx.try_recv().unwrap().as_ref(), b"next");
+	}
+
+	#[test]
 	fn reset_waits_for_buffered_bytes_and_channel_capacity() {
 		let (mut driver, _ready) = BridgeDriver::new(false, ([127, 0, 0, 1], 9).into(), Span::none());
 		let (tx, mut rx) = mpsc::channel(1);
@@ -971,7 +984,7 @@ mod tests {
 
 	#[test]
 	fn closing_the_writer_preserves_abort_and_failed_write_semantics() {
-		let mut phase = SendPhase::open();
+		let mut phase = SendPhase::Open;
 		phase.writer_closed();
 		assert!(phase.needs_fin());
 		assert!(!phase.is_terminal());

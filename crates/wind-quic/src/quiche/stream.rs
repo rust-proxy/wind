@@ -22,6 +22,7 @@ use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadBuf},
 	sync::mpsc,
 };
+use tokio_quiche::quiche::Shutdown;
 use tokio_util::sync::PollSender;
 
 use crate::{
@@ -99,7 +100,7 @@ impl QuicSendStream for QuicheSend {
 		// drop the back-channel so no further data is queued.
 		let _ = self.cmd_tx.send(DriverCommand::StreamShutdown {
 			sid: self.sid,
-			write: true,
+			direction: Shutdown::Write,
 			code,
 		});
 		self.tx.close();
@@ -173,7 +174,7 @@ impl QuicRecvStream for QuicheRecv {
 	fn stop(&mut self, code: u64) {
 		let _ = self.cmd_tx.send(DriverCommand::StreamShutdown {
 			sid: self.sid,
-			write: false,
+			direction: Shutdown::Read,
 			code,
 		});
 	}
@@ -265,8 +266,8 @@ mod tests {
 
 		let cmd = cmd_rx.recv().await.expect("reset must notify the worker");
 		assert!(
-			matches!(&cmd, DriverCommand::StreamShutdown { sid, write: true, code } if *sid == 8 && *code == 0x2a),
-			"reset must queue StreamShutdown {{ sid: 8, write: true, code: 0x2a }}"
+			matches!(&cmd, DriverCommand::StreamShutdown { sid, direction: Shutdown::Write, code } if *sid == 8 && *code == 0x2a),
+			"reset must queue StreamShutdown {{ sid: 8, direction: Shutdown::Write, code: 0x2a }}"
 		);
 		assert_back_channel_closed(&mut out_rx).await;
 	}

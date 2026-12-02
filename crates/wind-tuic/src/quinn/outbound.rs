@@ -21,7 +21,7 @@ use crate::{
 	Error,
 	client::{
 		association::{self, AssociationOptions},
-		session::{SessionTransition, run_session},
+		session::{SessionTransition, redial, run_session},
 	},
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream, open_connect_stream},
 	quinn::utils::{CongestionControl, congestion_controller_factory},
@@ -422,17 +422,10 @@ async fn connect_and_auth(
 	Ok(connection)
 }
 
-/// Next exponential-backoff delay: doubling never grows a zero delay, so a
-/// zero `current` is returned unchanged. [`validate_reconnect`] rejects a zero
-/// `initial_backoff` up front, which is what keeps the loop from hot-spinning.
-fn next_backoff(current: Duration, max: Duration) -> Duration {
-	current.saturating_mul(2).min(max)
-}
-
 /// Reject a [`ReconnectConfig`] whose backoff could never grow.
 ///
-/// [`next_backoff`] doubles the current delay, so `initial_backoff == 0`
-/// stays `0` forever: `tokio::time::sleep(ZERO)` returns immediately and
+/// The shared retry schedule doubles the current delay, so `initial_backoff ==
+/// 0` stays `0` forever: `tokio::time::sleep(ZERO)` returns immediately and
 /// [`reconnect_loop`] becomes a busy loop that re-dials as fast as the OS
 /// allows until shutdown. `max_backoff == 0` is rejected for the same reason —
 /// it would clamp every delay, including a non-zero `initial_backoff`, to
@@ -471,57 +464,48 @@ async fn reconnect_loop(
 	reconnect: &ReconnectConfig,
 	shutdown: &CancellationToken,
 ) -> Option<QuinnConnection> {
-	let mut backoff = reconnect.initial_backoff;
-	let mut current_peer = peer_addr;
-
-	loop {
-		if let Some(resolver) = peer_resolver {
-			match resolver().await {
-				Ok(addr) => current_peer = addr,
-				Err(e) => {
-					warn!(target: "tuic_out", "Peer re-resolution for {sni} failed: {e}; reusing {current_peer}");
-				}
-			}
-		}
-
-		// A peer that changed address family cannot be reached from the
-		// endpoint's current local socket (quinn rejects an IPv6 peer on an
-		// IPv4 socket). Rebind before dialing so the new family is reachable.
-		let family_changed = endpoint
-			.local_addr()
-			.map(|local| peer_family_differs(local, current_peer))
-			.unwrap_or(false);
-		if family_changed {
-			match bind_endpoint_socket(current_peer, socket_factory).await {
-				Ok(socket) => {
-					if let Err(e) = endpoint.rebind(socket) {
-						warn!(target: "tuic_out", "Failed to rebind endpoint socket for {current_peer}: {e}");
+	redial(
+		peer_addr,
+		shutdown,
+		reconnect.initial_backoff,
+		reconnect.max_backoff,
+		|mut current_peer| async move {
+			if let Some(resolver) = peer_resolver {
+				match resolver().await {
+					Ok(addr) => current_peer = addr,
+					Err(e) => {
+						warn!(target: "tuic_out", "Peer re-resolution for {sni} failed: {e}; reusing {current_peer}");
 					}
 				}
-				Err(e) => {
-					warn!(target: "tuic_out", "Failed to create endpoint socket for {current_peer}: {e}");
-				}
 			}
-		}
 
-		// Race the connect attempt against shutdown so a hung handshake (e.g.
-		// the server is still down) doesn't delay a graceful exit.
-		let attempt = tokio::select! {
-			_ = shutdown.cancelled() => return None,
-			r = connect_and_auth(endpoint, current_peer, sni, auth, zero_rtt) => r,
-		};
-		match attempt {
-			Ok(conn) => return Some(conn),
-			Err(e) => {
-				warn!(target: "tuic_out", "Reconnect to {} failed: {e}; retrying in {:?}", current_peer, backoff);
-				tokio::select! {
-					_ = shutdown.cancelled() => return None,
-					_ = tokio::time::sleep(backoff) => {}
+			// A peer that changed address family cannot be reached from the
+			// endpoint's current local socket (quinn rejects an IPv6 peer on an
+			// IPv4 socket). Rebind before dialing so the new family is
+			// reachable.
+			let family_changed = endpoint
+				.local_addr()
+				.map(|local| peer_family_differs(local, current_peer))
+				.unwrap_or(false);
+			if family_changed {
+				match bind_endpoint_socket(current_peer, socket_factory).await {
+					Ok(socket) => {
+						if let Err(e) = endpoint.rebind(socket) {
+							warn!(target: "tuic_out", "Failed to rebind endpoint socket for {current_peer}: {e}");
+						}
+					}
+					Err(e) => {
+						warn!(target: "tuic_out", "Failed to create endpoint socket for {current_peer}: {e}");
+					}
 				}
-				backoff = next_backoff(backoff, reconnect.max_backoff);
 			}
-		}
-	}
+
+			connect_and_auth(endpoint, current_peer, sni, auth, zero_rtt)
+				.await
+				.map_err(|error| (current_peer, error))
+		},
+	)
+	.await
 }
 
 
@@ -568,11 +552,9 @@ mod tests {
 	use moka::future::Cache;
 	use wind_core::AppContext;
 
-	use super::{
-		QuinnConnection, ReconnectConfig, TuicOutbound, TuicOutboundOpts, next_backoff, peer_family_differs, validate_reconnect,
-	};
+	use super::{QuinnConnection, ReconnectConfig, TuicOutbound, TuicOutboundOpts, peer_family_differs, validate_reconnect};
 	use crate::{
-		client::session::dispatch_incoming_udp,
+		client::session::{dispatch_incoming_udp, next_backoff},
 		proto::{UdpStream as TuicUdpStream, VER},
 		quinn::{CongestionControl, UdpRelayMode},
 	};

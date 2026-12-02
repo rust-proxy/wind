@@ -42,6 +42,51 @@ impl SessionTransition {
 	}
 }
 
+/// The first replacement is dialed immediately. Each subsequent dial follows
+/// the delay recorded for its preceding failure.
+#[derive(Clone, Copy)]
+enum ReconnectPhase {
+	DialImmediately,
+	Backoff(Duration),
+}
+
+pub(crate) fn next_backoff(current: Duration, max: Duration) -> Duration {
+	current.saturating_mul(2).min(max)
+}
+
+pub(crate) async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Report)>>>(
+	mut peer: SocketAddr,
+	shutdown: &CancellationToken,
+	initial: Duration,
+	max: Duration,
+	mut attempt: impl FnMut(SocketAddr) -> F,
+) -> Option<C> {
+	let retry = async {
+		let mut phase = ReconnectPhase::DialImmediately;
+		loop {
+			let delay_on_failure = match phase {
+				ReconnectPhase::DialImmediately => initial,
+				ReconnectPhase::Backoff(delay) => {
+					tokio::time::sleep(delay).await;
+					next_backoff(delay, max)
+				}
+			};
+			match attempt(peer).await {
+				Ok(connection) => return connection,
+				Err((last_peer, error)) => {
+					peer = last_peer;
+					warn!(target: "tuic_out", %peer, "Reconnect failed: {error}; retrying in {delay_on_failure:?}");
+					phase = ReconnectPhase::Backoff(delay_on_failure);
+				}
+			}
+		}
+	};
+	tokio::select! {
+		_ = shutdown.cancelled() => None,
+		connection = retry => Some(connection),
+	}
+}
+
 /// Run the accept loops and stop all session children before allowing a
 /// reconnect.
 pub(crate) async fn run_session<C: QuicConnection>(
@@ -258,6 +303,54 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test(start_paused = true)]
+	async fn redial_is_immediate_then_backs_off_and_reuses_the_resolved_peer() {
+		let start = tokio::time::Instant::now();
+		let original = SocketAddr::from(([127, 0, 0, 1], 1));
+		let resolved = SocketAddr::from(([127, 0, 0, 1], 2));
+		let mut calls = Vec::new();
+		let result = redial(
+			original,
+			&CancellationToken::new(),
+			Duration::from_secs(2),
+			Duration::from_secs(3),
+			|peer| {
+				calls.push((start.elapsed().as_secs(), peer));
+				std::future::ready(if calls.len() == 4 {
+					Ok(42)
+				} else {
+					Err((resolved, eyre::eyre!("dial failed")))
+				})
+			},
+		)
+		.await;
+		assert_eq!(result, Some(42));
+		assert_eq!(calls, [(0, original), (2, resolved), (5, resolved), (8, resolved)]);
+	}
+
+	#[tokio::test]
+	async fn shutdown_drops_a_pending_redial() {
+		let token = CancellationToken::new();
+		let (started, wait) = tokio::sync::oneshot::channel();
+		let mut started = Some(started);
+		let dial = redial(
+			SocketAddr::from(([127, 0, 0, 1], 1)),
+			&token,
+			Duration::from_secs(1),
+			Duration::from_secs(2),
+			|_| {
+				started.take().unwrap().send(()).unwrap();
+				std::future::pending::<Result<(), _>>()
+			},
+		);
+		let cancel = async {
+			wait.await.unwrap();
+			token.cancel();
+		};
+		let (result, ()) = tokio::join!(dial, cancel);
+		assert!(result.is_none());
+	}
 
 	#[test]
 	fn shutdown_wins_over_reconnect_after_loss() {
