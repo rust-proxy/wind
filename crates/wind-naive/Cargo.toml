@@ -43,9 +43,6 @@ tokio-util = { version = "0.7", features = ["io", "rt"] }
 eyre = "0.6"
 tracing = "0.1"
 
-# Standard lib
-bytes = "1"
-
 # Socket policy: SO_BINDTODEVICE/SO_MARK on Linux, IP_BOUND_IF on Apple.
 socket2 = { version = "0.6", features = ["all"] }
 

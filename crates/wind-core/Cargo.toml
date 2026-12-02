@@ -22,7 +22,6 @@ vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features 
 # Wind framework
 wind-rule = { path = "../wind-rule" }
 
-pin-project = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "time", "net", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
@@ -31,24 +30,22 @@ uuid = "1"
 
 quinn = { workspace = true, default-features = false, optional = true }
 
-socket2 = "0.6"
-
 # `AtomicU64` is not available on all 32-bit targets (e.g. mips/mipsel musl).
 portable-atomic = "1"
 
 serde = { version = "1", features = ["derive"] }
 
-futures = "0.3"
 bytes = "1"
 eyre = "0.6"
 pin-project-lite = "0.2"
 
 tracing = "0.1"
-rand = "0.10"
 async-trait = "0.1"
 bytesize = "2"
 
 [dev-dependencies]
+socket2 = "0.6"
+rand = "0.10"
 quinn-udp = "0.6"
 serde_json = "1"
 wind-acl = { path = "../wind-acl" }

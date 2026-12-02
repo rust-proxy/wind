@@ -22,7 +22,4 @@ async-trait = "0.1"
 nix = { version = "0.31", features = ["net"] }
 
 [dev-dependencies]
-wind-core = { path = "../wind-core" }
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "rt", "net", "time", "sync"] }
-bytes = "1"
-tokio-util = { version = "0.7", default-features = false, features = ["rt"] }

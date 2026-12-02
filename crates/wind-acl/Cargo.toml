@@ -25,16 +25,13 @@ wind-geodata = { path = "../wind-geodata" }
 pest = "2.8"
 pest_derive = "2.8"
 ipnet = { version = "2", features = ["serde"] }
-ip_network = "0.4"
 
 # Serde
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
-derive_more = { version = "2", default-features = false, features = ["display"] }
 
 # Logging / errors
 tracing = "0.1"
 eyre = { version = "0.6" }
-async-trait = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

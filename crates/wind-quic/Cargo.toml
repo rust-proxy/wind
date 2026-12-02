@@ -11,6 +11,8 @@ default = ["quiche"]
 
 quiche = [
     "dep:tokio-quiche",
+    "dep:tokio-util",
+    "dep:futures-util",
     "dep:boring",
     "dep:boring-sys",
     "dep:foreign-types-shared",
@@ -51,8 +53,8 @@ wind-core = { path = "../wind-core", default-features = false }
 
 # Async
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "sync", "io-util", "macros"] }
-tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 
 # Utilities
 bytes = "1"
@@ -60,7 +62,6 @@ bytesize = { version = "2", features = ["serde"] }
 eyre = "0.6"
 thiserror = "2"
 tracing = "0.1"
-pin-project = "1"
 # Congestion-control tuning structs in `config` derive serde so config
 # front-ends (e.g. the TUIC server) can deserialize them directly.
 serde = { version = "1", features = ["derive"] }
@@ -93,4 +94,3 @@ tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
 rcgen = "0.14"
 tempfile = "3"
 test-log = { version = "0.2", features = ["trace"] }
-color-eyre = { version = "0.6", default-features = false }

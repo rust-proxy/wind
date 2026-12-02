@@ -583,7 +583,7 @@ async fn handle_udp_direct(_ctx: FlowContext, stream: UdpStream) -> eyre::Result
 							let reply_packet = UdpPacket {
 								source: None,
 								target: source_addr.clone(),
-								payload: tokio_util::bytes::Bytes::copy_from_slice(&buf[..len]),
+								payload: bytes::Bytes::copy_from_slice(&buf[..len]),
 							};
 							if let Err(e) = tx_for_recv.send(reply_packet).await {
 								eprintln!("UDP relay: failed to send reply packet: {}", e);
