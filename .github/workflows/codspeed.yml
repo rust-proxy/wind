@@ -48,7 +48,7 @@ jobs:
           toolchain: stable
 
       - name: Setup Rust cache
-        uses: Itsusinn/rust-cache@master
+        uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-codspeed
         uses: taiki-e/install-action@v2
@@ -94,7 +94,7 @@ jobs:
           toolchain: stable
 
       - name: Setup Rust cache
-        uses: Itsusinn/rust-cache@master
+        uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-codspeed
         uses: taiki-e/install-action@v2
