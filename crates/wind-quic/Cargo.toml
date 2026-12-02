@@ -4,7 +4,7 @@ version.workspace = true
 repository.workspace = true
 edition.workspace = true
 description = "Backend-agnostic QUIC abstraction unifying quinn and quiche for the wind proxy framework"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 
 [features]
 default = ["quiche"]

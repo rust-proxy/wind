@@ -2,6 +2,7 @@
 name = "wind-naive"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [package.metadata.verus]
 verify = true

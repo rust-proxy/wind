@@ -235,7 +235,7 @@ guards responses to EOF-delimited client requests.
 
 ## License
 
-MIT OR Apache-2.0
+Licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE-MPL-2.0).
 
 ### Static linking
 

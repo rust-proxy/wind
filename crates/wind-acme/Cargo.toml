@@ -4,7 +4,7 @@ version.workspace = true
 repository.workspace = true
 edition.workspace = true
 description = "ACME certificate management for wind"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 
 [features]
 default = ["aws-lc-rs", "resolver"]

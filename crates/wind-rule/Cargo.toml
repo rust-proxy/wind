@@ -7,7 +7,7 @@ rust-version.workspace = true
 repository.workspace = true
 readme.workspace = true
 description = "Metacubex-style routing rule types, parsing and matching for wind (leaf crate; no wind dependencies)"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 
 [dependencies]
 ipnet = { version = "2", features = ["serde"] }

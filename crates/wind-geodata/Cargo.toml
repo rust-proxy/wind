@@ -4,7 +4,7 @@ version.workspace = true
 repository.workspace = true
 edition.workspace = true
 description = "GeoSite/GeoIP data loader with rkyv zero-copy mmap support"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 
 [package.metadata.verus]
 verify = true

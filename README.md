@@ -148,4 +148,4 @@ AI-assisted contributions must include the `Assisted-by:` commit trailer describ
 ## License
 
 - The `wind` CLI application crate (`crates/wind`) is licensed under **AGPL-3.0-or-later** ([LICENSE-AGPLv3](LICENSE-AGPLv3)).
-- The library crates in this workspace are dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+- The library crates in this workspace are licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE-MPL-2.0).
