@@ -147,22 +147,16 @@ fn check_ascending<T, F: Fn(&T, &T) -> bool>(names: &[T], slice: Range<usize>, l
 			&&& !ascending_at(names@, less, i as int)
 		},
 {
-	let mut prev: Option<&T> = None;
 	for i in slice.start..slice.end
 		invariant
 			slice.start <= i <= slice.end <= names.len(),
 			comparable::<T, F>(less),
-			prev == (if i > slice.start { Some(&names@[i - 1]) } else { None }),
 			strictly_ascending(names@, less, slice.start, i),
 	{
-		let cur = &names[i];
-		if let Some(p) = prev {
-			if !less(p, cur) {
-				assert(!ascending_at(names@, less, i as int));
-				return Err(i);
-			}
+		if i > slice.start && !less(&names[i - 1], &names[i]) {
+			assert(!ascending_at(names@, less, i as int));
+			return Err(i);
 		}
-		prev = Some(cur);
 	}
 	Ok(())
 }
