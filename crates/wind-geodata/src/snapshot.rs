@@ -1,3 +1,6 @@
+// rkyv emits the Archive and Deserialize items alongside these snapshot types.
+#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
+
 use rkyv::{Archive, Deserialize, Serialize};
 
 #[derive(Archive, Serialize, Deserialize)]
