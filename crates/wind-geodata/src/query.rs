@@ -6,6 +6,8 @@ use vstd::prelude::*;
 
 use crate::{ranges, snapshot::*};
 
+#[cfg(verus_only)]
+mod lookup_order;
 mod search;
 
 impl ArchivedRangeV4 {
