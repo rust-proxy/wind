@@ -1,6 +1,8 @@
 use std::ops::Range;
 
 use rkyv::{Archived, vec::ArchivedVec};
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use crate::{ranges, snapshot::*};
 
@@ -33,11 +35,11 @@ impl ArchivedGeoDataSnapshot {
 		let mut prev: Option<&str> = None;
 		for c in gs.categories.iter() {
 			let exact = check_slice(c.exact_start.to_native(), c.exact_len.to_native(), ex, "geosite exact")?;
-			check_ascending(&gs.exact_domains, exact, "geosite exact domains")?;
+			check_domain_order(&gs.exact_domains, exact, "geosite exact domains")?;
 			let suffix = check_slice(c.suffix_start.to_native(), c.suffix_len.to_native(), sf, "geosite suffix")?;
-			check_ascending(&gs.suffix_domains, suffix, "geosite suffix domains")?;
+			check_domain_order(&gs.suffix_domains, suffix, "geosite suffix domains")?;
 			let keyword = check_slice(c.keyword_start.to_native(), c.keyword_len.to_native(), kw, "geosite keyword")?;
-			check_ascending(&gs.keyword_domains, keyword, "geosite keyword domains")?;
+			check_domain_order(&gs.keyword_domains, keyword, "geosite keyword domains")?;
 			let name = c.name.as_str();
 			if let Some(p) = prev
 				&& p > name
@@ -81,18 +83,78 @@ fn check_slice(start: u32, len: u32, total: usize, what: &str) -> Result<Range<u
 /// Verify one category's slice of domain names is strictly ascending. The
 /// builder sorts and dedups every list and the queries binary-search it, so an
 /// out-of-order slice would silently miss entries instead of failing.
-fn check_ascending(v: &ArchivedVec<Archived<String>>, slice: Range<usize>, what: &str) -> Result<(), String> {
-	let mut prev: Option<&str> = None;
-	for i in slice {
+#[rustfmt::skip]
+fn check_domain_order(v: &ArchivedVec<Archived<String>>, slice: Range<usize>, what: &str) -> Result<(), String> {
+	/* vstd has no model for rkyv string access or diagnostic formatting. Supply Rust's strict comparison
+	 * to the checked scan and format the same first offending pair at the archive boundary.
+	 * Origin Rust:
+	 * let mut prev: Option<&str> = None;
+	 * for i in slice {
+	 *     let cur = v[i].as_str();
+	 *     if let Some(p) = prev && p >= cur {
+	 *         return Err(format!("{what} not sorted: {p:?} before {cur:?}"));
+	 *     }
+	 *     prev = Some(cur);
+	 * }
+	 * Ok(())
+	 */
+	check_ascending(v.as_slice(), slice, |a, b| a.as_str() < b.as_str()).map_err(|i| {
+		let p = v[i - 1].as_str();
 		let cur = v[i].as_str();
-		if let Some(p) = prev
-			&& p >= cur
-		{
-			return Err(format!("{what} not sorted: {p:?} before {cur:?}"));
+		format!("{what} not sorted: {p:?} before {cur:?}")
+	})
+}
+
+vstd::prelude::verus! {
+
+spec fn ascending_at<T, F: Fn(&T, &T) -> bool>(names: Seq<T>, less: F, i: int) -> bool {
+	call_ensures(less, (&names[i - 1], &names[i]), true)
+}
+
+spec fn comparable<T, F: Fn(&T, &T) -> bool>(less: F) -> bool {
+	&&& forall|a: &T, b: &T| #[trigger] call_requires(less, (a, b))
+	&&& forall|a: &T, b: &T| #[trigger] call_ensures(less, (a, b), false) ==> !call_ensures(less, (a, b), true)
+}
+
+spec fn strictly_ascending<T, F: Fn(&T, &T) -> bool>(names: Seq<T>, less: F, start: usize, end: usize) -> bool {
+	forall|i: int| start < i < end ==> #[trigger] ascending_at(names, less, i)
+}
+
+/* The verified loop uses a slice and a comparator so it can check adjacent elements without rkyv specifications.
+ * Origin Rust: <none; new executable code>
+ */
+fn check_ascending<T, F: Fn(&T, &T) -> bool>(names: &[T], slice: Range<usize>, less: F) -> (result: Result<(), usize>)
+	requires
+		slice.start <= slice.end <= names.len(),
+		comparable::<T, F>(less),
+	ensures
+		result.is_ok() == strictly_ascending(names@, less, slice.start, slice.end),
+		result matches Err(i) ==> {
+			&&& slice.start < i < slice.end
+			&&& strictly_ascending(names@, less, slice.start, i)
+			&&& !ascending_at(names@, less, i as int)
+		},
+{
+	let mut prev: Option<&T> = None;
+	for i in slice.start..slice.end
+		invariant
+			slice.start <= i <= slice.end <= names.len(),
+			comparable::<T, F>(less),
+			prev == (if i > slice.start { Some(&names@[i - 1]) } else { None }),
+			strictly_ascending(names@, less, slice.start, i),
+	{
+		let cur = &names[i];
+		if let Some(p) = prev {
+			if !less(p, cur) {
+				assert(!ascending_at(names@, less, i as int));
+				return Err(i);
+			}
 		}
 		prev = Some(cur);
 	}
 	Ok(())
+}
+
 }
 
 impl ArchivedGeoSiteIndex {
@@ -209,6 +271,22 @@ mod tests {
 
 	fn domains(bytes: &rkyv::util::AlignedVec) -> &ArchivedVec<Archived<String>> {
 		rkyv::access::<ArchivedVec<Archived<String>>, rancor::Error>(&bytes[..]).expect("access the archived list")
+	}
+
+	#[test]
+	fn domain_order_reports_the_first_nonascending_pair_in_the_slice() {
+		let bytes = archived_domains(&["z", "", "a", "é", "é", "b", "a", "x\ny", "a"]);
+		let names = domains(&bytes);
+		for slice in [0..0, 3..4, 1..4, 8..9, 9..9] {
+			assert_eq!(check_domain_order(names, slice, "domains"), Ok(()));
+		}
+		for (slice, expected) in [
+			(3..7, r#"domains not sorted: "é" before "é""#),
+			(4..7, r#"domains not sorted: "é" before "b""#),
+			(7..9, r#"domains not sorted: "x\ny" before "a""#),
+		] {
+			assert_eq!(check_domain_order(names, slice, "domains"), Err(expected.to_owned()));
+		}
 	}
 
 	fn slice<T>(items: &[T], start: usize, len: usize) -> impl Iterator<Item = (usize, &T)> {
