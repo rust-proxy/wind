@@ -35,10 +35,22 @@ impl ArchivedGeoDataSnapshot {
 		let mut prev: Option<&str> = None;
 		for c in gs.categories.iter() {
 			let exact = check_slice(c.exact_start.to_native(), c.exact_len.to_native(), ex, "geosite exact")?;
+			#[rustfmt::skip]
+			/* The archive adapter supplies the string comparator and formats the exact-domain error.
+			 * Origin Rust: check_ascending(&gs.exact_domains, exact, "geosite exact domains")?;
+			 */
 			check_domain_order(&gs.exact_domains, exact, "geosite exact domains")?;
 			let suffix = check_slice(c.suffix_start.to_native(), c.suffix_len.to_native(), sf, "geosite suffix")?;
+			#[rustfmt::skip]
+			/* The archive adapter supplies the string comparator and formats the suffix-domain error.
+			 * Origin Rust: check_ascending(&gs.suffix_domains, suffix, "geosite suffix domains")?;
+			 */
 			check_domain_order(&gs.suffix_domains, suffix, "geosite suffix domains")?;
 			let keyword = check_slice(c.keyword_start.to_native(), c.keyword_len.to_native(), kw, "geosite keyword")?;
+			#[rustfmt::skip]
+			/* The archive adapter supplies the string comparator and formats the keyword-domain error.
+			 * Origin Rust: check_ascending(&gs.keyword_domains, keyword, "geosite keyword domains")?;
+			 */
 			check_domain_order(&gs.keyword_domains, keyword, "geosite keyword domains")?;
 			let name = c.name.as_str();
 			if let Some(p) = prev
@@ -273,6 +285,10 @@ mod tests {
 		rkyv::access::<ArchivedVec<Archived<String>>, rancor::Error>(&bytes[..]).expect("access the archived list")
 	}
 
+	#[rustfmt::skip]
+	/* Exercise the archive adapter's exact diagnostic when the first violation follows an ordered prefix.
+	 * Origin Rust: <none; new executable code>
+	 */
 	#[test]
 	fn domain_order_reports_the_first_nonascending_pair_in_the_slice() {
 		let bytes = archived_domains(&["z", "", "a", "é", "é", "b", "a", "x\ny", "a"]);
@@ -281,6 +297,7 @@ mod tests {
 			assert_eq!(check_domain_order(names, slice, "domains"), Ok(()));
 		}
 		for (slice, expected) in [
+			(1..7, r#"domains not sorted: "é" before "é""#),
 			(3..7, r#"domains not sorted: "é" before "é""#),
 			(4..7, r#"domains not sorted: "é" before "b""#),
 			(7..9, r#"domains not sorted: "x\ny" before "a""#),
