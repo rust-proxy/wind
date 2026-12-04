@@ -248,6 +248,41 @@ mod tests {
 	}
 
 	#[test]
+	fn merged_country_lookup_uses_only_its_archived_slice() {
+		let base = 0x2001_0db8_0000_0000_0000_0000_0000_0000u128;
+		let geoip = GeoIpList {
+			entry: vec![
+				GeoIp {
+					country_code: "A".into(),
+					cidr: vec![cidr_v4([192, 0, 2, 9], 32), cidr_v6(base + 9, 128)],
+					..Default::default()
+				},
+				GeoIp {
+					country_code: "B".into(),
+					cidr: vec![
+						cidr_v4([192, 0, 2, 4], 30),
+						cidr_v4([192, 0, 2, 0], 30),
+						cidr_v4([192, 0, 2, 1], 32),
+						cidr_v6(base + 4, 126),
+						cidr_v6(base, 126),
+						cidr_v6(base + 1, 128),
+					],
+					..Default::default()
+				},
+			],
+		};
+		let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+		let geo = GeoData::build_and_open(&[], &encode_geoip(geoip), &path).unwrap();
+		let lookup = geo.geoip_lookup();
+		for i in 0..=10 {
+			for addr in [IpAddr::from([192, 0, 2, i]), IpAddr::V6((base + u128::from(i)).into())] {
+				assert_eq!(lookup("A", addr), i == 9);
+				assert_eq!(lookup("B", addr), i <= 7);
+			}
+		}
+	}
+
+	#[test]
 	fn geoip_snapshot_lookups_match_cidr_prefix_bits() {
 		let v4 = [192, 0, 2, 181];
 		let v6 = 0x2001_0db8_1234_5678_9abc_def0_1357_2468u128;

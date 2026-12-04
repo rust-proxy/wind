@@ -108,4 +108,28 @@ proof fn scan_membership<F: Fn(usize) -> Interval>(read: F, start: usize, end: u
 	}
 }
 
+proof fn merged_country_lookup<F: Fn(usize) -> Interval>(
+	input: Vec<Interval>, merged: Vec<Interval>, read: F, start: usize, end: usize, ip: Address,
+	validation: Result<(), super::RangeError<Address>>, found: bool,
+)
+	requires
+		forall|r: Interval| #[trigger] input@.contains(r) ==> r.0 <= r.1,
+		call_ensures(merge, (input,), merged),
+		start <= end, readable(read, start, end), country_slice(read, start, end) == merged@,
+	ensures
+		call_requires(validate::<F>, (start, end, read)),
+		call_ensures(validate::<F>, (start, end, read), validation) ==> validation.is_ok(),
+		call_requires(contains::<F>, (start, end, ip, read)),
+		call_ensures(contains::<F>, (start, end, ip, read), found) ==> found == covers(input@, ip),
+{
+	assert forall|i: usize| start <= i < end implies (#[trigger] decoded(read, i)).0 <= decoded(read, i).1 by {
+		assert(merged@[i - start] == decoded(read, i));
+	}
+	assert forall|i: usize, j: usize| #![trigger decoded(read, i), decoded(read, j)]
+		start <= i < j < end implies decoded(read, i).1 < decoded(read, j).0 by {
+		assert(merged@[i - start] == decoded(read, i));
+		assert(merged@[j - start] == decoded(read, j));
+	}
+}
+
 } // verus!
