@@ -1,3 +1,5 @@
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+
 use std::{
 	fs::File,
 	net::IpAddr,
