@@ -56,6 +56,108 @@ fn advance_count(count: usize, n: usize, Ghost(total): Ghost<nat>) -> (next: usi
 }
 
 impl CopyDirection {
+    pub(super) fn new(buffer: Vec<u8>) -> (d: Self)
+        requires buffer.len()>0,
+        ensures d.valid(), d.initial(),
+    {
+        Self {
+            buffer, phase: Phase::Reading, transferred: 0,
+            read: Ghost(Seq::empty()), written: Ghost(Seq::empty()), eof: Ghost(false),
+            events: Ghost(Events { read: None, write: None, shutdown_ready: None }),
+        }
+    }
+
+    pub(super) fn read_ended(&self) -> (ended: bool)
+        requires self.valid(),
+        ensures ended == self.has_eof(),
+    {
+        matches!(self.phase, Phase::ShuttingDown | Phase::Done)
+    }
+
+    pub(super) fn transferred(&self) -> (n: usize)
+        requires self.valid(),
+        ensures n == self.written_count(),
+    { self.transferred }
+
+    pub(super) fn is_done(&self) -> (done: bool)
+        ensures done == self.finished(),
+    {
+        matches!(self.phase, Phase::Done)
+    }
+
+    // Polling each endpoint at most once lets the other direction and timer
+    // run even when the reader and writer are continuously ready.
+    pub(super) fn poll_step<I: Endpoints>(&mut self, io: &mut I, last_error: &mut Option<I::Error>)
+        -> (outcome: Result<bool, I::Error>)
+        requires old(self).valid(),
+        ensures
+            final(self).valid(),
+            Self::transition(*old(self), *final(self), outcome.is_err()),
+            outcome matches Ok(progress) ==> progress == Self::made_progress(*old(self), *final(self)),
+            old(self).finished() ==> outcome == Ok(false),
+    {
+        self.events = Ghost(Events { read: None, write: None, shutdown_ready: None });
+        let mut progress = false;
+        if matches!(self.phase, Phase::Reading) {
+            let poll = io.read(self.buffer.as_mut_slice());
+            let length = match poll {
+                None => return Ok(false),
+                Some(Err(e)) => return Err(e),
+                Some(Ok(n)) => n,
+            };
+            if length > self.buffer.len() { return Err(I::fault(Fault::InvalidCount)); }
+            let ghost bytes = self.buffer@.take(length as int);
+            self.read = Ghost(self.read@ + bytes);
+            self.events = Ghost(Events { read: Some(bytes), ..self.events@ });
+            if length == 0 {
+                assert(bytes =~= Seq::<u8>::empty());
+                self.eof = Ghost(true);
+                self.phase = Phase::ShuttingDown;
+            } else {
+                self.phase = Phase::Writing { position: 0, length };
+            }
+            progress = true;
+        }
+
+        match self.phase {
+            Phase::Writing { position, length } => {
+                let offer = &self.buffer[position..length];
+                assert(offer@ =~= self.read@.skip(self.written@.len() as int));
+                self.events = Ghost(Events { write: Some((offer@, 0)), ..self.events@ });
+                let n = match io.write(offer) {
+                    None => return Ok(progress),
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(n)) => n,
+                };
+                if n == 0 { return Err(I::fault(Fault::ZeroWrite)); }
+                if n > offer.len() { return Err(I::fault(Fault::InvalidCount)); }
+                let ghost previous = self.written@;
+                self.written = Ghost(previous + offer@.take(n as int));
+                self.events = Ghost(Events { write: Some((offer@, n as nat)), ..self.events@ });
+                let next = position + n;
+                self.transferred = advance_count(self.transferred, n, Ghost(previous.len()));
+                proof {
+                    assert(self.read@ =~= self.written@ + self.buffer@.subrange(next as int,length as int));
+                }
+                self.phase = if next == length { Phase::Reading } else { Phase::Writing { position: next, length } };
+                progress = true;
+            },
+            Phase::ShuttingDown => {
+                let shutdown = io.shutdown();
+                self.events = Ghost(Events { shutdown_ready: Some(shutdown.is_some()), ..self.events@ });
+                if let Some(result) = shutdown {
+                    if let Err(e) = result { *last_error = Some(e); }
+                    self.phase = Phase::Done;
+                    progress = true;
+                }
+            },
+            Phase::Reading | Phase::Done => {},
+        }
+        Ok(progress)
+    }
+}
+
+impl CopyDirection {
     pub(super) closed spec fn valid(&self) -> bool {
         &&& self.buffer.len() > 0
         &&& self.written@.is_prefix_of(self.read@)
@@ -76,37 +178,8 @@ impl CopyDirection {
     pub(super) closed spec fn has_eof(&self) -> bool { self.eof@ }
     pub(super) closed spec fn finished(&self) -> bool { self.phase is Done }
 
-    pub(super) fn new(buffer: Vec<u8>) -> (d: Self)
-        requires buffer.len()>0,
-        ensures d.valid(), d.initial(),
-    {
-        Self {
-            buffer, phase: Phase::Reading, transferred: 0,
-            read: Ghost(Seq::empty()), written: Ghost(Seq::empty()), eof: Ghost(false),
-            events: Ghost(Events { read: None, write: None, shutdown_ready: None }),
-        }
-    }
-
-    pub(super) fn read_ended(&self) -> (ended: bool)
-        requires self.valid(),
-        ensures ended == self.has_eof(),
-    {
-        matches!(self.phase, Phase::ShuttingDown | Phase::Done)
-    }
-
     pub(super) closed spec fn written_count(&self) -> int {
         (self.written@.len() as int) % (usize::MAX as int + 1)
-    }
-
-    pub(super) fn transferred(&self) -> (n: usize)
-        requires self.valid(),
-        ensures n == self.written_count(),
-    { self.transferred }
-
-    pub(super) fn is_done(&self) -> (done: bool)
-        ensures done == self.finished(),
-    {
-        matches!(self.phase, Phase::Done)
     }
 
     pub(super) closed spec fn made_progress(before: Self, after: Self) -> bool {
@@ -132,85 +205,6 @@ impl CopyDirection {
         &&& after.events@.shutdown_ready.is_some() ==> after.eof@ && after.read@ == after.written@
         &&& after.finished() == (before.finished() || after.events@.shutdown_ready == Some(true))
         &&& failed ==> after.written@ == before.written@
-    }
-
-    // Polling each endpoint at most once lets the other direction and timer
-    // run even when the reader and writer are continuously ready.
-    pub(super) fn poll_step<I: Endpoints>(&mut self, io: &mut I, last_error: &mut Option<I::Error>)
-        -> (outcome: Result<bool, I::Error>)
-        requires old(self).valid(),
-        ensures
-            final(self).valid(),
-            Self::transition(*old(self), *final(self), outcome.is_err()),
-            outcome matches Ok(progress) ==> progress == Self::made_progress(*old(self), *final(self)),
-            old(self).finished() ==> outcome == Ok(false),
-    {
-        self.events = Ghost(Events { read: None, write: None, shutdown_ready: None });
-        let mut progress = false;
-        if matches!(self.phase, Phase::Reading) {
-            let poll = io.read(self.buffer.as_mut_slice());
-            assert(self.buffer.len() == old(self).buffer.len());
-            assert(self.valid());
-            let length = match poll {
-                None => return Ok(false),
-                Some(Err(e)) => return Err(e),
-                Some(Ok(n)) => n,
-            };
-            if length > self.buffer.len() { return Err(I::fault(Fault::InvalidCount)); }
-            let ghost bytes = self.buffer@.take(length as int);
-            self.read = Ghost(self.read@ + bytes);
-            self.events = Ghost(Events { read: Some(bytes), ..self.events@ });
-            if length == 0 {
-                assert(bytes =~= Seq::<u8>::empty());
-                self.eof = Ghost(true);
-                self.phase = Phase::ShuttingDown;
-            } else {
-                self.phase = Phase::Writing { position: 0, length };
-            }
-            assert(self.valid());
-            progress = true;
-        }
-
-        match self.phase {
-            Phase::Writing { position, length } => {
-                let offer = &self.buffer[position..length];
-                assert(offer@ =~= self.read@.skip(self.written@.len() as int));
-                self.events = Ghost(Events { write: Some((offer@, 0)), ..self.events@ });
-                let n = match io.write(offer) {
-                    None => return Ok(progress),
-                    Some(Err(e)) => return Err(e),
-                    Some(Ok(n)) => n,
-                };
-                if n == 0 { return Err(I::fault(Fault::ZeroWrite)); }
-                if n > offer.len() { return Err(I::fault(Fault::InvalidCount)); }
-                let ghost previous = self.written@;
-                self.written = Ghost(previous + offer@.take(n as int));
-                self.events = Ghost(Events { write: Some((offer@, n as nat)), ..self.events@ });
-                let next = position + n;
-                self.transferred = advance_count(self.transferred, n, Ghost(previous.len()));
-                proof {
-                    assert(self.read@ =~= self.written@ + self.buffer@.subrange(next as int,length as int));
-                    assert(self.read@.take(self.written@.len() as int) =~= self.written@);
-                }
-                self.phase = if next == length { Phase::Reading } else { Phase::Writing { position: next, length } };
-                assert(self.valid());
-                assert(Self::transition(*old(self),*self,false));
-                progress = true;
-            },
-            Phase::ShuttingDown => {
-                assert(self.eof@ && self.written@ == self.read@);
-                let shutdown = io.shutdown();
-                self.events = Ghost(Events { shutdown_ready: Some(shutdown.is_some()), ..self.events@ });
-                if let Some(result) = shutdown {
-                    if let Err(e) = result { *last_error = Some(e); }
-                    self.phase = Phase::Done;
-                    progress = true;
-                }
-            },
-            Phase::Reading | Phase::Done => { assert(Self::transition(*old(self),*self,false)); },
-        }
-        assert(Self::transition(*old(self),*self,false));
-        Ok(progress)
     }
 }
 
