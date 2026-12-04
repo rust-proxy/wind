@@ -1,4 +1,11 @@
 use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::{
+	laws_cmp::{group_laws_cmp, obeys_cmp},
+	seq_lib::to_multiset_contains,
+};
+
+use super::VNODES_PER_PROXY;
 
 type Node = (u64, usize);
 
@@ -7,6 +14,56 @@ pub(super) struct Selection {
 	pub(super) proxy: usize,
 	pub(super) fallback: bool,
 	_observations: Ghost<Seq<bool>>,
+}
+
+#[cfg_attr(verus_only, verus_spec(out =>
+	requires forall|p: usize, v: u32| p < proxy_count && v < VNODES_PER_PROXY ==> #[trigger] call_requires(hash, (p, v)),
+	ensures
+		sorted(out@), out.len() == proxy_count * VNODES_PER_PROXY,
+		forall|i: int| 0 <= i < out.len() ==> (#[trigger] out@[i]).1 < proxy_count,
+		exists|rows: Seq<Node>| #[trigger] rows.to_multiset() == out@.to_multiset()
+			&& rows.len() == out.len() && in_generation_order(rows, hash),
+))]
+pub(super) fn build<F: Fn(usize, u32) -> u64>(proxy_count: usize, hash: F) -> Vec<Node> {
+	let mut ring = Vec::with_capacity(proxy_count.saturating_mul(VNODES_PER_PROXY as usize));
+	#[cfg_attr(verus_only, verus_spec(owners =>
+		invariant ring.len() == owners.index() * VNODES_PER_PROXY, in_generation_order(ring@, hash),
+			forall|p: usize, v: u32| p < proxy_count && v < VNODES_PER_PROXY ==> #[trigger] call_requires(hash, (p, v)),
+	))]
+	for index in 0..proxy_count {
+		#[cfg_attr(verus_only, verus_spec(nodes =>
+			invariant index < proxy_count, ring.len() == index * VNODES_PER_PROXY + nodes.index(),
+				in_generation_order(ring@, hash),
+				forall|v: u32| v < VNODES_PER_PROXY ==> #[trigger] call_requires(hash, (index, v)),
+		))]
+		for vnode in 0..VNODES_PER_PROXY {
+			#[rustfmt::skip]
+			/* The callback preserves the order of the two inputs to DefaultHasher.
+			 * Origin Rust: let mut hasher = DefaultHasher::new(); index.hash(&mut hasher);
+			 * vnode.hash(&mut hasher); ring.push((hasher.finish(), index));
+			 */
+			ring.push((hash(index, vnode), index));
+		}
+	}
+	#[cfg(verus_only)]
+	proof_decl! { let ghost rows = ring@; }
+	#[cfg(verus_only)]
+	proof! { broadcast use group_laws_cmp; assert(obeys_cmp::<Node>()); }
+	ring.sort_unstable();
+	#[cfg(verus_only)]
+	proof! {
+		broadcast use group_laws_cmp;
+		assert(sorted(ring@));
+		assert forall|i: int| 0 <= i < ring.len() implies (#[trigger] ring@[i]).1 < proxy_count by {
+			let node = ring@[i];
+			assert(ring@.contains(node));
+			to_multiset_contains(ring@, node);
+			to_multiset_contains(rows, node);
+			let k = choose|k: int| 0 <= k < rows.len() && #[trigger] rows[k] == node;
+		}
+		assert(rows.to_multiset() == ring@.to_multiset());
+	}
+	ring
 }
 
 #[cfg_attr(verus_only, verus_spec(start =>
@@ -90,6 +147,14 @@ pub(super) fn select<F: Fn(usize) -> bool>(ring: &[Node], hash: u64, alive: F) -
 
 #[cfg(verus_only)]
 verus! {
+
+pub(super) open spec fn in_generation_order<F: Fn(usize, u32) -> u64>(rows: Seq<Node>, hash: F) -> bool {
+	forall|k: int| 0 <= k < rows.len() ==> {
+		let node = #[trigger] rows[k];
+		&&& node.1 == k / (VNODES_PER_PROXY as int)
+		&&& call_ensures(hash, (node.1, (k % (VNODES_PER_PROXY as int)) as u32), node.0)
+	}
+}
 
 pub(super) closed spec fn sorted(ring: Seq<Node>) -> bool {
 	forall|i: int, j: int| 0 <= i < j < ring.len() ==> (#[trigger] ring[i]).0 <= (#[trigger] ring[j]).0

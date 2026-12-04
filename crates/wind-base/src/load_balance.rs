@@ -77,6 +77,7 @@ impl ProxyState {
 
 /// Virtual ring nodes per child proxy.  More nodes make the share of the ring
 /// owned by each proxy — and therefore the key distribution — more even.
+#[cfg_attr(verus_only, vstd::prelude::verus_spec())]
 const VNODES_PER_PROXY: u32 = 64;
 
 /// Hash a target address over the full 64-bit hash space.  The value is used
@@ -89,20 +90,28 @@ fn hash_target(target: &TargetAddr) -> u64 {
 
 /// Build the consistent-hash ring: each proxy is spread over
 /// [`VNODES_PER_PROXY`] virtual nodes, sorted by hash position.
+#[rustfmt::skip]
 fn build_hash_ring(proxy_count: usize) -> Vec<(u64, usize)> {
-	let mut ring = Vec::with_capacity(proxy_count.saturating_mul(VNODES_PER_PROXY as usize));
-
-	for index in 0..proxy_count {
-		for vnode in 0..VNODES_PER_PROXY {
-			let mut hasher = DefaultHasher::new();
-			index.hash(&mut hasher);
-			vnode.hash(&mut hasher);
-			ring.push((hasher.finish(), index));
-		}
-	}
-
-	ring.sort_unstable();
-	ring
+	/* DefaultHasher supplies the positions to the verified construction loop.
+	 * Origin Rust:
+	 *     let mut ring = Vec::with_capacity(proxy_count.saturating_mul(VNODES_PER_PROXY as usize));
+	 *     for index in 0..proxy_count {
+	 *         for vnode in 0..VNODES_PER_PROXY {
+	 *             let mut hasher = DefaultHasher::new();
+	 *             index.hash(&mut hasher);
+	 *             vnode.hash(&mut hasher);
+	 *             ring.push((hasher.finish(), index));
+	 *         }
+	 *     }
+	 *     ring.sort_unstable();
+	 *     ring
+	 */
+	ring::build(proxy_count, |index, vnode| {
+		let mut hasher = DefaultHasher::new();
+		index.hash(&mut hasher);
+		vnode.hash(&mut hasher);
+		hasher.finish()
+	})
 }
 
 /// An enabled schedule starts on the first call and owns its worker until drop.
@@ -606,6 +615,22 @@ mod tests {
 				assert_eq!(lb.select_consistent_hash(hash), expected, "hash={hash}, mask={mask}");
 			}
 		}
+	}
+
+	#[test]
+	fn ring_construction_keeps_every_virtual_node_on_hash_collisions() {
+		let visits = std::cell::RefCell::new(Vec::new());
+		let proxies = 3;
+		let ring = ring::build(proxies, |owner, vnode| {
+			visits.borrow_mut().push((owner, vnode));
+			0
+		});
+		let expected: Vec<_> = (0..proxies)
+			.flat_map(|owner| (0..VNODES_PER_PROXY).map(move |vnode| (owner, vnode)))
+			.collect();
+		assert_eq!(*visits.borrow(), expected);
+		assert_eq!(ring, expected.iter().map(|(owner, _)| (0, *owner)).collect::<Vec<_>>());
+		assert!(ring::build(0, |_, _| panic!("empty ring called the hasher")).is_empty());
 	}
 
 	#[test]
