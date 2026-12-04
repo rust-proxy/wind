@@ -19,7 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, Dispatcher, FlowContext, Outbound, RouteAction, Router, tcp::AbstractTcpStream, udp::UdpStream,
+	AbstractInbound, Dispatcher, FlowContext, Outbound, RouteAction, Router, tcp::AbstractTcpStream, types::TargetAddr,
+	udp::UdpStream,
 };
 use wind_socks::inbound::{AuthMode, InboundMode, SocksInbound, SocksInboundOpt};
 
@@ -40,7 +41,10 @@ struct RelayOutbound;
 #[async_trait::async_trait]
 impl Outbound for RelayOutbound {
 	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let mut upstream = TcpStream::connect(ctx.target.to_string()).await?;
+		let mut upstream = match &ctx.target {
+			TargetAddr::Domain(host, port) if host == "echo.test" => TcpStream::connect((Ipv4Addr::LOCALHOST, *port)).await?,
+			target => TcpStream::connect(target.to_string()).await?,
+		};
 		tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
 		Ok(())
 	}
@@ -189,8 +193,7 @@ async fn no_auth_tcp_connect_domain_echoes() {
 
 	let mut s = TcpStream::connect(proxy).await.unwrap();
 	negotiate_no_auth(&mut s).await;
-	// Domain target: the relay callback resolves "localhost" itself.
-	let rep = connect_request(&mut s, domain_body("127.0.0.1", echo.port())).await;
+	let rep = connect_request(&mut s, domain_body("echo.test", echo.port())).await;
 	assert_eq!(rep, 0x00, "CONNECT to domain target must succeed");
 	assert_echo_roundtrip(&mut s).await;
 }
@@ -270,7 +273,7 @@ async fn socks4_and_4a_relay_pipelined_payload_in_both_modes() {
 			frame.extend_from_slice(if domain { &[0, 0, 0, 1] } else { &[127, 0, 0, 1] });
 			frame.extend_from_slice(b"uid\0");
 			if domain {
-				frame.extend_from_slice(b"localhost\0");
+				frame.extend_from_slice(b"echo.test\0");
 			}
 			frame.extend_from_slice(b"early");
 			client.write_all(&frame).await.unwrap();

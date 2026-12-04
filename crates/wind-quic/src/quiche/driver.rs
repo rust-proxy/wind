@@ -632,7 +632,7 @@ impl BridgeDriver {
 		}
 	}
 
-	fn handle_cmd(&mut self, cmd: DriverCommand) {
+	fn handle_cmd(&mut self, qconn: &mut QuicheConnection, cmd: DriverCommand) {
 		match cmd {
 			DriverCommand::OpenBi(reply) => self.pending_opens.push_back(PendingOpen::Bi(reply)),
 			DriverCommand::OpenUni(reply) => self.pending_opens.push_back(PendingOpen::Uni(reply)),
@@ -645,9 +645,21 @@ impl BridgeDriver {
 					self.out_datagrams.pop_front();
 				}
 			}
-			// The wake itself is the work: `process_writes` re-flushes every
-			// stream's pending bytes right after `wait_for_data` returns.
-			DriverCommand::FlushInbound(_sid) => {}
+			DriverCommand::FlushInbound(sid) => {
+				self.flush_inbound(sid);
+				// process_reads only runs on packet arrival. The last packet
+				// may already be in quiche when the reader relieves
+				// backpressure.
+				if self
+					.streams
+					.get(&sid)
+					.and_then(|st| st.recv.as_ref())
+					.is_some_and(|recv| matches!(recv.phase, ReceivePhase::Open))
+					&& qconn.stream_readable(sid)
+				{
+					self.read_stream(qconn, sid);
+				}
+			}
 			DriverCommand::Session(reply) => self.pending_sessions.push_back(reply),
 			DriverCommand::Export {
 				out_len,
@@ -739,7 +751,7 @@ impl ApplicationOverQuic for BridgeDriver {
 		matches!(self.handshake, HandshakeState::Established)
 	}
 
-	async fn wait_for_data(&mut self, _qconn: &mut QuicheConnection) -> QuicResult<()> {
+	async fn wait_for_data(&mut self, qconn: &mut QuicheConnection) -> QuicResult<()> {
 		enum Ev {
 			Out((u64, Option<Bytes>, mpsc::Receiver<Bytes>)),
 			Cmd(DriverCommand),
@@ -792,7 +804,7 @@ impl ApplicationOverQuic for BridgeDriver {
 					}
 				}
 			},
-			Ev::Cmd(cmd) => self.handle_cmd(cmd),
+			Ev::Cmd(cmd) => self.handle_cmd(qconn, cmd),
 		}
 		Ok(())
 	}
@@ -948,6 +960,56 @@ impl ApplicationOverQuic for BridgeDriver {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn draining_buffered_data_resumes_quiche_without_another_packet() {
+		use std::time::Duration;
+
+		use tokio::io::AsyncReadExt;
+
+		let dir = tempfile::tempdir().unwrap();
+		let cert = rcgen::generate_simple_self_signed(vec!["quic.tech".into()]).unwrap();
+		let cert_path = dir.path().join("cert.pem");
+		let key_path = dir.path().join("key.pem");
+		std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+		std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+		let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+		config.load_cert_chain_from_pem_file(cert_path.to_str().unwrap()).unwrap();
+		config.load_priv_key_from_pem_file(key_path.to_str().unwrap()).unwrap();
+		config.verify_peer(false);
+		config.set_application_protos(&[b"test"]).unwrap();
+		config.set_initial_max_data(64);
+		config.set_initial_max_stream_data_uni(64);
+		config.set_initial_max_streams_uni(1);
+		let mut pipe = quiche::test_utils::Pipe::with_config_and_buf(&mut config).unwrap();
+		pipe.handshake().unwrap();
+		pipe.client.stream_send(2, b"tail", true).unwrap();
+		pipe.advance().unwrap();
+
+		let (mut driver, _ready) = BridgeDriver::new(true, quiche::test_utils::Pipe::client_addr(), Span::none());
+		let (tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
+		let mut reader = QuicheRecv::new(2, driver.cmd_tx_handles.clone(), rx);
+		let mut stream = StreamIo::new(Some(tx), SendPhase::Absent);
+		let recv = stream.recv.as_mut().unwrap();
+		recv.pending.push_back(Bytes::from(vec![0; MAX_PENDING_IN]));
+		recv.pending_len = MAX_PENDING_IN;
+		driver.streams.insert(2, stream);
+		driver.process_reads(&mut pipe.server).unwrap();
+		assert!(pipe.server.stream_readable(2));
+
+		reader.read_exact(&mut vec![0; MAX_PENDING_IN]).await.unwrap();
+		tokio::time::timeout(Duration::from_secs(1), driver.wait_for_data(&mut pipe.server))
+			.await
+			.expect("draining the queue must wake the driver")
+			.unwrap();
+		driver.process_writes(&mut pipe.server).unwrap();
+		let mut tail = Vec::new();
+		tokio::time::timeout(Duration::from_secs(1), reader.read_to_end(&mut tail))
+			.await
+			.expect("the tail and FIN must arrive without another packet")
+			.unwrap();
+		assert_eq!(tail, b"tail");
+	}
 
 	#[test]
 	fn a_backpressured_writer_resumes_once_below_the_cap() {

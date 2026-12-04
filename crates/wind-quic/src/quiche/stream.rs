@@ -145,7 +145,10 @@ impl AsyncRead for QuicheRecv {
 			match self.rx.poll_recv(cx) {
 				Poll::Ready(Some(Ok(b))) => {
 					self.leftover = b;
-					if was_full {
+					// The driver can hit its byte cap before filling the
+					// channel. Also wake it after draining the last queued
+					// chunk.
+					if was_full || self.rx.is_empty() {
 						let _ = self.cmd_tx.send(DriverCommand::FlushInbound(self.sid));
 					}
 				}
