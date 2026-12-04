@@ -4,13 +4,16 @@ use arc_swap::ArcSwapOption;
 use tokio::net::UdpSocket;
 use tokio_util::bytes::Bytes;
 use tracing::warn;
-use wind_core::udp::{UdpPacket, UdpStream};
+use wind_core::{
+	udp::{UdpPacket, UdpStream},
+	utils::IpBits,
+};
 
 use crate::wire::{parse_udp, udp_header};
 
 mod source;
 
-use source::{Refusal, SourceIp};
+use source::Refusal;
 
 pub async fn serve_udp(socket: std::net::UdpSocket, stream: UdpStream) -> std::io::Result<()> {
 	serve_udp_with_client(socket, stream, None).await
@@ -54,7 +57,7 @@ pub async fn serve_udp_with_client_limit(
 	// The receive task pins the IP on first observation. The reply task only
 	// gets an endpoint after a valid, unfragmented packet from that IP.
 	let reply_peer = ArcSwapOption::<SocketAddr>::empty();
-	let mut expected_ip = expected_client_ip.map(SourceIp::from);
+	let mut expected_ip = expected_client_ip.map(IpBits::from);
 
 	let mut rx_buf = vec![0u8; 65536];
 
@@ -64,7 +67,7 @@ pub async fn serve_udp_with_client_limit(
 				Ok((len, addr)) => {
 					let accepted = match source::receive(
 						&mut expected_ip,
-						SourceIp::from(addr.ip()),
+						IpBits::from(addr.ip()),
 						addr,
 						addr.port(),
 						max_packet_size,
@@ -137,7 +140,7 @@ pub async fn serve_udp_with_client_limit(
 
 #[cfg(test)]
 mod tests {
-	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+	use std::net::{Ipv4Addr, Ipv6Addr};
 
 	use wind_core::types::TargetAddr;
 
@@ -227,19 +230,6 @@ mod tests {
 		assert!(parse_udp(&[0x00, 0x00, 0x00, 0x01, 1, 2]).is_err());
 		// Domain atyp, length 5, but only one domain byte present.
 		assert!(parse_udp(&[0x00, 0x00, 0x00, 0x03, 5, b'a']).is_err());
-	}
-
-	#[test]
-	fn source_comparison_matches_only_ipv4_mapped_ipv6() {
-		let v4 = Ipv4Addr::new(192, 168, 1, 1);
-		let native = SourceIp::from(IpAddr::V4(v4));
-		let mapped = SourceIp::from(IpAddr::V6(v4.to_ipv6_mapped()));
-		assert!(native.same_host(mapped));
-		assert!(mapped.same_host(native));
-		assert!(!native.same_host(SourceIp::from(IpAddr::V6(v4.to_ipv6_compatible()))));
-		let v6 = SourceIp::from("2001:db8::1".parse::<IpAddr>().unwrap());
-		assert!(v6.same_host(v6));
-		assert!(!v6.same_host(native));
 	}
 }
 

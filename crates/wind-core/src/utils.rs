@@ -3,7 +3,10 @@ use std::{net::IpAddr, str::FromStr};
 use serde::{Deserialize, Serialize};
 
 pub mod chunks;
+mod ip_bits;
 mod private_ip;
+
+pub use ip_bits::IpBits;
 
 /// IP stack preference for address resolution.
 ///
@@ -79,9 +82,9 @@ impl FromStr for StackPrefer {
 /// an explicit `IP-CIDR,...,REJECT` rule.
 #[inline]
 pub fn is_private_ip(ip: &IpAddr) -> bool {
-	match ip {
-		IpAddr::V4(ipv4) => private_ip::v4(ipv4.to_bits()),
-		IpAddr::V6(ipv6) => private_ip::v6(ipv6.to_bits()),
+	match IpBits::from(*ip) {
+		IpBits::V4(bits) => private_ip::v4(bits),
+		IpBits::V6(bits) => private_ip::v6(bits),
 	}
 }
 
