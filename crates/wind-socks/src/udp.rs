@@ -147,6 +147,25 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn wire_header_round_trip_preserves_the_payload_boundary() {
+		let targets = [
+			TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 0),
+			TargetAddr::IPv6(Ipv6Addr::LOCALHOST, u16::MAX),
+			TargetAddr::Domain("a".repeat(255), 443),
+		];
+		for target in targets {
+			let mut bytes = udp_header(&target).unwrap();
+			let end = bytes.len();
+			assert!(parse_udp(&bytes[..end - 1]).is_err());
+			assert!(parse_udp(&bytes).unwrap().2.is_empty());
+			bytes.extend_from_slice(&[0, 0, 0, 1, 0xff]);
+			let (frag, decoded, payload) = parse_udp(&bytes).unwrap();
+			assert_eq!((frag, decoded), (0, target));
+			assert!(std::ptr::eq(payload, &bytes[end..]));
+		}
+	}
+
+	#[test]
 	fn parse_ipv4_request() {
 		let mut data = vec![0x00, 0x00, 0x00, 0x01];
 		data.extend_from_slice(&[192, 168, 1, 1]);

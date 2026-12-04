@@ -15,6 +15,8 @@ use wind_core::types::TargetAddr;
 include!(concat!(env!("OUT_DIR"), "/socks.rs"));
 use generated::*;
 
+mod udp_frame;
+
 fn invalid() -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS frame")
 }
@@ -74,22 +76,22 @@ fn target(addr: Address<'_>) -> io::Result<TargetAddr> {
 	})
 }
 
+#[rustfmt::skip]
 pub(super) fn udp_header(addr: &TargetAddr) -> io::Result<Vec<u8>> {
-	with_address(addr, |target| {
-		encode!(
-			UdpHeaderFmt,
-			UdpHeader {
-				reserved: 0,
-				frag: 0,
-				target
-			}
-		)
-	})
+	/* Keep io::Error construction in this adapter.
+	 * Origin Rust: with_address(addr, |target| encode!(UdpHeaderFmt, UdpHeader { reserved: 0, frag: 0, target }))
+	 */
+	with_address(addr, |target| udp_frame::encode(target).map_err(|_| invalid()))
 }
 
+#[rustfmt::skip]
 pub(super) fn parse_udp(bytes: &[u8]) -> io::Result<(u8, TargetAddr, &[u8])> {
-	let (used, header) = UdpHeaderFmt.parse(&bytes).map_err(|_| invalid())?;
-	Ok((header.frag, target(header.target)?, &bytes[used..]))
+	/* Vest establishes the slice bounds before borrowing the payload.
+	 * Origin Rust: let (used, header) = UdpHeaderFmt.parse(&bytes).map_err(|_| invalid())?;
+	 * Ok((header.frag, target(header.target)?, &bytes[used..]))
+	 */
+	let (header, payload) = udp_frame::split(bytes).map_err(|_| invalid())?;
+	Ok((header.frag, target(header.target)?, payload))
 }
 
 async fn append(stream: &mut TcpStream, buf: &mut Vec<u8>, len: usize) -> io::Result<()> {
