@@ -2,6 +2,7 @@ use std::{net::IpAddr, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
+pub mod chunks;
 mod private_ip;
 
 /// IP stack preference for address resolution.
