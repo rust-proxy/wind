@@ -73,6 +73,17 @@ pub(crate) open spec fn ordered<F: Fn(usize) -> Interval>(read: F, start: usize,
 		start <= i < j < end ==> decoded(read, i).1 < decoded(read, j).0
 }
 
+pub(crate) open spec fn reports_error<F: Fn(usize) -> Interval>(
+	read: F, start: usize, i: usize, error: super::RangeError<Address>,
+) -> bool {
+	let (low, high) = decoded(read, i);
+	match error {
+		super::RangeError::Inverted(a, b) => a == low && b == high && low > high,
+		super::RangeError::Overlap(a, prev) => start < i && low <= high && a == low
+			&& prev == decoded(read, (i - 1) as usize).1 && low <= prev,
+	}
+}
+
 pub(crate) open spec fn country_slice<F: Fn(usize) -> Interval>(read: F, start: usize, end: usize)
 	-> Seq<Interval>
 {

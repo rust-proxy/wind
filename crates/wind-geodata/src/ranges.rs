@@ -34,6 +34,19 @@ mod tests {
 	use super::{v4, v6};
 
 	#[test]
+	fn validation_reports_the_first_bad_interval_within_the_slice() {
+		let rows = [(90, 80), (1, 3), (4, 8), (7, 6), (5, 10)];
+		let result = v4::validate(1, rows.len(), |i| rows[i]);
+		assert!(matches!(result, Err(super::RangeError::Inverted(7, 6))));
+		assert!(v4::validate(1, 3, |i| rows[i]).is_ok());
+
+		let base = 1u128 << 96;
+		let rows = [(0, u128::MAX), (base, base + 4), (base + 3, base + 9), (2, 1)];
+		let result = v6::validate(1, rows.len(), |i| rows[i]);
+		assert!(matches!(result, Err(super::RangeError::Overlap(low, prev)) if low == base + 3 && prev == base + 4));
+	}
+
+	#[test]
 	fn ipv4_merge_coalesces_touching_ranges_and_preserves_gaps() {
 		let max = u32::MAX;
 		assert_eq!(v4::merge(vec![]), vec![]);

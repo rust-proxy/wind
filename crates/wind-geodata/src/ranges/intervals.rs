@@ -103,34 +103,48 @@ pub(crate) fn merge(mut ranges: Vec<Interval>) -> (out: Vec<Interval>)
     merged
 }
 
-pub(crate) fn validate<F: Fn(usize) -> Interval>(start: usize, end: usize, read: F)
-    -> (result: Result<(), super::RangeError<Address>>)
-    requires start <= end, readable(read, start, end),
-    ensures result.is_ok() == ordered(read, start, end),
-{
-    let mut i = start;
-    let mut prev_end = 0;
-    while i < end
-        invariant
-            start <= i <= end,
-            readable(read, start, end),
-            ordered(read, start, i),
-            start < i ==> prev_end == decoded(read, (i - 1) as usize).1,
-        decreases end - i,
-    {
-        proof { assert(call_requires(read, (i,))); }
-        let (low, high) = read(i);
-        if low > high {
-            return Err(super::RangeError::Inverted(low, high));
-        }
-        if i > start && low <= prev_end {
-            return Err(super::RangeError::Overlap(low, prev_end));
-        }
-        prev_end = high;
-        i += 1;
-    }
-    Ok(())
+} // verus!
+
+#[cfg_attr(verus_only, verus_spec(result =>
+	requires start <= end, readable(read, start, end),
+	ensures
+		result.is_ok() == ordered(read, start, end),
+		result matches Err(error) ==> exists|i: usize| start <= i < end
+			&& ordered(read, start, i) && #[trigger] reports_error(read, start, i, error),
+))]
+pub(crate) fn validate<F: Fn(usize) -> Interval>(start: usize, end: usize, read: F) -> Result<(), super::RangeError<Address>> {
+	let mut i = start;
+	let mut prev_end = 0;
+	#[cfg_attr(verus_only, verus_spec(
+		invariant
+			start <= i <= end,
+			readable(read, start, end),
+			ordered(read, start, i),
+			start < i ==> prev_end == decoded(read, (i - 1) as usize).1,
+		decreases end - i,
+	))]
+	while i < end {
+		#[cfg(verus_only)]
+		proof! { assert(call_requires(read, (i,))); }
+		let (low, high) = read(i);
+		if low > high {
+			#[cfg(verus_only)]
+			proof! { assert(reports_error(read, start, i, super::RangeError::Inverted(low, high))); }
+			return Err(super::RangeError::Inverted(low, high));
+		}
+		if i > start && low <= prev_end {
+			#[cfg(verus_only)]
+			proof! { assert(reports_error(read, start, i, super::RangeError::Overlap(low, prev_end))); }
+			return Err(super::RangeError::Overlap(low, prev_end));
+		}
+		prev_end = high;
+		i += 1;
+	}
+	Ok(())
 }
+
+#[rustfmt::skip]
+verus! {
 
 /// Binary search of exactly one checked country slice. Adjacent intervals are legal.
 pub(crate) fn contains<F: Fn(usize) -> Interval>(start: usize, end: usize, addr: Address, read: F)
