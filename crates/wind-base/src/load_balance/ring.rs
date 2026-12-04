@@ -1,8 +1,95 @@
 use vstd::prelude::*;
 
-verus! {
-
 type Node = (u64, usize);
+
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) struct Selection {
+	pub(super) proxy: usize,
+	pub(super) fallback: bool,
+	_observations: Ghost<Seq<bool>>,
+}
+
+#[cfg_attr(verus_only, verus_spec(start =>
+	requires ring.len() > 0, sorted(ring@),
+	ensures start < ring.len(), start == origin(ring@, hash),
+))]
+fn start_index(ring: &[Node], hash: u64) -> usize {
+	let mut lo: usize = 0;
+	let mut hi = ring.len();
+	#[cfg_attr(verus_only, verus_spec(
+		invariant
+			lo <= hi <= ring.len(), sorted(ring@),
+			forall|i: int| 0 <= i < lo ==> (#[trigger] ring@[i]).0 < hash,
+			forall|i: int| hi <= i < ring.len() ==> (#[trigger] ring@[i]).0 >= hash,
+		decreases hi - lo,
+	))]
+	while lo < hi {
+		let mid = lo + (hi - lo) / 2;
+		if ring[mid].0 < hash {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	#[cfg(verus_only)]
+	proof! {
+		assert(partition(ring@, hash, lo as int));
+		let cut = choose|c: int| partition(ring@, hash, c);
+		if cut < lo { assert(ring@[cut].0 < hash); }
+		if cut > lo { assert(ring@[lo as int].0 >= hash); }
+	}
+	if lo == ring.len() { 0 } else { lo }
+}
+
+#[cfg_attr(verus_only, verus_spec(choice =>
+	requires
+		ring.len() > 0, sorted(ring@),
+		forall|i: int| 0 <= i < ring.len() ==> call_requires(alive, ((#[trigger] ring@[i]).1,)),
+	ensures
+		choice.valid(ring@, origin(ring@, hash)),
+		forall|k: int| 0 <= k < choice.observations().len() ==> call_ensures(alive,
+			(owner(ring@, origin(ring@, hash), k),), #[trigger] choice.observations()[k]),
+))]
+pub(super) fn select<F: Fn(usize) -> bool>(ring: &[Node], hash: u64, alive: F) -> Selection {
+	let start = start_index(ring, hash);
+	let mut index = start;
+	let mut offset: usize = 0;
+	#[cfg(verus_only)]
+	proof_decl! { let ghost mut reads = Seq::<bool>::empty(); }
+	#[cfg_attr(verus_only, verus_spec(
+		invariant
+			start < ring.len(), start == origin(ring@, hash), offset <= ring.len(),
+			index == position(ring@.len(), start as int, offset as int),
+			reads.len() == offset,
+			forall|k: int| 0 <= k < offset ==> !(#[trigger] reads[k]),
+			forall|k: int| 0 <= k < offset ==> call_ensures(alive, (owner(ring@, start as int, k),), #[trigger] reads[k]),
+			forall|i: int| 0 <= i < ring.len() ==> call_requires(alive, ((#[trigger] ring@[i]).1,)),
+		decreases ring.len() - offset,
+	))]
+	while offset < ring.len() {
+		let proxy = ring[index].1;
+		let healthy = alive(proxy);
+		#[cfg(verus_only)]
+		proof! { reads = reads.push(healthy); }
+		if healthy {
+			return Selection {
+				proxy,
+				fallback: false,
+				_observations: verus_exec_expr!(Ghost(reads)),
+			};
+		}
+		offset += 1;
+		index = if index + 1 == ring.len() { 0 } else { index + 1 };
+	}
+	Selection {
+		proxy: ring[start].1,
+		fallback: true,
+		_observations: verus_exec_expr!(Ghost(reads)),
+	}
+}
+
+#[cfg(verus_only)]
+verus! {
 
 pub(super) closed spec fn sorted(ring: Seq<Node>) -> bool {
 	forall|i: int, j: int| 0 <= i < j < ring.len() ==> (#[trigger] ring[i]).0 <= (#[trigger] ring[j]).0
@@ -19,43 +106,16 @@ pub(super) closed spec fn origin(ring: Seq<Node>, hash: u64) -> int {
 	if cut == ring.len() { 0 } else { cut }
 }
 
-fn start_index(ring: &[Node], hash: u64) -> (start: usize)
-	requires ring.len() > 0, sorted(ring@),
-	ensures start < ring.len(), start == origin(ring@, hash),
-{
-	let mut lo: usize = 0;
-	let mut hi = ring.len();
-	while lo < hi
-		invariant
-			lo <= hi <= ring.len(), sorted(ring@),
-			forall|i: int| 0 <= i < lo ==> (#[trigger] ring@[i]).0 < hash,
-			forall|i: int| hi <= i < ring.len() ==> (#[trigger] ring@[i]).0 >= hash,
-		decreases hi - lo,
-	{
-		let mid = lo + (hi - lo) / 2;
-		if ring[mid].0 < hash { lo = mid + 1; } else { hi = mid; }
-	}
-	proof {
-		assert(partition(ring@, hash, lo as int));
-		let cut = choose|c: int| partition(ring@, hash, c);
-		if cut < lo { assert(ring@[cut].0 < hash); }
-		if cut > lo { assert(ring@[lo as int].0 >= hash); }
-	}
-	if lo == ring.len() { 0 } else { lo }
-}
-
 spec fn position(len: nat, start: int, offset: int) -> int {
 	if start + offset < len { start + offset } else { start + offset - len }
 }
 
-pub(super) closed spec fn owner(ring: Seq<Node>, start: int, offset: int) -> usize {
-	ring[position(ring.len(), start, offset)].1
+spec fn offset_of(len: nat, start: int, index: int) -> int {
+	if index >= start { index - start } else { len - start + index }
 }
 
-pub(super) struct Selection {
-	pub(super) proxy: usize,
-	pub(super) fallback: bool,
-	_observations: Ghost<Seq<bool>>,
+pub(super) closed spec fn owner(ring: Seq<Node>, start: int, offset: int) -> usize {
+	ring[position(ring.len(), start, offset)].1
 }
 
 impl Selection {
@@ -67,9 +127,18 @@ impl Selection {
 
 	pub(super) closed spec fn valid(self, ring: Seq<Node>, start: int) -> bool {
 		&&& 0 < self.observations().len() <= ring.len()
+		&&& forall|k: int| 0 <= k < self.observations().len() ==> {
+			let index = #[trigger] position(ring.len(), start, k);
+			0 <= index < ring.len() && offset_of(ring.len(), start, index) == k
+		}
 		&&& forall|k: int| 0 <= k < self.misses() ==> !(#[trigger] self.observations()[k])
 		&&& if self.fallback {
-			self.observations().len() == ring.len() && self.proxy == owner(ring, start, 0)
+			&&& self.observations().len() == ring.len()
+			&&& self.proxy == owner(ring, start, 0)
+			&&& forall|index: int| 0 <= index < ring.len() ==> {
+				let k = #[trigger] offset_of(ring.len(), start, index);
+				0 <= k < self.observations().len() && position(ring.len(), start, k) == index
+			}
 		} else {
 			self.observations().last() && self.proxy == owner(ring, start, self.misses())
 		}
@@ -78,39 +147,6 @@ impl Selection {
 	spec fn agrees(self, ring: Seq<Node>, start: int, alive: spec_fn(usize) -> bool) -> bool {
 		forall|k: int| 0 <= k < self.observations().len() ==> (#[trigger] self.observations()[k]) == alive(owner(ring, start, k))
 	}
-}
-
-pub(super) fn select<F: Fn(usize) -> bool>(ring: &[Node], hash: u64, alive: F) -> (choice: Selection)
-	requires
-		ring.len() > 0, sorted(ring@),
-		forall|i: int| 0 <= i < ring.len() ==> call_requires(alive, ((#[trigger] ring@[i]).1,)),
-	ensures
-		choice.valid(ring@, origin(ring@, hash)),
-		forall|k: int| 0 <= k < choice.observations().len() ==> call_ensures(alive,
-			(owner(ring@, origin(ring@, hash), k),), #[trigger] choice.observations()[k]),
-{
-	let start = start_index(ring, hash);
-	let mut index = start;
-	let mut offset: usize = 0;
-	let ghost mut reads = Seq::<bool>::empty();
-	while offset < ring.len()
-		invariant
-			start < ring.len(), start == origin(ring@, hash), offset <= ring.len(),
-			index == position(ring@.len(), start as int, offset as int),
-			reads.len() == offset,
-			forall|k: int| 0 <= k < offset ==> !(#[trigger] reads[k]),
-			forall|k: int| 0 <= k < offset ==> call_ensures(alive, (owner(ring@, start as int, k),), #[trigger] reads[k]),
-			forall|i: int| 0 <= i < ring.len() ==> call_requires(alive, ((#[trigger] ring@[i]).1,)),
-		decreases ring.len() - offset,
-	{
-		let proxy = ring[index].1;
-		let healthy = alive(proxy);
-		proof { reads = reads.push(healthy); }
-		if healthy { return Selection { proxy, fallback: false, _observations: Ghost(reads) }; }
-		offset += 1;
-		index = if index + 1 == ring.len() { 0 } else { index + 1 };
-	}
-	Selection { proxy: ring[start].1, fallback: true, _observations: Ghost(reads) }
 }
 
 proof fn single_failure(ring: Seq<Node>, hash: u64, before: Selection, after: Selection,

@@ -609,6 +609,22 @@ mod tests {
 	}
 
 	#[test]
+	fn consistent_hash_fallback_visits_each_ring_position_once() {
+		let ring = [(10, 2), (20, 0), (30, 3), (40, 1)];
+		for (start, &(hash, owner)) in ring.iter().enumerate() {
+			let visits = std::cell::RefCell::new(Vec::new());
+			let choice = ring::select(&ring, hash, |proxy| {
+				visits.borrow_mut().push(proxy);
+				false
+			});
+			let expected: Vec<_> = ring[start..].iter().chain(&ring[..start]).map(|node| node.1).collect();
+			assert_eq!(visits.into_inner(), expected);
+			assert!(choice.fallback);
+			assert_eq!(choice.proxy, owner);
+		}
+	}
+
+	#[test]
 	fn consistent_hash_samples_health_at_each_visited_node() {
 		let ring = [(10, 0), (20, 1), (30, 0), (40, 2)];
 		let visits = std::cell::RefCell::new(Vec::new());
