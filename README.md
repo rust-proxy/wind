@@ -24,6 +24,7 @@ Wind is organized as a layered Cargo workspace:
 | `wind-socks` | lib | HTTP/1, SOCKS4/4a, SOCKS5, and mixed inbound listeners plus SOCKS5 TCP/UDP outbound |
 | `wind-quic` | lib | Backend-agnostic QUIC traits and `quinn` / `quiche` adapters, plus an HTTP/3 server surface |
 | `wind-tuic` | lib | TUIC v5 server and client implementations with `quinn` / `quiche` providers and HTTP/3 masquerade |
+| `wind-hysteria2` | lib | Hysteria 2 outbound with HTTP/3 authentication, TCP streams and native UDP |
 | `wind-naive` | lib | Chromium Cronet-backed NaiveProxy outbound with UDP-over-TCP v2 ([details](crates/wind-naive/README.md)) |
 | `wind-acme` | lib | ACME resolvers, file-backed HTTP-01 provisioning/renewal, and self-signed certificate support |
 | `wind-test` | lib | Shared cross-crate integration tests and benchmarks |
@@ -62,6 +63,7 @@ Useful CLI flags:
 | Outbound `type` | Behavior |
 | --- | --- |
 | `tuic` | TUIC v5 client over QUIC |
+| `hysteria2` | TCP and native UDP over a shared, authenticated QUIC connection. UDP requires server support. |
 | `naive` | NaiveProxy client over HTTP/2 or QUIC via Cronet (TCP + UoT v2) |
 | `socks` | Upstream SOCKS5 proxy with optional `UDP ASSOCIATE` (`allow_udp`) |
 | `load-balance` | Proxy group with health checks (`consistent-hashing`, `round-robin`, or `sticky-sessions`) |
@@ -84,6 +86,18 @@ sni = "example.com"
 uuid = "00000000-0000-0000-0000-000000000000"
 password = "change-me"
 ```
+
+For a [Hysteria 2](https://v2.hysteria.network/docs/developers/Protocol/) server, use the following outbound. Wind verifies the certificate using system trust and uses the host in `server_addr` as the TLS server name. Set `sni` to override that name. Setting `skip_cert_verify = true` disables certificate verification.
+
+```toml
+[[outbounds]]
+type = "hysteria2"
+tag = "hy2-out"
+server_addr = "example.org:443"
+password = "replace-me"
+```
+
+Use a server that accepts standard QUIC on a single UDP port. The client uses automatic congestion control. Port hopping, obfuscation and fixed-rate Brutal are unsupported.
 
 Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 
@@ -123,8 +137,8 @@ See [`crates/wind-naive/README.md`](crates/wind-naive/README.md) for runtime opt
 
 Wind documents its runtime state transitions and formally verifies core protocol, routing, and transport logic:
 
-- **Vest binary codecs**: Cargo generates parsers and serializers at build time from Vest schemas for [TUIC v5](crates/wind-tuic/src/wire/tuic.vest), [SOCKS4/4a/5](crates/wind-socks/src/socks.vest), and [Naive UoT v2](crates/wind-naive/src/uot/wire.vest).
-- **Verus proofs**: Seven workspace crates (`wind-tuic`, `wind-geodata`, `wind-acl`, `wind-naive`, `wind-socks`, `wind-core`, `wind-base`) carry machine-checked proofs verified on both `x86_64` and `i686` Linux in CI. See [VERSU.md](VERSU.md) for the full guarantee table and local verification command.
+- **Vest binary codecs**: Cargo generates parsers and serializers at build time from Vest schemas for [Hysteria 2](crates/wind-hysteria2/src/wire.vest), [TUIC v5](crates/wind-tuic/src/wire/tuic.vest), [SOCKS4/4a/5](crates/wind-socks/src/socks.vest), and [Naive UoT v2](crates/wind-naive/src/uot/wire.vest).
+- **Verus proofs**: Eight workspace crates (`wind-hysteria2`, `wind-tuic`, `wind-geodata`, `wind-acl`, `wind-naive`, `wind-socks`, `wind-core`, `wind-base`) carry machine-checked proofs verified on both `x86_64` and `i686` Linux in CI. See [VERSU.md](VERSU.md) for the full guarantee table and local verification command.
 - **State machine index**: [STATE-MACHINES.md](STATE-MACHINES.md) maps every connection, stream, routing, and lifecycle state machine to its owner and regression tests.
 
 ## Development

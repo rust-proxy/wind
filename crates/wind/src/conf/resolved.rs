@@ -72,6 +72,10 @@ pub enum ResolvedOutbound {
 		tag: String,
 		opts: TuicOutboundOpts,
 	},
+	Hysteria2 {
+		tag: String,
+		opts: wind_hysteria2::Hysteria2Options,
+	},
 	Naive {
 		tag: String,
 		opts: NaiveOutboundOpts,
@@ -87,6 +91,7 @@ impl ResolvedOutbound {
 		match self {
 			ResolvedOutbound::Socks { tag, .. }
 			| ResolvedOutbound::Tuic { tag, .. }
+			| ResolvedOutbound::Hysteria2 { tag, .. }
 			| ResolvedOutbound::Naive { tag, .. }
 			| ResolvedOutbound::LoadBalance { tag, .. } => tag,
 		}
@@ -291,6 +296,11 @@ fn order_outbounds(resolved: &[ResolvedOutbound], tag_index: &HashMap<String, us
 
 fn resolve_outbound(oc: OutboundConfig) -> eyre::Result<ResolvedOutbound> {
 	match oc {
+		OutboundConfig::Hysteria2(h) => {
+			validate_target(&h.server_addr)?;
+			let opts = wind_hysteria2::Hysteria2Options::new(h.server_addr, h.password, h.sni, h.skip_cert_verify)?;
+			Ok(ResolvedOutbound::Hysteria2 { tag: h.tag, opts })
+		}
 		OutboundConfig::Socks(s) => {
 			validate_target(&s.server_addr)?;
 			let udp = wind_socks::udp_outbound::SocksUdpOptions {
@@ -429,6 +439,32 @@ mod tests {
 	use crate::conf::persistent::{LoadBalanceConfig, NaiveOutboundConfig, SocksInboundConfig, TuicOutboundConfig};
 
 	const UUID: &str = "c1e6dbe2-f417-4890-994c-9ee15b926597";
+
+	#[test]
+	fn hysteria2_configuration_round_trip_and_validation() {
+		let text = r#"
+[[outbounds]]
+type = "hysteria2"
+tag = "hy2"
+server_addr = "[::1]:443"
+password = "test-only"
+"#;
+		let config = toml::from_str::<PersistentConfig>(text).unwrap();
+		assert!(!format!("{config:?}").contains("test-only"));
+		let encoded = toml::to_string(&config).unwrap();
+		let config = toml::from_str::<PersistentConfig>(&encoded).unwrap();
+		let OutboundConfig::Hysteria2(h) = &config.outbounds[0] else {
+			panic!("wrong protocol")
+		};
+		assert!(!h.skip_cert_verify);
+		assert!(h.sni.is_none());
+		let cfg = ResolvedConfig::try_from(config).unwrap();
+		assert_eq!(cfg.default_tag, "hy2");
+		for input in [text.replace(":443", ":0"), text.replace("test-only", "")] {
+			assert!(ResolvedConfig::try_from(toml::from_str::<PersistentConfig>(&input).unwrap()).is_err());
+		}
+		assert!(toml::from_str::<PersistentConfig>(&format!("{text}unknown = true")).is_err());
+	}
 
 	fn socks(tag: &str) -> InboundConfig {
 		InboundConfig::Socks(SocksInboundConfig {

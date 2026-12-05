@@ -1,4 +1,4 @@
-//! An [`h3::quic`] server surface implemented over [`QuicConnection`].
+//! An [`h3::quic`] transport implemented over [`QuicConnection`].
 //!
 //! The TUIC server poses as a real HTTP/3 web server for clients that speak
 //! actual HTTP/3 instead of TUIC (see the masquerade in `wind-tuic`). Rather
@@ -7,7 +7,7 @@
 //! [`QuicConnection`], so the same HTTP/3 server runs over either the quinn or
 //! quiche backend.
 //!
-//! Only the **server** surface is implemented: accepting peer-initiated uni
+//! The server surface accepts peer-initiated uni
 //! (control / QPACK) and bidi (request) streams, and opening our own uni
 //! streams (control / QPACK). The per-stream classifier in `wind-tuic` reads
 //! each accepted stream's prefix, and feeds the ones it classified as h3 into
@@ -16,7 +16,7 @@
 //! [`PrefixedRecv`](crate::PrefixedRecv). So the adapter just pulls streams
 //! from the channels; there is no "first stream" special case. Every recv
 //! stream is a `PrefixedRecv`, so the adapter is generic over the backend's
-//! concrete stream types — no boxing or dynamic dispatch.
+//! concrete stream types. Clients accept peer streams directly.
 //!
 //! The bridge is mechanical: our streams are `AsyncRead`/`AsyncWrite`, while
 //! `h3::quic` is poll- and `Buf`-based. Recv streams read into a scratch buffer
@@ -94,9 +94,30 @@ type BidiRx<C> = mpsc::UnboundedReceiver<(
 pub fn server_connection<C: QuicConnection>(conn: C, recv_rx: RecvRx<C>, bidi_rx: BidiRx<C>) -> H3Conn<C> {
 	H3Conn {
 		opener: H3Opener::new(conn),
-		recv_rx,
-		bidi_rx,
+		incoming: Incoming::Routed { recv_rx, bidi_rx },
 	}
+}
+
+/// Build an HTTP/3 client that accepts peer control streams directly.
+pub fn client_connection<C: QuicConnection>(conn: C) -> H3Conn<C> {
+	H3Conn {
+		opener: H3Opener::new(conn),
+		incoming: Incoming::Direct {
+			uni: OpenAttempt::Idle,
+			bidi: OpenAttempt::Idle,
+		},
+	}
+}
+
+enum Incoming<C: QuicConnection> {
+	Routed {
+		recv_rx: RecvRx<C>,
+		bidi_rx: BidiRx<C>,
+	},
+	Direct {
+		uni: OpenAttempt<C::RecvStream>,
+		bidi: OpenAttempt<(C::SendStream, C::RecvStream)>,
+	},
 }
 
 fn conn_err(e: QuicError) -> ConnectionErrorIncoming {
@@ -347,11 +368,11 @@ impl<C: QuicConnection> OpenStreams<Bytes> for H3Opener<C> {
 }
 
 /// `h3::quic::Connection` over a [`QuicConnection`] handle. Accepts streams
-/// from the router's channels; opens streams directly on `conn`.
+/// directly on clients or from the router on servers. Opens local streams on
+/// `conn`.
 pub struct H3Conn<C: QuicConnection> {
 	opener: H3Opener<C>,
-	recv_rx: RecvRx<C>,
-	bidi_rx: BidiRx<C>,
+	incoming: Incoming<C>,
 }
 
 impl<C: QuicConnection> OpenStreams<Bytes> for H3Conn<C> {
@@ -383,7 +404,18 @@ impl<C: QuicConnection> Connection<Bytes> for H3Conn<C> {
 	type RecvStream = PrefixedRecv<C::RecvStream>;
 
 	fn poll_accept_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
-		match self.recv_rx.poll_recv(cx) {
+		let recv_rx = match &mut self.incoming {
+			Incoming::Routed { recv_rx, .. } => recv_rx,
+			Incoming::Direct { uni, .. } => {
+				return uni
+					.poll_with(cx, || {
+						let conn = self.opener.conn.clone();
+						Box::pin(async move { conn.accept_uni().await })
+					})
+					.map(|result| result.map(|recv| PrefixedRecv::new(Bytes::new(), recv)).map_err(conn_err));
+			}
+		};
+		match recv_rx.poll_recv(cx) {
 			Poll::Ready(Some(recv)) => Poll::Ready(Ok(recv)),
 			// Channel closed → the router (and the connection) is gone.
 			Poll::Ready(None) => Poll::Ready(Err(ConnectionErrorIncoming::Timeout)),
@@ -392,7 +424,18 @@ impl<C: QuicConnection> Connection<Bytes> for H3Conn<C> {
 	}
 
 	fn poll_accept_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
-		match self.bidi_rx.poll_recv(cx) {
+		let bidi_rx = match &mut self.incoming {
+			Incoming::Routed { bidi_rx, .. } => bidi_rx,
+			Incoming::Direct { bidi, .. } => {
+				return bidi
+					.poll_with(cx, || {
+						let conn = self.opener.conn.clone();
+						Box::pin(async move { conn.accept_bi().await })
+					})
+					.map(|result| result.map(into_bidi).map_err(conn_err));
+			}
+		};
+		match bidi_rx.poll_recv(cx) {
 			Poll::Ready(Some((send, recv))) => Poll::Ready(Ok(H3Bidi {
 				send: H3Send::new(send),
 				recv,

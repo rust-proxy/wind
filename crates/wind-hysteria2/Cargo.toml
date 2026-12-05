@@ -1,0 +1,35 @@
+[package]
+name = "wind-hysteria2"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hysteria 2 client outbound for Wind"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
+[features]
+default = ["client", "ring"]
+client = ["dep:async-trait", "dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:serde", "dep:tokio", "dep:wind-quic"]
+ring = ["wind-quic?/ring"]
+aws-lc-rs = ["wind-quic?/aws-lc-rs"]
+
+[dependencies]
+vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false, features = ["alloc"] }
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+eyre = { version = "0.6", optional = true }
+h3 = { version = "0.0.8", optional = true }
+http = { version = "1", optional = true }
+serde = { version = "1", optional = true }
+tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"], optional = true }
+wind-core = { path = "../wind-core", default-features = false }
+wind-quic = { path = "../wind-quic", default-features = false, features = ["quinn", "h3"], optional = true }
+
+[build-dependencies]
+vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6" }

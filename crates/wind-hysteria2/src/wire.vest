@@ -1,0 +1,48 @@
+!BIG_ENDIAN
+
+// The standalone scalar also accepts values above the frame field limits.
+// Keep its payload bits in wire order for the numeric conversion.
+varint_tail(@first: u8) = choose(@first) {
+    ..63 => [u8; 0],
+    64..127 => [u8; 1],
+    128..191 => [u8; 3],
+    _ => [u8; 7],
+}
+varint_prefix = { @first: u8, suffix: varint_tail(@first), }
+
+// QUIC lengths need not use the shortest representation. For fields of at
+// most 4096 bytes, the high bytes of a four- or eight-byte length are zero.
+two_byte_field(@first: u8 | 64..79) = {
+    @low: u8,
+    data: [u8; (@first - 64) * 256 + @low],
+}
+wide_field = { @length: u16 | ..4096, data: [u8; @length], }
+short_field(@length: u8) = [u8; @length]
+maximum_field = wrap(u8 = 0, [u8; 4096])
+four_byte_field = wrap(u8 = 0, wide_field)
+eight_byte_field = wrap(u32 = 0, four_byte_field)
+field = {
+    @first: u8,
+    body: choose(@first) {
+        ..63 => short_field(@first),
+        64..79 => two_byte_field(@first),
+        80 => maximum_field,
+        128 => four_byte_field,
+        192 => eight_byte_field,
+        _ => Never("field length exceeds 4096"),
+    },
+}
+
+// Wind emits the shortest QUIC encoding of TCPRequest ID 0x401.
+request_fields = { address: field, padding: field, }
+tcp_request = wrap(u16 = 0x4401, request_fields)
+tcp_response = { status: u8, message: field, padding: field, }
+session_id = u32
+udp_body = {
+    packet: u16,
+    index: u8,
+    count: u8,
+    address: field,
+    payload: Tail,
+}
+udp_message = { session: session_id, body: udp_body, }

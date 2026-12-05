@@ -1,9 +1,9 @@
 //! Wind framework [`Plugin`] for the wind binary.
 //!
-//! Assembles the configured outbounds (socks / tuic / naive / load-balance),
-//! the default router, and SOCKS5 / tunnel inbounds into a single composable
-//! [`App`] via [`wind_core::App`], matching how tuic-server / tuic-client wire
-//! their runtimes.
+//! Assembles the configured outbounds (socks / tuic / hysteria2 / naive /
+//! load-balance), the default router, and SOCKS5 / tunnel inbounds into a
+//! single composable [`App`] via [`wind_core::App`], matching how tuic-server /
+//! tuic-client wire their runtimes.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -119,6 +119,11 @@ impl Plugin<WindRouter> for WindPlugin {
 					out.start_poll().await?;
 					handlers.insert(tag.clone(), Arc::new(out));
 					info!(target: "wind_boot", "outbound '{tag}' [tuic]");
+				}
+				ResolvedOutbound::Hysteria2 { tag, opts } => {
+					let out = wind_hysteria2::Hysteria2Outbound::new(ctx.clone(), opts);
+					info!(target: "wind_boot", "outbound '{tag}' [hysteria2]");
+					handlers.insert(tag, Arc::new(out));
 				}
 				ResolvedOutbound::Naive { tag, opts } => {
 					let out = NaiveOutbound::new(opts).await?;

@@ -5963,6 +5963,7 @@ dependencies = [
  "uuid",
  "wind-base",
  "wind-core",
+ "wind-hysteria2",
  "wind-naive",
  "wind-socks",
  "wind-tuic",
@@ -6078,6 +6079,24 @@ dependencies = [
  "thiserror 2.0.21",
  "ureq 3.5.2",
  "vstd",
+]
+
+[[package]]
+name = "wind-hysteria2"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "eyre",
+ "h3",
+ "http",
+ "serde",
+ "tokio",
+ "vest",
+ "vest_lib",
+ "vstd",
+ "wind-core",
+ "wind-quic",
 ]
 
 [[package]]

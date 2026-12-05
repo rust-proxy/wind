@@ -150,11 +150,37 @@ pub enum OutboundConfig {
 	#[serde(rename = "tuic")]
 	Tuic(TuicOutboundConfig),
 
+	#[serde(rename = "hysteria2")]
+	Hysteria2(Hysteria2OutboundConfig),
+
 	#[serde(rename = "naive")]
 	Naive(NaiveOutboundConfig),
 
 	#[serde(rename = "load-balance")]
 	LoadBalance(LoadBalanceConfig),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2OutboundConfig {
+	pub tag: String,
+	pub server_addr: wind_core::types::TargetAddr,
+	pub password: String,
+	#[serde(default)]
+	pub sni: Option<String>,
+	#[serde(default)]
+	pub skip_cert_verify: bool,
+}
+
+impl std::fmt::Debug for Hysteria2OutboundConfig {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Hysteria2OutboundConfig")
+			.field("tag", &self.tag)
+			.field("server_addr", &self.server_addr)
+			.field("sni", &self.sni)
+			.field("skip_cert_verify", &self.skip_cert_verify)
+			.finish_non_exhaustive()
+	}
 }
 
 /// Load-balance proxy group: distributes connections across multiple child

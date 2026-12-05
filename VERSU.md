@@ -2,6 +2,14 @@
 
 This index links each Verus guarantee to the code that implements it and identifies the inputs supplied by the runtime. The [runtime state machine index](STATE-MACHINES.md) describes how these components interact on a live connection.
 
+## Hysteria 2
+
+| Component | Verified behavior | Scope |
+| --- | --- | --- |
+| [Hysteria 2 wire schema](crates/wind-hysteria2/src/wire.vest) and [codec entry points](crates/wind-hysteria2/src/codec.rs) | After successful TCP request encoding, parsing recovers the request and consumes exactly its bytes even with an arbitrary suffix. After successful UDP encoding, both the full parser and the session-ID-then-body parsers recover every field, including the payload, and consume exactly the datagram. | The [stream adapter](crates/wind-hysteria2/src/wire.rs) reads one bounded response before parsing it. Runtime limits are 2048 bytes for addresses and response messages, and 4096 bytes for padding. |
+| [QUIC variable-length integer decoder](crates/wind-hysteria2/src/varint.rs) | Decoding succeeds exactly when the prefix contains the full 1, 2, 4 or 8 bytes selected by the leading two bits. It returns that width and the big-endian value of the remaining bits, below 2⁶². | The TCP stream adapter uses the decoder to read exactly one field. The generated UDP parser reads the address length directly. Both accept non-minimal QUIC encodings. |
+| [UDP fragment planner](crates/wind-hysteria2/src/fragment.rs) | A nonempty payload uses the minimum number of fragments after reserving the repeated header in each datagram. The count fits in one byte. An empty payload uses one fragment if its header fits. | The sender supplies the encoded header size and datagram limit. The planner rejects payloads over 65,535 bytes and packets that would require more than 255 fragments. |
+
 ## TUIC
 
 | Component | Verified behavior | Scope |
@@ -44,7 +52,7 @@ This index links each Verus guarantee to the code that implements it and identif
 From the Wind root, use the Rust toolchain and Verus release pinned in the [verification workflow](.github/workflows/verus.yml). CI runs the following command once for each `CARGO_BUILD_TARGET`, `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu`.
 
 ```sh
-cargo verus verify --locked -p wind-tuic -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core -p wind-base --no-default-features --fwd-verus-args-to roots -- --no-cheating
+cargo verus verify --locked -p wind-tuic -p wind-hysteria2 -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core -p wind-base --no-default-features --fwd-verus-args-to roots -- --no-cheating
 ```
 
 Update the corresponding row when a production guarantee or its assumptions change. When adding a verified crate, enable `package.metadata.verus.verify` in its manifest and include it in the workflow and command above.
