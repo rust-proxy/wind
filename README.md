@@ -101,7 +101,7 @@ Building the Quiche backend requires the target's BoringSSL C/C++ toolchain, CMa
 
 ## Naive / Cronet
 
-The `naive` outbound (`crates/wind-naive`) uses Chromium Cronet through [`cronet-rs`](https://github.com/rust-proxy/cronet-rs). By default it dynamically loads `libcronet` at runtime so ordinary builds never touch the network. The first successful dynamic load pins the Cronet library for the lifetime of the process; switching libraries requires a restart.
+The `naive` outbound (`crates/wind-naive`) uses Chromium Cronet through [`libcronet`](https://crates.io/crates/libcronet/0.2.0). By default it dynamically loads `libcronet` at runtime so ordinary builds never touch the network. The first successful dynamic load pins the Cronet library for the lifetime of the process; switching libraries requires a restart.
 
 Build-time feature flags on the `wind` crate:
 

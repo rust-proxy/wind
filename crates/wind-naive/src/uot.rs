@@ -35,8 +35,9 @@
 //! We always use **non-connect** mode (`is_connect = false`) so a single tunnel
 //! can fan out to many destinations: every packet carries its own address.
 
-use std::io::{self, Read};
+use std::io;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use wind_core::types::TargetAddr;
 
 include!(concat!(env!("OUT_DIR"), "/uot.rs"));
@@ -81,6 +82,7 @@ pub fn encode_packet_into(buf: &mut Vec<u8>, destination: &TargetAddr, payload: 
 }
 
 /// Encode a single packet frame into a fresh buffer.
+#[cfg(test)]
 pub fn encode_packet(destination: &TargetAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
 	let mut buf = Vec::new();
 	encode_packet_into(&mut buf, destination, payload)?;
@@ -90,11 +92,11 @@ pub fn encode_packet(destination: &TargetAddr, payload: &[u8]) -> io::Result<Vec
 /// Read a single packet frame: returns the remote peer address and payload.
 ///
 /// A clean end-of-stream surfaces as [`io::ErrorKind::UnexpectedEof`].
-pub fn read_packet<R: Read>(r: &mut R) -> io::Result<(TargetAddr, Vec<u8>)> {
+pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(TargetAddr, Vec<u8>)> {
 	use generated::{PacketHeaderHost, PacketTag};
 
 	let mut buf = [0; generated::MAX_HEADER];
-	r.read_exact(&mut buf[..1])?;
+	r.read_exact(&mut buf[..1]).await?;
 	let (_, tag) = generated::parse_tag(&buf[..1]).map_err(|_| {
 		io::Error::new(
 			io::ErrorKind::InvalidData,
@@ -103,7 +105,7 @@ pub fn read_packet<R: Read>(r: &mut R) -> io::Result<(TargetAddr, Vec<u8>)> {
 	})?;
 	let is_domain = matches!(tag, PacketTag::Domain);
 	let start = if is_domain {
-		r.read_exact(&mut buf[1..2])?;
+		r.read_exact(&mut buf[1..2]).await?;
 		2
 	} else {
 		1
@@ -112,11 +114,11 @@ pub fn read_packet<R: Read>(r: &mut R) -> io::Result<(TargetAddr, Vec<u8>)> {
 	if is_domain {
 		// Preserve the address error before consuming the following payload
 		// length.
-		r.read_exact(&mut buf[start..end - 2])?;
+		r.read_exact(&mut buf[start..end - 2]).await?;
 		std::str::from_utf8(&buf[2..end - 4]).map_err(|_| invalid_domain())?;
-		r.read_exact(&mut buf[end - 2..end])?;
+		r.read_exact(&mut buf[end - 2..end]).await?;
 	} else {
-		r.read_exact(&mut buf[start..end])?;
+		r.read_exact(&mut buf[start..end]).await?;
 	}
 	let (_, header) = generated::parse_header(&buf[..end]).map_err(|_| invalid_header())?;
 	let addr = match header.host {
@@ -134,7 +136,7 @@ pub fn read_packet<R: Read>(r: &mut R) -> io::Result<(TargetAddr, Vec<u8>)> {
 		}
 	};
 	let mut payload = vec![0; usize::from(header.length)];
-	r.read_exact(&mut payload)?;
+	r.read_exact(&mut payload).await?;
 	generated::parse_data(header.length, &payload).map_err(|_| invalid_header())?;
 	Ok((addr, payload))
 }
@@ -155,34 +157,34 @@ mod boundary_tests;
 mod tests {
 	use super::*;
 
-	fn roundtrip(addr: TargetAddr, payload: &[u8]) {
+	async fn roundtrip(addr: TargetAddr, payload: &[u8]) {
 		let frame = encode_packet(&addr, payload).unwrap();
 		let mut cursor = io::Cursor::new(frame);
-		let (got_addr, got_payload) = read_packet(&mut cursor).unwrap();
+		let (got_addr, got_payload) = read_packet(&mut cursor).await.unwrap();
 		assert_eq!(got_addr, addr);
 		assert_eq!(got_payload, payload);
 		// The cursor must be fully consumed — no trailing bytes.
 		assert_eq!(cursor.position() as usize, cursor.get_ref().len());
 	}
 
-	#[test]
-	fn packet_roundtrip_ipv4() {
-		roundtrip(TargetAddr::IPv4("8.8.8.8".parse().unwrap(), 53), b"\x00\x01hello");
+	#[tokio::test]
+	async fn packet_roundtrip_ipv4() {
+		roundtrip(TargetAddr::IPv4("8.8.8.8".parse().unwrap(), 53), b"\x00\x01hello").await;
 	}
 
-	#[test]
-	fn packet_roundtrip_ipv6() {
-		roundtrip(TargetAddr::IPv6("2001:db8::1".parse().unwrap(), 443), b"quic");
+	#[tokio::test]
+	async fn packet_roundtrip_ipv6() {
+		roundtrip(TargetAddr::IPv6("2001:db8::1".parse().unwrap(), 443), b"quic").await;
 	}
 
-	#[test]
-	fn packet_roundtrip_domain() {
-		roundtrip(TargetAddr::Domain("dns.example.com".into(), 853), b"dot");
+	#[tokio::test]
+	async fn packet_roundtrip_domain() {
+		roundtrip(TargetAddr::Domain("dns.example.com".into(), 853), b"dot").await;
 	}
 
-	#[test]
-	fn packet_roundtrip_empty_payload() {
-		roundtrip(TargetAddr::IPv4("1.1.1.1".parse().unwrap(), 53), b"");
+	#[tokio::test]
+	async fn packet_roundtrip_empty_payload() {
+		roundtrip(TargetAddr::IPv4("1.1.1.1".parse().unwrap(), 53), b"").await;
 	}
 
 	#[test]
@@ -208,24 +210,24 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn two_packets_stream_back_to_back() {
+	#[tokio::test]
+	async fn two_packets_stream_back_to_back() {
 		let a = TargetAddr::IPv4("9.9.9.9".parse().unwrap(), 53);
 		let b = TargetAddr::Domain("example.org".into(), 80);
 		let mut stream = encode_packet(&a, b"first").unwrap();
 		encode_packet_into(&mut stream, &b, b"second").unwrap();
 
 		let mut cursor = io::Cursor::new(stream);
-		let (a1, p1) = read_packet(&mut cursor).unwrap();
-		let (b1, p2) = read_packet(&mut cursor).unwrap();
+		let (a1, p1) = read_packet(&mut cursor).await.unwrap();
+		let (b1, p2) = read_packet(&mut cursor).await.unwrap();
 		assert_eq!((a1, p1.as_slice()), (a, b"first".as_slice()));
 		assert_eq!((b1, p2.as_slice()), (b, b"second".as_slice()));
 	}
 
-	#[test]
-	fn read_packet_reports_eof() {
+	#[tokio::test]
+	async fn read_packet_reports_eof() {
 		let mut empty = io::Cursor::new(Vec::<u8>::new());
-		let err = read_packet(&mut empty).unwrap_err();
+		let err = read_packet(&mut empty).await.unwrap_err();
 		assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 	}
 

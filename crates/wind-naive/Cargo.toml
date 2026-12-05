@@ -15,22 +15,22 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 # Works on Linux, Windows, Android, and macOS with a shared library; iOS/tvOS
 # have no shared Cronet build.
 default = []
-dynamic = ["cronet-rs/dynamic"]
+dynamic = ["libcronet/dynamic"]
 # Static link mode: link libcronet.a at compile time (the default on Apple
 # targets). `dynamic` wins when both features are enabled.
-static-link = ["cronet-rs/static-link"]
-# Build-time auto-download: have `cronet-sys`'s build script fetch and
+static-link = ["libcronet/static-link"]
+# Build-time auto-download: have `libcronet-sys`'s build script fetch and
 # SHA-256-verify the matching prebuilt libcronet into OUT_DIR, so no manual
 # `libcronet` install is required.
-download = ["cronet-rs/download"]
+download = ["libcronet/download"]
 # Download only when the selected backend is static.
-download-static = ["cronet-rs/download-static"]
+download-static = ["libcronet/download-static"]
 
 [dependencies]
 vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false, features = ["alloc"] }
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 # Cronet-based networking
-cronet-rs = { git = "https://github.com/rust-proxy/cronet-rs", rev = "e3ac0dd6b35b2d2b5af34f9ea67936762114ed25", default-features = false }
+libcronet = { version = "0.2", default-features = false, features = ["tokio"] }
 
 # Wind core abstractions
 wind-core = { path = "../wind-core" }
@@ -38,7 +38,6 @@ wind-core = { path = "../wind-core" }
 # Async runtime
 async-trait = "0.1"
 tokio = { version = "1", default-features = false, features = ["net", "sync", "io-util", "rt", "macros", "time"] }
-tokio-util = { version = "0.7", features = ["io", "rt"] }
 
 # Error handling
 eyre = "0.6"
@@ -52,11 +51,9 @@ socket2 = { version = "0.6", features = ["all"] }
 windows-sys = { version = "0.61", default-features = false, features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-# The bridge regression test needs a multi-thread runtime: it has to block its
-# own thread waiting for the bridge's I/O thread while that task and the thread
-# make progress elsewhere.
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "io-util", "time"] }
 rcgen = "0.14"
 serde_json = "1"

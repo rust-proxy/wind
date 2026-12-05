@@ -2,7 +2,7 @@
 
 NaiveProxy outbound for the [Wind](https://github.com/rust-proxy/wind) proxy toolkit.
 
-Uses [cronet-rs](https://github.com/rust-proxy/cronet-rs) (Chromium Cronet C API bindings) to
+Uses [libcronet 0.2](https://crates.io/crates/libcronet/0.2.0) (Chromium Cronet C API bindings) to
 establish HTTP/2 or QUIC CONNECT tunnels with NaiveProxy padding protocol.
 
 Callers can pass a `SocketPolicy` and a TCP connect timeout to
@@ -60,7 +60,7 @@ outbounds:
     password: "pass"
     quic_enabled: true
     quic_congestion_control: "bbr"                  # default|bbr|bbrv2|cubic|reno
-    cronet_lib_path: "/usr/lib/libcronet.so.119"   # optional
+    cronet_lib_path: "/usr/lib/libcronet.so"   # optional
 ```
 
 ### Standalone Options
@@ -81,16 +81,14 @@ outbounds:
 
 ## libcronet
 
-`wind-naive` requires the **Chromium Cronet** C shared library at runtime,
-unless built with `--features download` (see [Auto-downloading
-libcronet](#auto-downloading-libcronet)).
+Dynamic builds load the SagerNet Chromium 154.0.8037.49 shared library at runtime. Supply a matching binary or enable [automatic download](#auto-downloading-libcronet). Static builds embed the matching archive.
 
 ### Quick start (Linux)
 
 | Step | Command |
 |------|---------|
-| 1. Get libcronet | Download from [naiveproxy releases](https://github.com/klzgrad/naiveproxy/releases) or build from Chromium |
-| 2. Place it | `cp libcronet.so.119 /usr/local/lib/libcronet.so` |
+| 1. Get libcronet | Download the shared library for your architecture from [cronet-binaries v154.0.8037.49](https://github.com/rust-proxy/cronet-binaries/releases/tag/v154.0.8037.49) |
+| 2. Place it | `cp libcronet-linux-amd64.so /usr/local/lib/libcronet.so` (x86-64) |
 | 3. Set path | `cronet_lib_path: "/usr/local/lib/libcronet.so"` in config, or `LD_LIBRARY_PATH` |
 
 ### Search order
@@ -116,11 +114,11 @@ Set `cronet_lib_path` to a DLL path or a directory to override them.
 [SOCKS5 :6666]
      │
      ▼
-NaiveOutbound (cronet-rs)
+NaiveOutbound (libcronet)
      │
      ├── load_library("libcronet.so")
      ├── NaiveClient::start()        ── Cronet engine init
-     ├── dial(target) + handshake()  ── HTTP/2 CONNECT + padding
+     ├── dial_async(target).await  ── HTTP/2 CONNECT + padding
      │
      ▼
 [NaiveProxy Server :443]
@@ -131,26 +129,9 @@ NaiveOutbound (cronet-rs)
 
 ### Data relay
 
-Dropping a pending TCP or UDP-over-TCP dial cancels its native CONNECT stream.
-This wakes the worker waiting for response headers and keeps the shared engine
-available for other requests.
+TCP and UDP-over-TCP use `NaiveClient::dial_async`. Cronet wakes the waiting Tokio task when a handshake, read or write completes. Canceling a pending relay drops its tunnel and cancels the corresponding Cronet stream.
 
-```
-tokio stream.read()  ── bounded queue ──▶ blocking NaiveWriteHalf
-tokio stream.write() ◀─ bounded queue ─── blocking NaiveReadHalf
-                                              │
-                                   shared Cronet stream/engine
-```
-
-Reading and writing run on separate workers: an idle blocking read cannot stall
-the next outgoing request. Each worker retains the engine until its native I/O
-half is dropped. TCP EOF closes only its own direction: local EOF drains the
-write queue and sends native `END_STREAM`, while responses continue until remote
-EOF. Remote EOF shuts down the local write half without stopping uploads.
-The relay waits for both directions on clean shutdown and propagates I/O errors.
-When the relay ends or is cancelled, a guard cancels native
-I/O, channels close, and session guards join both workers on blocking threads.
-Read buffers remain alive until Cronet reports completion or cancellation.
+TCP forwards both directions independently. Local EOF sends `END_STREAM` and the response continues until remote EOF. Remote EOF shuts down the local write half while uploads can continue.
 
 ## UDP (UDP-over-TCP v2)
 
@@ -171,8 +152,8 @@ CONNECT tunnel:
 > TCP CONNECT and will reject the magic authority.
 
 ```
-UdpStream ── frame queue ──▶ write worker ──▶ Naive/UoT server
-UdpStream ◀─ packet queue ── read worker  ◀── Naive/UoT server
+UdpStream ── encode datagram ──▶ async CONNECT write half
+UdpStream ◀─ decode datagram ─── async CONNECT read half
 ```
 
 ## Building
@@ -190,7 +171,7 @@ cargo build --no-default-features --features static-link
 
 ### Auto-downloading libcronet
 
-The `download` feature delegates to `cronet-sys`'s build script, which fetches
+The `download` feature delegates to `libcronet-sys`'s build script, which fetches
 the prebuilt library matching the target from
 [rust-proxy/cronet-binaries](https://github.com/rust-proxy/cronet-binaries/releases)
 into `OUT_DIR` and verifies its **SHA-256** against a pinned checksum. No network
@@ -229,8 +210,7 @@ with remote daemons.
 On Unix, export the same variables with the corresponding shared library path.
 These tests are explicitly ignored in ordinary test runs; when
 selected, missing dependencies or startup failures fail the test instead of
-silently skipping it. Reverse-direction half-close and cancellation remain
-covered by the bridge unit tests; this interoperability suite specifically
+silently skipping it. Reverse-direction half-close is also covered by the relay unit tests; this interoperability suite specifically
 guards responses to EOF-delimited client requests.
 
 ## License

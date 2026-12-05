@@ -4,7 +4,7 @@ use std::{
 	time::Duration,
 };
 
-use cronet_rs::socket_dialer::SocketDialer;
+use libcronet::socket_dialer::SocketDialer;
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// One physical interface a Naive engine's sockets must use.

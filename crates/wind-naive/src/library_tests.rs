@@ -5,7 +5,7 @@ use super::{CRONET_SEARCH_PATHS, load_cronet};
 #[test]
 #[ignore = "requires WIND_NAIVE_CRONET_LIB pointing to a compatible shared library"]
 fn process_library_conflicts() {
-	if cronet_rs::sys::STATIC_LINKED {
+	if libcronet::sys::STATIC_LINKED {
 		return;
 	}
 	// Each scenario needs a fresh process because the native handle lives
@@ -25,13 +25,13 @@ fn process_library_conflicts() {
 					});
 				}
 			});
-			let actual = cronet_rs::sys::loaded_library_path().unwrap();
+			let actual = libcronet::sys::loaded_library_path().unwrap();
 			assert!([active, other].iter().any(|p| p.canonicalize().unwrap() == actual));
 			return;
 		}
 		let first = (scenario == "reload").then(|| active.to_str().unwrap().to_owned());
 		load_cronet(first).unwrap();
-		let actual = cronet_rs::sys::loaded_library_path().unwrap();
+		let actual = libcronet::sys::loaded_library_path().unwrap();
 		assert_eq!(actual, active.canonicalize().unwrap());
 
 		let hard_link = Path::new("aliases").join(CRONET_SEARCH_PATHS[0]);
@@ -41,14 +41,14 @@ fn process_library_conflicts() {
 			CRONET_SEARCH_PATHS[0],
 			hard_link.to_str().unwrap(),
 		] {
-			assert!(cronet_rs::sys::conflicting_library(Path::new(alias)).is_none());
+			assert!(libcronet::sys::conflicting_library(Path::new(alias)).is_none());
 			load_cronet(Some(alias.to_owned())).unwrap();
 		}
-		assert_eq!(cronet_rs::sys::conflicting_library(&other), Some(actual));
+		assert_eq!(libcronet::sys::conflicting_library(&other), Some(actual));
 		for _ in 0..2 {
 			load_cronet(Some(other.to_str().unwrap().to_owned())).unwrap();
 		}
-		assert_eq!(cronet_rs::sys::loaded_library_path(), Some(actual));
+		assert_eq!(libcronet::sys::loaded_library_path(), Some(actual));
 		return;
 	}
 

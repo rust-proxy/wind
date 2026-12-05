@@ -1,8 +1,11 @@
 use std::{
 	io::{self, Cursor, Read},
 	net::Ipv6Addr,
+	pin::Pin,
+	task::{Context, Poll},
 };
 
+use tokio::io::{AsyncRead, ReadBuf};
 use wind_core::types::TargetAddr;
 
 use super::{encode_packet, encode_packet_into, encode_request, read_packet};
@@ -11,15 +14,16 @@ use super::{encode_packet, encode_packet_into, encode_request, read_packet};
 /// fixed-width fields.
 struct ShortReader<'a>(Cursor<&'a [u8]>);
 
-impl Read for ShortReader<'_> {
-	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		let n = buf.len().min(3);
-		self.0.read(&mut buf[..n])
+impl AsyncRead for ShortReader<'_> {
+	fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+		let n = self.0.read(buf.initialize_unfilled_to(buf.remaining().min(3)))?;
+		buf.advance(n);
+		Poll::Ready(Ok(()))
 	}
 }
 
-#[test]
-fn longest_domain_and_payload_end_exactly_before_empty_frame() -> io::Result<()> {
+#[tokio::test]
+async fn longest_domain_and_payload_end_exactly_before_empty_frame() -> io::Result<()> {
 	let host = "界".repeat(85);
 	let destination = TargetAddr::Domain(host.clone(), 0x1234);
 	let payload: Vec<_> = (0..u16::MAX).map(|i| i as u8).collect();
@@ -32,9 +36,9 @@ fn longest_domain_and_payload_end_exactly_before_empty_frame() -> io::Result<()>
 	encode_packet_into(&mut stream, &second, &[])?;
 
 	let mut reader = ShortReader(Cursor::new(&stream));
-	assert_eq!(read_packet(&mut reader)?, (destination, payload));
+	assert_eq!(read_packet(&mut reader).await?, (destination, payload));
 	assert_eq!(reader.0.position(), second_start as u64);
-	assert_eq!(read_packet(&mut reader)?, (second, Vec::new()));
+	assert_eq!(read_packet(&mut reader).await?, (second, Vec::new()));
 	assert_eq!(reader.0.position(), stream.len() as u64);
 	Ok(())
 }

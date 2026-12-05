@@ -1002,32 +1002,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
-name = "cronet-rs"
-version = "0.1.0"
-source = "git+https://github.com/rust-proxy/cronet-rs?rev=e3ac0dd6b35b2d2b5af34f9ea67936762114ed25#e3ac0dd6b35b2d2b5af34f9ea67936762114ed25"
-dependencies = [
- "cronet-sys",
- "log",
- "portable-atomic",
- "rand 0.8.8",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cronet-sys"
-version = "0.1.0"
-source = "git+https://github.com/rust-proxy/cronet-rs?rev=e3ac0dd6b35b2d2b5af34f9ea67936762114ed25#e3ac0dd6b35b2d2b5af34f9ea67936762114ed25"
-dependencies = [
- "libc",
- "libloading",
- "object 0.41.0",
- "same-file",
- "sha2",
- "ureq 2.12.1",
- "windows-sys 0.52.0",
-]
-
-[[package]]
 name = "crossbeam"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2698,6 +2672,35 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libcronet"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6a529b67a8d4791a310d3b628c74de1104bee4585cae882847129169a9c9794"
+dependencies = [
+ "libcronet-sys",
+ "log",
+ "portable-atomic",
+ "rand 0.8.8",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "libcronet-sys"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9aa341bde773b043bc0962fc4814e5d78d67185f01d664d4530030a32f896f4"
+dependencies = [
+ "libc",
+ "libloading",
+ "object 0.41.0",
+ "same-file",
+ "sha2",
+ "ureq 2.12.1",
+ "windows-sys 0.52.0",
+]
 
 [[package]]
 name = "libloading"
@@ -6083,9 +6086,9 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "bollard",
- "cronet-rs",
  "eyre",
  "futures-util",
+ "libcronet",
  "rcgen 0.14.10",
  "serde_json",
  "socket2",
