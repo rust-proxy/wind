@@ -14,6 +14,8 @@ use tokio::{
 /// Per-direction copy buffer size. 64 KiB keeps enough bytes in flight over
 /// high bandwidth-delay-product links (a QUIC tunnel to a distant peer).
 const BUFFER_SIZE: usize = 64 * 1024;
+/// Drain already-ready I/O without letting a busy stream monopolize its worker.
+const STEPS_PER_POLL: usize = 8;
 
 mod direction;
 mod half_close;
@@ -108,47 +110,50 @@ where
 	let mut reaper = HalfCloseTimer::new(half_close_timeout.is_zero());
 
 	poll_fn(|cx| {
-		let forward = a2b.poll_step(
-			&mut TokioEndpoints {
-				reader: a,
-				writer: b,
-				cx,
-			},
-			&mut last_err,
-		);
-		let progress = match forward.and_then(|forward| {
-			b2a.poll_step(
+		for _ in 0..STEPS_PER_POLL {
+			let forward = a2b.poll_step(
 				&mut TokioEndpoints {
-					reader: b,
-					writer: a,
+					reader: a,
+					writer: b,
 					cx,
 				},
 				&mut last_err,
-			)
-			.map(|backward| forward || backward)
-		}) {
-			Ok(progress) => progress,
-			Err(error) => {
-				last_err = Some(error);
+			);
+			let progress = match forward.and_then(|forward| {
+				b2a.poll_step(
+					&mut TokioEndpoints {
+						reader: b,
+						writer: a,
+						cx,
+					},
+					&mut last_err,
+				)
+				.map(|backward| forward || backward)
+			}) {
+				Ok(progress) => progress,
+				Err(error) => {
+					last_err = Some(error);
+					return Poll::Ready(());
+				}
+			};
+			if a2b.is_done() && b2a.is_done() {
 				return Poll::Ready(());
 			}
-		};
-		if a2b.is_done() && b2a.is_done() {
-			return Poll::Ready(());
-		}
 
-		// Keep the reaper active while a FIN is pending too: shutdown can
-		// encounter backpressure just like a write.
-		let mut clock = ClockPoll::new(TokioClock {
-			timeout: half_close_timeout,
-			cx,
-		});
-		if reaper.expired(&mut clock, a2b.read_ended() || b2a.read_ended(), progress) {
-			return Poll::Ready(());
+			// Keep the reaper active while a FIN is pending too: shutdown can
+			// encounter backpressure just like a write.
+			let mut clock = ClockPoll::new(TokioClock {
+				timeout: half_close_timeout,
+				cx,
+			});
+			if reaper.expired(&mut clock, a2b.read_ended() || b2a.read_ended(), progress) {
+				return Poll::Ready(());
+			}
+			if !progress {
+				return Poll::Pending;
+			}
 		}
-		if progress {
-			cx.waker().wake_by_ref();
-		}
+		cx.waker().wake_by_ref();
 		Poll::Pending
 	})
 	.await;
@@ -356,7 +361,7 @@ mod tests {
 	}
 
 	#[test]
-	fn relay_self_wakes_only_on_progress_in_either_direction() {
+	fn relay_yields_after_bounded_progress_and_sleeps_on_backpressure() {
 		use std::{
 			sync::{
 				Arc,
@@ -375,16 +380,13 @@ mod tests {
 
 		for reverse in [false, true] {
 			for (write_behavior, shutdown_behavior, wakes) in [
-				// Three writes drain five bytes, then the next read observes
-				// EOF.
-				(WriteBehavior::Partial, ShutdownBehavior::Pending, [1, 1, 1, 1, 0, 0]),
-				(WriteBehavior::Partial, ShutdownBehavior::PendingThenError, [1, 1, 1, 1, 1, 0]),
-				// The first read makes progress even though its write is
-				// pending.
-				(WriteBehavior::Pending, ShutdownBehavior::Pending, [1, 0, 0, 0, 0, 0]),
+				// Two bytes per write, twenty writes in total.
+				(WriteBehavior::Partial, ShutdownBehavior::Pending, [1, 1, 0, 0]),
+				(WriteBehavior::Partial, ShutdownBehavior::PendingThenError, [1, 1, 0, 0]),
+				(WriteBehavior::Pending, ShutdownBehavior::Pending, [0, 0, 0, 0]),
 			] {
 				let mut sender = TestStream {
-					input: b"abcde",
+					input: &[1; 40],
 					..Default::default()
 				};
 				let mut receiver = TestStream {
