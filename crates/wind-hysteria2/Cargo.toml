@@ -14,7 +14,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [features]
 default = ["client", "ring"]
-client = ["dep:async-trait", "dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:serde", "dep:tokio", "dep:wind-quic"]
+client = ["dep:async-trait", "dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:quinn-congestions", "dep:serde", "dep:tokio", "dep:wind-quic"]
 ring = ["wind-quic?/ring"]
 aws-lc-rs = ["wind-quic?/aws-lc-rs"]
 
@@ -26,6 +26,7 @@ bytes = { version = "1", optional = true }
 eyre = { version = "0.6", optional = true }
 h3 = { version = "0.0.8", optional = true }
 http = { version = "1", optional = true }
+quinn-congestions = { workspace = true, optional = true }
 serde = { version = "1", optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"], optional = true }
 wind-core = { path = "../wind-core", default-features = false }

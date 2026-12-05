@@ -170,6 +170,12 @@ pub struct Hysteria2OutboundConfig {
 	pub sni: Option<String>,
 	#[serde(default)]
 	pub skip_cert_verify: bool,
+	#[serde(default)]
+	pub upload_bytes_per_second: u64,
+	#[serde(default)]
+	pub download_bytes_per_second: u64,
+	#[serde(default)]
+	pub disable_loss_compensation: bool,
 }
 
 impl std::fmt::Debug for Hysteria2OutboundConfig {

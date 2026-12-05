@@ -298,7 +298,12 @@ fn resolve_outbound(oc: OutboundConfig) -> eyre::Result<ResolvedOutbound> {
 	match oc {
 		OutboundConfig::Hysteria2(h) => {
 			validate_target(&h.server_addr)?;
-			let opts = wind_hysteria2::Hysteria2Options::new(h.server_addr, h.password, h.sni, h.skip_cert_verify)?;
+			let opts = wind_hysteria2::Hysteria2Options::new(h.server_addr, h.password, h.sni, h.skip_cert_verify)?
+				.with_bandwidth(
+					h.upload_bytes_per_second,
+					h.download_bytes_per_second,
+					h.disable_loss_compensation,
+				);
 			Ok(ResolvedOutbound::Hysteria2 { tag: h.tag, opts })
 		}
 		OutboundConfig::Socks(s) => {

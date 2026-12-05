@@ -3746,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "quinn-congestions"
 version = "0.1.0"
-source = "git+https://github.com/proxy-rs/quinn-congestions.git#14757896e9b46883de0f17cef3d65008939f0159"
+source = "git+https://github.com/proxy-rs/quinn-congestions.git?rev=8064263877ba76dae4716d857751f3be0cc763e6#8064263877ba76dae4716d857751f3be0cc763e6"
 dependencies = [
  "quinn 0.12.0",
  "quinn-proto 0.12.0",
@@ -6090,6 +6090,7 @@ dependencies = [
  "eyre",
  "h3",
  "http",
+ "quinn-congestions",
  "serde",
  "tokio",
  "vest",

@@ -141,13 +141,13 @@ impl Reassembly {
 	}
 }
 
-fn send(conn: &QuinnConnection, session: u32, packet: u16, request: UdpPacket) -> eyre::Result<()> {
+fn send(conn: &QuinnConnection, session: u32, packet: u16, request: UdpPacket, datagram_limit: usize) -> eyre::Result<()> {
 	let address = request.target.to_string();
 	let (header, mut frame) = wire::udp_header(session, packet, &address)?;
 	let mtu = conn
 		.max_datagram_size()
 		.ok_or_else(|| eyre::eyre!("peer lacks QUIC datagrams"))?
-		.min(1200);
+		.min(datagram_limit);
 	let Some((stride, count)) = plan(request.payload.len(), header, mtu) else {
 		return Ok(());
 	};
@@ -162,7 +162,12 @@ fn send(conn: &QuinnConnection, session: u32, packet: u16, request: UdpPacket) -
 	Ok(())
 }
 
-pub(crate) async fn relay(conn: &QuinnConnection, sessions: &Sessions, mut stream: UdpStream) -> eyre::Result<()> {
+pub(crate) async fn relay(
+	conn: &QuinnConnection,
+	sessions: &Sessions,
+	mut stream: UdpStream,
+	datagram_limit: usize,
+) -> eyre::Result<()> {
 	let (session, mut incoming) = sessions.register()?;
 	let mut groups = Reassembly::default();
 	let mut packet = 0u16;
@@ -172,7 +177,7 @@ pub(crate) async fn relay(conn: &QuinnConnection, sessions: &Sessions, mut strea
 			_ = stream.tx.closed() => return Ok(()),
 			request = stream.rx.recv() => {
 				let Some(request) = request else { return Ok(()); };
-				send(conn, session.id, packet, request)?;
+				send(conn, session.id, packet, request, datagram_limit)?;
 				packet = packet.wrapping_add(1);
 			}
 			frame = incoming.recv() => {

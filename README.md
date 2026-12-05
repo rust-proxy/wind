@@ -97,7 +97,9 @@ server_addr = "example.org:443"
 password = "replace-me"
 ```
 
-Use a server that accepts standard QUIC on a single UDP port. The client uses automatic congestion control. Port hopping, obfuscation and fixed-rate Brutal are unsupported.
+Use a server that accepts standard QUIC on a single UDP port. Port hopping and obfuscation are unsupported.
+
+Set `upload_bytes_per_second` and `download_bytes_per_second` independently. Both default to `0` for automatic congestion control. A positive upload enables Brutal unless the server requests automatic mode. A nonzero server receive limit caps the upload rate. Wind advertises the download rate to the server. Set `disable_loss_compensation = true` to keep the client’s Brutal sending rate fixed even when packets are lost.
 
 Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 

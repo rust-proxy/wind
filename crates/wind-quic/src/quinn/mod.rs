@@ -100,6 +100,14 @@ impl QuinnConnection {
 		Self { conn, _endpoint: None }
 	}
 
+	/// Wrap a client connection and retain its dialing endpoint.
+	pub fn with_endpoint(conn: quinn::Connection, endpoint: Endpoint) -> Self {
+		Self {
+			conn,
+			_endpoint: Some(Arc::new(endpoint)),
+		}
+	}
+
 	/// The underlying quinn connection.
 	pub fn inner(&self) -> &quinn::Connection {
 		&self.conn
@@ -313,13 +321,28 @@ impl QuinnClient {
 		transport: &TransportConfig,
 		bind_addr: SocketAddr,
 	) -> Result<Self, QuicError> {
+		Self::new_bound_with_controller(tls_cfg, transport, bind_addr, None).await
+	}
+
+	/// Bind a client with an optional per-connection congestion controller
+	/// factory.
+	pub async fn new_bound_with_controller(
+		tls_cfg: &ClientTlsConfig,
+		transport: &TransportConfig,
+		bind_addr: SocketAddr,
+		controller: Option<Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>>,
+	) -> Result<Self, QuicError> {
 		tls::ensure_provider();
 		let crypto = tls::client_crypto(tls_cfg)?;
 		let mut client_config = ClientConfig::new(Arc::new(
 			quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
 				.map_err(|e| QuicError::Tls(format!("quinn client config: {e}")))?,
 		));
-		client_config.transport_config(Arc::new(build_transport(transport)?));
+		let mut transport = build_transport(transport)?;
+		if let Some(factory) = controller {
+			transport.congestion_controller_factory(factory);
+		}
+		client_config.transport_config(Arc::new(transport));
 
 		let socket =
 			std::net::UdpSocket::bind(bind_addr).map_err(|e| QuicError::Endpoint(format!("bind client {bind_addr}: {e}")))?;
@@ -359,10 +382,7 @@ impl QuinnClient {
 	/// Connect to `peer` and wait for the handshake to complete.
 	pub async fn connect(&self, peer: SocketAddr) -> Result<QuinnConnection, QuicError> {
 		let conn = self.connecting(peer)?.await?;
-		Ok(QuinnConnection {
-			conn,
-			_endpoint: Some(Arc::new(self.endpoint.clone())),
-		})
+		Ok(QuinnConnection::with_endpoint(conn, self.endpoint.clone()))
 	}
 
 	/// The underlying quinn endpoint.
