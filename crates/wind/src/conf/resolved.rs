@@ -28,9 +28,7 @@ use wind_base::load_balance::LoadBalanceStrategy;
 use wind_core::{QuicCongestionControl, parse_congestion_control};
 use wind_naive::NaiveOutboundOpts;
 use wind_socks::inbound::{AuthMode, InboundMode, SocksInboundOpt};
-use wind_tuic::quinn::{
-	CongestionControl as TuicCongestionControl, UdpRelayMode as TuicUdpRelayMode, outbound::TuicOutboundOpts,
-};
+use wind_tuic::quinn::{UdpRelayMode as TuicUdpRelayMode, outbound::TuicOutboundOpts};
 
 use crate::conf::persistent::{AuthConfig, InboundConfig, OutboundConfig, PersistentConfig};
 
@@ -353,7 +351,7 @@ fn resolve_outbound(oc: OutboundConfig) -> eyre::Result<ResolvedOutbound> {
 					// Transport/TLS tuning is opt-in; `None` keeps quinn's
 					// defaults and the built-in TLS config.
 					client_config: None,
-					congestion_control: TuicCongestionControl::Bbr,
+					congestion_control: t.congestion_control,
 					max_concurrent_bi_streams: None,
 					max_concurrent_uni_streams: None,
 					send_window: None,
@@ -491,6 +489,7 @@ password = "test-only"
 			uuid: UUID.parse().unwrap(),
 			password: "test_passwd".into(),
 			zero_rtt_handshake: false,
+			congestion_control: Default::default(),
 			heartbeat_secs: 10,
 			gc_interval_secs: 20,
 			gc_lifetime_secs: 20,
@@ -623,6 +622,24 @@ outbounds:
 		assert_eq!(opts.peer_addr, "127.0.0.1:9443".parse::<SocketAddr>().unwrap());
 		assert_eq!(opts.heartbeat, Duration::from_secs(10));
 		assert_eq!(opts.auth.0.to_string(), UUID);
+	}
+
+	#[test]
+	fn resolves_tuic_vivace_latency() {
+		let outbound: OutboundConfig = toml::from_str(&format!(
+			r#"type = "tuic"
+tag = "tuic-out"
+server_addr = "127.0.0.1:9443"
+uuid = "{UUID}"
+password = "test"
+congestion_control = "vivace-latency""#
+		))
+		.unwrap();
+		let spec = resolve(config(vec![], vec![outbound])).unwrap();
+		let ResolvedOutbound::Tuic { opts, .. } = &spec.outbounds[0] else {
+			panic!("expected TUIC outbound");
+		};
+		assert_eq!(opts.congestion_control, wind_tuic::quinn::CongestionControl::VivaceLatency);
 	}
 
 	#[test]

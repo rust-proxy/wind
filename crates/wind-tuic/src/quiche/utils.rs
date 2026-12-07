@@ -32,7 +32,7 @@ impl CongestionControl {
 	/// matching the same mapping as the inbound's \`quiche_cc()\`.
 	pub fn effective_from_str(s: &str) -> &'static str {
 		match s.to_ascii_lowercase().as_str() {
-			"bbr" | "bbr3" => Self::Bbr,
+			"bbr" | "bbr3" | "vivace-loss" | "vivace-latency" => Self::Bbr,
 			"reno" | "newreno" | "new_reno" => Self::Reno,
 			_ => Self::Cubic,
 		}
@@ -57,6 +57,10 @@ impl From<crate::quinn::CongestionControl> for CongestionControl {
 			Quinn::Bbr => Self::Bbr,
 			Quinn::Bbr3 => {
 				tracing::warn!(effective = Self::Bbr.effective_name(), "quiche does not support BBRv3");
+				Self::Bbr
+			}
+			Quinn::VivaceLoss | Quinn::VivaceLatency => {
+				tracing::warn!(requested = %cc, effective = Self::Bbr.effective_name(), "quiche does not support Vivace");
 				Self::Bbr
 			}
 		}

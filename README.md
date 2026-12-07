@@ -82,6 +82,7 @@ listen_addr = "127.0.0.1:1080"
 type = "tuic"
 tag = "tuic-out"
 server_addr = "example.com:443"
+congestion_control = "bbr" # Quinn also accepts bbr3, cubic, newreno, vivace-loss and vivace-latency.
 sni = "example.com"
 uuid = "00000000-0000-0000-0000-000000000000"
 password = "change-me"

@@ -6,6 +6,7 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use wind_tuic::quinn::CongestionControl;
 
 /// Root configuration for Wind.
 ///
@@ -63,6 +64,7 @@ impl Default for PersistentConfig {
 				uuid: "c1e6dbe2-f417-4890-994c-9ee15b926597".parse().unwrap(),
 				password: "test_passwd".into(),
 				zero_rtt_handshake: false,
+				congestion_control: CongestionControl::default(),
 				heartbeat_secs: 10,
 				gc_interval_secs: 20,
 				gc_lifetime_secs: 20,
@@ -262,6 +264,10 @@ pub struct TuicOutboundConfig {
 
 	#[serde(default)]
 	pub zero_rtt_handshake: bool,
+
+	/// Quinn sender congestion controller; defaults to BBR.
+	#[serde(default)]
+	pub congestion_control: CongestionControl,
 
 	#[serde(default = "default_10")]
 	pub heartbeat_secs: u64,

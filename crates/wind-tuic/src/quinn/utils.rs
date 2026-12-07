@@ -20,6 +20,12 @@ pub enum CongestionControl {
 	#[default]
 	Bbr,
 	Bbr3,
+	/// PCC Vivace with the loss-based utility function.
+	#[serde(rename = "vivace-loss")]
+	VivaceLoss,
+	/// PCC Vivace with the latency-sensitive utility function.
+	#[serde(rename = "vivace-latency")]
+	VivaceLatency,
 	Cubic,
 	NewReno,
 }
@@ -30,6 +36,8 @@ impl CongestionControl {
 		match self {
 			Self::Bbr => "bbr",
 			Self::Bbr3 => "bbr3",
+			Self::VivaceLoss => "vivace-loss",
+			Self::VivaceLatency => "vivace-latency",
 			Self::Cubic => "cubic",
 			Self::NewReno => "new_reno",
 		}
@@ -60,6 +68,10 @@ impl FromStr for CongestionControl {
 			Ok(Self::Bbr)
 		} else if s.eq_ignore_ascii_case("bbr3") {
 			Ok(Self::Bbr3)
+		} else if s.eq_ignore_ascii_case("vivace-loss") {
+			Ok(Self::VivaceLoss)
+		} else if s.eq_ignore_ascii_case("vivace-latency") {
+			Ok(Self::VivaceLatency)
 		} else {
 			Err("invalid congestion control")
 		}
@@ -73,6 +85,8 @@ pub fn congestion_controller_factory(
 	match cc {
 		CongestionControl::Bbr => Arc::new(quinn_congestions::bbr::BbrConfig::default()),
 		CongestionControl::Bbr3 => Arc::new(quinn::congestion::Bbr3Config::default()),
+		CongestionControl::VivaceLoss => Arc::new(quinn_congestions::vivace::VivaceConfig::Loss),
+		CongestionControl::VivaceLatency => Arc::new(quinn_congestions::vivace::VivaceConfig::Latency),
 		CongestionControl::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
 		CongestionControl::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
 	}

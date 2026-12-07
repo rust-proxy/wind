@@ -123,6 +123,7 @@ pub struct TuicInboundOpts {
 	/// Initial congestion window, in bytes. A larger value lets short-lived
 	/// connections (e.g. one TCP-over-QUIC stream per browser request) ramp out
 	/// of slow-start faster instead of trickling the first few round trips.
+	/// Vivace derives its own initial window from the path MTU.
 	pub initial_window: u64,
 
 	/// NewReno loss-reduction factor (β). Only applies to the `newreno`
@@ -306,6 +307,9 @@ impl TuicInbound {
 				let mut cfg = quinn::congestion::Bbr3Config::default();
 				cfg.initial_window(iw);
 				Arc::new(cfg)
+			}
+			cc @ (CongestionControl::VivaceLoss | CongestionControl::VivaceLatency) => {
+				super::utils::congestion_controller_factory(cc)
 			}
 			CongestionControl::Cubic => {
 				let mut cfg = quinn::congestion::CubicConfig::default();
@@ -567,6 +571,37 @@ mod tests {
 				.into_any()
 				.is::<quinn_congestions::bbr::Bbr>()
 		);
+	}
+
+	#[test]
+	fn vivace_modes_build_on_both_endpoints() {
+		use quinn_congestions::vivace::Vivace;
+
+		for (name, cc) in [
+			("vivace-loss", CongestionControl::VivaceLoss),
+			("vivace-latency", CongestionControl::VivaceLatency),
+		] {
+			assert_eq!(name.parse(), Ok(cc));
+			assert_eq!(cc.effective_name(), name);
+			let inbound = TuicInbound::new(
+				Arc::new(AppContext::default()),
+				TuicInboundOpts {
+					congestion_control: cc,
+					..Default::default()
+				},
+			);
+			for factory in [
+				inbound.congestion_controller_factory(),
+				super::super::utils::congestion_controller_factory(cc),
+			] {
+				assert!(factory.build(std::time::Instant::now(), 1350).into_any().is::<Vivace>());
+			}
+			#[cfg(feature = "quiche")]
+			assert_eq!(
+				crate::quiche::CongestionControl::from(cc).effective_name(),
+				crate::quiche::CongestionControl::effective_from_str(name)
+			);
+		}
 	}
 
 	/// The server TLS config is built through `rustls`'s implicit
