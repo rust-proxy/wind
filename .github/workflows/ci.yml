@@ -28,6 +28,7 @@ jobs:
     with:
       rust-toolchain: "stable"
       packages: "wind"
+      build-release: ${{ github.event_name != 'push' || github.ref_type == 'tag' }}
       target-config-file: ".github/target.toml"
       # The reusable workflow exports this as the `RUSTFLAGS` env var, which
       # overrides `.cargo/config.toml [build] rustflags`; mirror the committed
@@ -49,7 +50,7 @@ jobs:
 
   release:
     name: Release
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: [build]
     uses: rust-proxy/workflows/.github/workflows/release-publish.yml@main
     with:
@@ -58,6 +59,7 @@ jobs:
 
   docker:
     name: Docker
+    if: github.event_name != 'push' || github.ref_type == 'tag'
     needs: [build]
     uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@main
     with:
