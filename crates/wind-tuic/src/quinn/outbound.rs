@@ -56,6 +56,10 @@ pub type SocketWrapper =
 ///
 /// Lets a consumer interpose on packet protection, for example to defer
 /// 1-RTT encryption to the thread that sends the datagrams.
+/// The wrapper must delegate TLS handshakes to the supplied config so that
+/// initial connections and reconnects preserve its key exchange preferences,
+/// including offering X25519MLKEM768 first when post-quantum preference is
+/// enabled.
 pub type CryptoWrapper =
 	Arc<dyn Fn(Arc<dyn quinn::crypto::ClientConfig>) -> Arc<dyn quinn::crypto::ClientConfig> + Send + Sync + 'static>;
 
