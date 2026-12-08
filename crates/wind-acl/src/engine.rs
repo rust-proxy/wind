@@ -116,6 +116,10 @@ impl AclEngine {
 		}
 	}
 
+	pub fn geodata(&self) -> Option<Arc<GeoData>> {
+		self.geodata.clone()
+	}
+
 	async fn guarded_target(&self, ctx: &FlowContext) -> eyre::Result<(TargetAddr, Option<String>)> {
 		if !self.guards.enabled() {
 			return Ok((ctx.target.clone(), None));
@@ -136,7 +140,7 @@ impl AclEngine {
 		Ok((resolved.into(), None))
 	}
 
-	async fn do_route(&self, ctx: &FlowContext) -> eyre::Result<(RouteAction, TargetAddr)> {
+	async fn do_route(&self, ctx: &FlowContext, domain: Option<&str>) -> eyre::Result<(RouteAction, TargetAddr)> {
 		// Resolve and check once; rules still see the original domain, while
 		// the outbound receives only the exact address that passed the guards.
 		let (target, rejected) = self.guarded_target(ctx).await?;
@@ -150,6 +154,7 @@ impl AclEngine {
 		// `IN-USER` rules now see real values instead of `None`.
 		let mut match_ctx = MatchContext::default();
 		ctx.apply_to_match_context(&mut match_ctx);
+		match_ctx.domain = domain.or(match_ctx.domain);
 
 		// Bind the geodata lookup closures to locals so their borrows of
 		// `self.geodata` outlive the `MatchContext` that references them.
@@ -173,7 +178,11 @@ impl Router for AclEngine {
 
 	fn route_with_target(&self, ctx: &FlowContext) -> impl Future<Output = eyre::Result<(RouteAction, TargetAddr)>> + Send {
 		let span = tracing::debug_span!("acl_route", target = %ctx.target, proto = if ctx.is_tcp() { "tcp" } else { "udp" });
-		async move { self.do_route(ctx).instrument(span).await }
+		async move { self.do_route(ctx, None).instrument(span).await }
+	}
+
+	async fn route_with_sniffed_domain(&self, ctx: &FlowContext, domain: &str) -> eyre::Result<(RouteAction, TargetAddr)> {
+		self.do_route(ctx, Some(domain)).await
 	}
 
 	async fn prepare_udp_target(&self, ctx: &FlowContext) -> eyre::Result<TargetAddr> {

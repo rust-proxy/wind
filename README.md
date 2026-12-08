@@ -15,6 +15,7 @@ Wind is organized as a layered Cargo workspace:
 | Crate | Kind | Responsibility |
 | --- | --- | --- |
 | `wind` | bin / lib | CLI entry point, configuration parsing and resolution, logging, and plugin wiring |
+| `wind-sniff` | lib | TCP ClientHello inspection, SNI selection policy, and buffered replay |
 | `wind-core` | lib | Core `App`, `Dispatcher`, `FlowContext`, inbound/outbound traits, TCP/UDP relay, hooks, and graceful shutdown |
 | `wind-base` | lib | Reusable primitives: direct, lazy, load-balanced, loopback, resolved outbounds, and TCP/UDP tunnel inbounds |
 | `wind-rule` | lib | Leaf crate for routing rule types, parsing, and matching (no internal Wind dependencies) |
@@ -102,6 +103,8 @@ password = "replace-me"
 Use a server that accepts standard QUIC on a single UDP port. Port hopping and obfuscation are unsupported.
 
 Set `upload_bytes_per_second` and `download_bytes_per_second` independently. Both default to `0` for automatic congestion control. A positive upload enables Brutal unless the server requests automatic mode. A nonzero server receive limit caps the upload rate. Wind advertises the download rate to the server. Set `disable_loss_compensation = true` to keep the client’s Brutal sending rate fixed even when packets are lost.
+
+Configure [TLS ClientHello inspection](docs/tls-sniffer.md) to use the inner server name for routing or destination overrides.
 
 Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 

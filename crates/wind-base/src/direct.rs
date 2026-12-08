@@ -481,7 +481,7 @@ mod tests {
 		let v4: SocketAddr = "192.0.2.1:53".parse().unwrap();
 		// Dual-stack v6 socket: must become IPv4-mapped v6, else EAFNOSUPPORT.
 		let mapped = map_target_for_socket(v4, true);
-		assert_eq!(mapped, "[::ffff:192.0.2.1]:53".parse().unwrap());
+		assert_eq!(mapped, "[::ffff:192.0.2.1]:53".parse::<SocketAddr>().unwrap());
 		assert!(mapped.is_ipv6());
 		// IPv4-only socket: sent unchanged.
 		assert_eq!(map_target_for_socket(v4, false), v4);
@@ -498,7 +498,7 @@ mod tests {
 	#[test]
 	fn unmap_restores_v4_from_mapped_v6() {
 		let mapped: SocketAddr = "[::ffff:192.0.2.1]:53".parse().unwrap();
-		assert_eq!(unmap_source(mapped), "192.0.2.1:53".parse().unwrap());
+		assert_eq!(unmap_source(mapped), "192.0.2.1:53".parse::<SocketAddr>().unwrap());
 	}
 
 	#[test]

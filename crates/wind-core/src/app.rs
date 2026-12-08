@@ -49,6 +49,7 @@ pub struct App<R: Router> {
 	ctx: Arc<AppContext>,
 	outbounds: HashMap<String, Arc<dyn Outbound>>,
 	router: Option<R>,
+	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 	tuic_auth: Option<Arc<dyn TuicAuthenticator>>,
 	userpass_auth: Option<Arc<dyn UserPassAuthenticator>>,
 	conn_hooks: Vec<Arc<dyn ConnectionHooks>>,
@@ -78,6 +79,7 @@ impl<R: Router> App<R> {
 			ctx: Arc::new(AppContext::default()),
 			outbounds: HashMap::new(),
 			router: None,
+			sniffer: None,
 			tuic_auth: None,
 			userpass_auth: None,
 			conn_hooks: Vec::new(),
@@ -104,6 +106,11 @@ impl<R: Router> App<R> {
 
 	pub fn add_outbound(mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> Self {
 		self.outbounds.insert(name.into(), handler);
+		self
+	}
+
+	pub fn set_tls_sniffer(mut self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) -> Self {
+		self.sniffer = sniffer;
 		self
 	}
 
@@ -227,6 +234,7 @@ impl<R: Router> App<R> {
 			ctx,
 			outbounds,
 			router,
+			sniffer,
 			tuic_auth,
 			userpass_auth,
 			conn_hooks,
@@ -265,7 +273,7 @@ impl<R: Router> App<R> {
 			sample_interval: sample_interval.unwrap_or(flush_interval),
 		};
 
-		let mut dispatcher = Dispatcher::new(router).context(ctx.clone());
+		let mut dispatcher = Dispatcher::new(router).context(ctx.clone()).with_tls_sniffer(sniffer);
 		for (name, handler) in &outbounds {
 			dispatcher.add_handler(name.clone(), handler.clone());
 		}

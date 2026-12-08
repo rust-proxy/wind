@@ -34,6 +34,7 @@ use crate::conf::persistent::{AuthConfig, InboundConfig, OutboundConfig, Persist
 
 /// A fully-resolved configuration ready to be assembled by the plugin.
 pub struct ResolvedConfig {
+	pub sniffer: Option<Arc<wind_core::sniff::TlsSniffer>>,
 	pub inbounds: Vec<ResolvedInbound>,
 
 	/// Outbounds in dependency order: every load-balance child appears before
@@ -133,6 +134,7 @@ impl TryFrom<PersistentConfig> for ResolvedConfig {
 		}
 
 		Ok(Self {
+			sniffer: p.sniffer.build()?,
 			inbounds,
 			outbounds,
 			default_tag,
@@ -530,7 +532,11 @@ password = "test-only"
 	}
 
 	fn config(inbounds: Vec<InboundConfig>, outbounds: Vec<OutboundConfig>) -> PersistentConfig {
-		PersistentConfig { inbounds, outbounds }
+		PersistentConfig {
+			sniffer: Default::default(),
+			inbounds,
+			outbounds,
+		}
 	}
 
 	fn resolve(p: PersistentConfig) -> eyre::Result<ResolvedConfig> {

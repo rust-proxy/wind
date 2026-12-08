@@ -28,6 +28,7 @@ pub use signal::shutdown_signal;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub mod quic;
+pub use wind_sniff as sniff;
 pub mod tcp;
 pub mod udp;
 pub mod utils;

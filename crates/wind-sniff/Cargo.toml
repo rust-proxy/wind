@@ -1,0 +1,22 @@
+[package]
+name = "wind-sniff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TLS ClientHello inspection and policy for proxied TCP streams"
+
+[dependencies]
+bytes = "1"
+eyre = "0.6"
+humantime-serde = "1"
+ipnet = "2"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "time"] }
+wind-rule = { path = "../wind-rule" }
+wind-geodata = { path = "../wind-geodata" }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }

@@ -6041,6 +6041,7 @@ dependencies = [
  "quinn 0.12.0",
  "quinn-udp 0.6.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "rand 0.10.4",
+ "rustls",
  "serde",
  "serde_json",
  "socket2",
@@ -6051,6 +6052,7 @@ dependencies = [
  "vstd",
  "wind-acl",
  "wind-rule",
+ "wind-sniff",
 ]
 
 [[package]]
@@ -6164,6 +6166,22 @@ version = "0.2.0"
 dependencies = [
  "ipnet",
  "regex",
+]
+
+[[package]]
+name = "wind-sniff"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "eyre",
+ "humantime-serde",
+ "ipnet",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wind-geodata",
+ "wind-rule",
 ]
 
 [[package]]

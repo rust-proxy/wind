@@ -40,6 +40,8 @@ use wind_tuic::quinn::CongestionControl;
 #[serde(deny_unknown_fields)]
 pub struct PersistentConfig {
 	#[serde(default)]
+	pub sniffer: wind_core::sniff::TlsSnifferConfig,
+	#[serde(default)]
 	pub inbounds: Vec<InboundConfig>,
 
 	#[serde(default)]
@@ -49,6 +51,7 @@ pub struct PersistentConfig {
 impl Default for PersistentConfig {
 	fn default() -> Self {
 		Self {
+			sniffer: Default::default(),
 			inbounds: vec![InboundConfig::Socks(SocksInboundConfig {
 				outbound: None,
 				tag: "socks-in".into(),

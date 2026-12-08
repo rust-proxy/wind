@@ -18,6 +18,7 @@
 use std::{collections::HashMap, future::Future, sync::Arc};
 
 use tracing::Instrument;
+use wind_sniff::{Destination, SniffOutcome};
 
 use crate::{
 	AppContext, InboundCallback, flow::FlowContext, outbound::Outbound, tcp::AbstractTcpStream, types::TargetAddr,
@@ -58,6 +59,17 @@ pub trait Router: Send + Sync + 'static {
 		async move { Ok((self.route(ctx).await?, ctx.target.clone())) }
 	}
 
+	/// Classify TCP using a sniffed domain for domain rules. Guards and IP
+	/// rules still receive the actual destination. Routers without domain
+	/// rules inherit their normal forwarding and address-pinning behavior.
+	fn route_with_sniffed_domain(
+		&self,
+		ctx: &FlowContext,
+		_domain: &str,
+	) -> impl Future<Output = eyre::Result<(RouteAction, TargetAddr)>> + Send {
+		self.route_with_target(ctx)
+	}
+
 	/// Validate and prepare a later packet's target in an existing UDP session.
 	///
 	/// The outbound remains the one selected for the first packet. An error
@@ -84,6 +96,7 @@ pub struct Dispatcher<R: Router> {
 	router: Arc<R>,
 	handlers: Arc<HashMap<String, Arc<dyn Outbound>>>,
 	fixed_outbound: Option<String>,
+	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 	/// Owner of the dispatcher's internal tasks. Without one, dispatcher-local
 	/// helper tasks are detached (see [`Dispatcher::context`]).
 	context: Arc<AppContext>,
@@ -96,8 +109,14 @@ impl<R: Router> Dispatcher<R> {
 			router: Arc::new(router),
 			handlers: Arc::new(HashMap::new()),
 			fixed_outbound: None,
+			sniffer: None,
 			context: Arc::new(AppContext::default()),
 		}
+	}
+
+	pub fn with_tls_sniffer(mut self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) -> Self {
+		self.sniffer = sniffer;
+		self
 	}
 
 	/// Attach the application context that owns this dispatcher's internal
@@ -156,6 +175,7 @@ impl<R: Router> Clone for Dispatcher<R> {
 			router: self.router.clone(),
 			handlers: self.handlers.clone(),
 			fixed_outbound: self.fixed_outbound.clone(),
+			sniffer: self.sniffer.clone(),
 			context: self.context.clone(),
 		}
 	}
@@ -182,8 +202,34 @@ impl<R: Router> InboundCallback for Dispatcher<R> {
 }
 
 impl<R: Router> Dispatcher<R> {
-	async fn dispatch_tcp(&self, ctx: FlowContext, stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
-		let (action, target) = self.route(&ctx).await?;
+	async fn dispatch_tcp(&self, mut ctx: FlowContext, stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
+		let (destination, port) = match &ctx.target {
+			TargetAddr::IPv4(ip, port) => (Destination::Ip((*ip).into()), *port),
+			TargetAddr::IPv6(ip, port) => (Destination::Ip((*ip).into()), *port),
+			TargetAddr::Domain(name, port) => (Destination::Domain(name), *port),
+		};
+		let mut sniffed_domain = None;
+		let stream: Box<dyn AbstractTcpStream> = if let Some(sniffer) = &self.sniffer
+			&& (self.fixed_outbound.is_none() || sniffer.overrides_destination())
+			&& sniffer.should_inspect(&ctx.inbound_tag, ctx.source.map(|s| s.ip()), destination, port)
+		{
+			let (outcome, stream) = tokio::select! {
+				_ = self.context.token.cancelled() => return Ok(()),
+				result = sniffer.inspect(stream) => result,
+			};
+			match outcome {
+				SniffOutcome::PassThrough => {}
+				SniffOutcome::OverrideDestination(domain) => ctx.target = TargetAddr::Domain(domain, port),
+				SniffOutcome::RouteByDomain(domain) => sniffed_domain = Some(domain),
+			}
+			Box::new(stream)
+		} else {
+			Box::new(stream)
+		};
+		let (action, target) = match sniffed_domain {
+			Some(domain) => self.router.route_with_sniffed_domain(&ctx, &domain).await?,
+			None => self.route(&ctx).await?,
+		};
 
 		match action {
 			RouteAction::Reject(reason) => {
@@ -197,7 +243,7 @@ impl<R: Router> Dispatcher<R> {
 					.resolve_handler(&name)
 					.ok_or_else(|| eyre::eyre!("no outbound handler registered for '{}' (and no 'default')", name))?;
 
-				handler.handle_tcp(ctx.with_target(target), Box::new(stream)).await
+				handler.handle_tcp(ctx.with_target(target), stream).await
 			}
 		}
 	}

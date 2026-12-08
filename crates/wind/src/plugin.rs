@@ -77,6 +77,7 @@ impl WindPlugin {
 impl Plugin<WindRouter> for WindPlugin {
 	async fn build(self, mut app: App<WindRouter>) -> eyre::Result<App<WindRouter>> {
 		let ctx = app.context().clone();
+		app = app.set_tls_sniffer(self.cfg.sniffer.clone());
 
 		let mut handlers: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
 		let (socks, other): (Vec<_>, Vec<_>) = self
@@ -101,8 +102,9 @@ impl Plugin<WindRouter> for WindPlugin {
 					token: ctx.token.child_token(),
 				});
 				let inbound = bind_tunnel(tunnel, scope.token.clone())?;
-				let mut dispatcher =
-					Dispatcher::new(WindRouter::Default(DefaultRouter { default: name.clone() })).context(scope.clone());
+				let mut dispatcher = Dispatcher::new(WindRouter::Default(DefaultRouter { default: name.clone() }))
+					.context(scope.clone())
+					.with_tls_sniffer(self.cfg.sniffer.clone());
 				dispatcher.add_handler(name.clone(), outbound.clone());
 				app = app.own_running_inbound(RunningInbound::start(scope, inbound, dispatcher.with_outbound(name.clone())?));
 				continue;
