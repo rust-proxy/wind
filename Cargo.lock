@@ -1489,18 +1489,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastbloom"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
-dependencies = [
- "foldhash",
- "libm",
- "portable-atomic",
- "siphasher",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3746,7 +3734,7 @@ dependencies = [
 [[package]]
 name = "quinn-congestions"
 version = "0.1.0"
-source = "git+https://github.com/rust-proxy/quinn-congestions.git?rev=b34c301e4fc0b2c132f417f821f8c96a3505509c#b34c301e4fc0b2c132f417f821f8c96a3505509c"
+source = "git+https://github.com/rust-proxy/quinn-congestions.git?rev=e481ba670cdb7cd29f7e48bd65ca590f185c04b3#e481ba670cdb7cd29f7e48bd65ca590f185c04b3"
 dependencies = [
  "quinn 0.12.0",
  "quinn-proto 0.12.0",
@@ -3784,7 +3772,6 @@ source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf9
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "fastbloom",
  "getrandom 0.4.3",
  "lru-slab",
  "rand 0.10.4",
@@ -3793,7 +3780,6 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier",
  "slab",
  "thiserror 2.0.21",
  "tinyvec",
@@ -4656,12 +4642,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "siphasher"
-version = "1.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "slab"
