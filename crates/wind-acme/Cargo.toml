@@ -43,7 +43,7 @@ axum = { version = "0.8", features = ["tokio"], optional = true }
 base64 = { version = "0.23", optional = true }
 eyre = { version = "0.6", optional = true }
 hex = { version = "0.4", optional = true }
-rcgen = { version = "0.14", features = ["aws_lc_rs", "pem"], optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 rustls = { version = "0.23", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -57,6 +57,6 @@ tracing = { version = "0.1", optional = true }
 x509-parser = { version = "0.18", optional = true }
 
 [dev-dependencies]
-rcgen = { version = "0.14", features = ["x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
