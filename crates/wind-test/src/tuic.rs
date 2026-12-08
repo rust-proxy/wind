@@ -185,7 +185,9 @@ mod tests {
 	use wind_tuic::quinn::{
 		CongestionControl, UdpRelayMode,
 		inbound::{TuicInbound, TuicInboundOpts},
-		outbound::{PeerResolver, ReconnectConfig, TuicOutbound, TuicOutboundOpts, UdpSocketFactory},
+		outbound::{
+			CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound, TuicOutboundOpts, UdpSocketFactory,
+		},
 	};
 
 	use super::*;
@@ -304,6 +306,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: UdpRelayMode::Native,
 			socket_factory: None,
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		};
 		let client = Arc::new(TuicOutbound::new(ctx, opts).await?);
 		let poll_client = client.clone();
@@ -340,6 +344,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: UdpRelayMode::Native,
 			socket_factory: None,
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		};
 		let client: std::sync::Arc<TuicOutbound> = std::sync::Arc::new(TuicOutbound::new(ctx.clone(), opts).await?);
 		let poll_client = client.clone();
@@ -394,6 +400,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: UdpRelayMode::Native,
 			socket_factory: Some(socket_factory),
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		};
 
 		let client = Arc::new(TuicOutbound::new(ctx, opts).await.expect("connect through factory socket"));
@@ -406,6 +414,61 @@ mod tests {
 			}
 			.in_current_span(),
 		);
+	}
+
+	/// The socket and crypto wrappers are applied to the endpoint, and a
+	/// connection made through them works end to end.
+	#[tokio::test]
+	async fn socket_and_crypto_wrappers_are_applied() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		let setup = setup_tuic_server().await.expect("start TUIC server");
+		let ctx = Arc::new(AppContext::default());
+
+		let sockets = Arc::new(AtomicUsize::new(0));
+		let socket_count = sockets.clone();
+		let socket_wrapper: SocketWrapper = Arc::new(move |socket| {
+			socket_count.fetch_add(1, Ordering::SeqCst);
+			Ok(socket)
+		});
+		let cryptos = Arc::new(AtomicUsize::new(0));
+		let crypto_count = cryptos.clone();
+		let crypto_wrapper: CryptoWrapper = Arc::new(move |crypto| {
+			crypto_count.fetch_add(1, Ordering::SeqCst);
+			crypto
+		});
+
+		let opts = TuicOutboundOpts {
+			peer_addr: setup.server_addr,
+			peer_resolver: None,
+			sni: "localhost".to_string(),
+			auth: (setup.uuid, Arc::from(TEST_PASSWORD)),
+			zero_rtt_handshake: false,
+			heartbeat: Duration::from_secs(5),
+			gc_interval: Duration::from_secs(5),
+			gc_lifetime: Duration::from_secs(30),
+			skip_cert_verify: true,
+			alpn: vec!["h3".to_string()],
+			reconnect: ReconnectConfig::default(),
+			client_config: None,
+			congestion_control: CongestionControl::Bbr,
+			max_concurrent_bi_streams: None,
+			max_concurrent_uni_streams: None,
+			send_window: None,
+			stream_receive_window: None,
+			max_idle_time: None,
+			udp_relay_mode: UdpRelayMode::Native,
+			socket_factory: None,
+			socket_wrapper: Some(socket_wrapper),
+			crypto_wrapper: Some(crypto_wrapper),
+		};
+
+		let client = TuicOutbound::new(ctx, opts)
+			.await
+			.expect("connect through wrapped socket and crypto");
+		assert_eq!(sockets.load(Ordering::SeqCst), 1, "socket wrapper applied once");
+		assert_eq!(cryptos.load(Ordering::SeqCst), 1, "crypto wrapper applied once");
+		drop(client);
 	}
 
 	/// A UDP association must be torn down when its local stream closes:
@@ -565,6 +628,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: UdpRelayMode::Native,
 			socket_factory: None,
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		};
 		let result: eyre::Result<TuicOutbound> = TuicOutbound::new(ctx, opts).await;
 		assert!(
@@ -603,6 +668,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: UdpRelayMode::Native,
 			socket_factory: None,
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		};
 		let result: eyre::Result<TuicOutbound> = TuicOutbound::new(ctx, opts).await;
 		assert!(
@@ -872,6 +939,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: UdpRelayMode::Quic,
 			socket_factory: None,
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		};
 		let client = Arc::new(TuicOutbound::new(ctx, opts).await.expect("connect tuic client"));
 		let poll_client = client.clone();
@@ -1495,6 +1564,8 @@ mod tests {
 				max_idle_time: None,
 				udp_relay_mode: UdpRelayMode::Native,
 				socket_factory: None,
+				socket_wrapper: None,
+				crypto_wrapper: None,
 			};
 			let c = Arc::new(TuicOutbound::new(cctx, opts).await.unwrap());
 			let pc = c.clone();
