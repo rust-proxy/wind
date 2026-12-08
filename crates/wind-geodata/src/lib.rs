@@ -4,7 +4,7 @@ use std::{
 	fs::File,
 	net::IpAddr,
 	path::{Path, PathBuf},
-	sync::atomic::{AtomicU64, Ordering},
+	sync::atomic::{AtomicUsize, Ordering},
 };
 
 use memmap2::Mmap;
@@ -30,7 +30,7 @@ const HEADER_LEN: usize = 16;
 
 /// Distinguishes the temp files of concurrent builders living in the same
 /// process (see `temp_cache_path`).
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Temp path used to stage a cache write before the atomic rename.
 ///
