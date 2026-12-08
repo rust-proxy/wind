@@ -3727,13 +3727,13 @@ dependencies = [
 [[package]]
 name = "quinn"
 version = "0.12.0"
-source = "git+https://github.com/Tipuch/quinn.git?branch=bbrv3#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
+source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
 dependencies = [
  "bytes",
  "cfg_aliases",
  "pin-project-lite",
  "quinn-proto 0.12.0",
- "quinn-udp 0.6.3 (git+https://github.com/Tipuch/quinn.git?branch=bbrv3)",
+ "quinn-udp 0.6.3 (git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e)",
  "rustc-hash",
  "rustls",
  "socket2",
@@ -3746,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "quinn-congestions"
 version = "0.1.0"
-source = "git+https://github.com/rust-proxy/quinn-congestions.git?rev=296cdca16b1459abf390b4e63b78978f414ad5a3#296cdca16b1459abf390b4e63b78978f414ad5a3"
+source = "git+https://github.com/rust-proxy/quinn-congestions.git?rev=b34c301e4fc0b2c132f417f821f8c96a3505509c#b34c301e4fc0b2c132f417f821f8c96a3505509c"
 dependencies = [
  "quinn 0.12.0",
  "quinn-proto 0.12.0",
@@ -3780,7 +3780,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.12.0"
-source = "git+https://github.com/Tipuch/quinn.git?branch=bbrv3#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
+source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -3831,13 +3831,13 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.6.3"
-source = "git+https://github.com/Tipuch/quinn.git?branch=bbrv3#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
+source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
 dependencies = [
  "cfg_aliases",
  "libc",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

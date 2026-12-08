@@ -30,8 +30,8 @@ license = "MPL-2.0"
 
 
 [workspace.dependencies]
-quinn = { branch = "bbrv3", git = "https://github.com/Tipuch/quinn.git", default-features = false }
-quinn-congestions = { git = "https://github.com/rust-proxy/quinn-congestions.git", rev = "296cdca16b1459abf390b4e63b78978f414ad5a3", default-features = false }
+quinn = { git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", default-features = false }
+quinn-congestions = { git = "https://github.com/rust-proxy/quinn-congestions.git", rev = "b34c301e4fc0b2c132f417f821f8c96a3505509c", default-features = false }
 
 [patch.crates-io]
 quiche = { git = "https://github.com/rust-proxy/quiche", rev = "4a75e1e0781812cec88aa4d0dd300d2b13546448" }
