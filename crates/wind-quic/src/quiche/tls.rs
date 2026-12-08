@@ -25,7 +25,7 @@ use boring::{
 	error::ErrorStack,
 	hpke::HpkeKey,
 	pkey::{PKey, Private},
-	ssl::{SelectCertError, SslContextBuilder, SslEchKeys, SslMethod, SslRef, SslVersion},
+	ssl::{SelectCertError, SslContextBuilder, SslEchKeys, SslMethod, SslOptions, SslRef, SslVersion},
 	x509::X509,
 };
 use eyre::{WrapErr as _, eyre};
@@ -34,6 +34,8 @@ use tokio_quiche::{
 	quic::ConnectionHook,
 	settings::{Hooks, TlsCertificatePaths},
 };
+
+const HYBRID_FIRST_GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384";
 
 /// A parsed leaf certificate, its intermediate chain, and the private key.
 struct CurrentCert {
@@ -62,6 +64,7 @@ fn parse(cert_pem: &[u8], key_pem: &[u8]) -> eyre::Result<CurrentCert> {
 pub struct CertStore {
 	inner: Arc<ArcSwap<CurrentCert>>,
 	ech_keys: Option<Arc<SslEchKeys>>,
+	prefer_post_quantum: bool,
 }
 
 impl CertStore {
@@ -70,7 +73,14 @@ impl CertStore {
 		Ok(Self {
 			inner: Arc::new(ArcSwap::from_pointee(parse(cert_pem, key_pem)?)),
 			ech_keys: None,
+			prefer_post_quantum: false,
 		})
+	}
+
+	/// Prefer hybrid key exchange while keeping the classical groups available.
+	pub fn with_prefer_post_quantum(mut self, prefer: bool) -> Self {
+		self.prefer_post_quantum = prefer;
+		self
 	}
 
 	/// Enable ECH with a binary ECHConfig and its raw X25519 private key.
@@ -130,6 +140,13 @@ impl ConnectionHook for CertStore {
 	}
 
 	fn configure_ssl_context(&self, builder: &mut SslContextBuilder) -> tokio_quiche::QuicResult<()> {
+		if self.prefer_post_quantum {
+			builder.set_curves_list(HYBRID_FIRST_GROUPS)?;
+			// BoringSSL would otherwise use the client's group ordering. Its
+			// TLS 1.3 cipher selector is independent of this flag (QUIC is
+			// 1.3-only).
+			builder.set_options(SslOptions::CIPHER_SERVER_PREFERENCE);
+		}
 		if let Some(keys) = &self.ech_keys {
 			builder.set_ech_keys(keys)?;
 		}
@@ -161,17 +178,80 @@ impl ConnectionHook for CertStore {
 	}
 }
 
-/// Installs ECH before the client's first handshake flight, including
-/// reconnects.
-pub(crate) struct EchClientHook(pub Vec<u8>);
+/// Applies endpoint-local settings before the client's first handshake flight.
+pub(crate) struct ClientTlsHook {
+	pub ech_config_list: Option<Vec<u8>>,
+	pub prefer_post_quantum: bool,
+}
 
-impl ConnectionHook for EchClientHook {
+impl ConnectionHook for ClientTlsHook {
 	fn create_custom_ssl_context_builder(&self, _: TlsCertificatePaths<'_>) -> Option<SslContextBuilder> {
 		None
 	}
 
 	fn configure_client_ssl(&self, ssl: &mut SslRef) -> tokio_quiche::QuicResult<()> {
-		ssl.set_ech_config_list(&self.0)?;
+		if self.prefer_post_quantum {
+			ssl.set_curves_list(HYBRID_FIRST_GROUPS)?;
+		}
+		if let Some(list) = &self.ech_config_list {
+			ssl.set_ech_config_list(list)?;
+		}
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		net::{TcpListener, TcpStream},
+		time::Duration,
+	};
+
+	use boring::ssl::{Ssl, SslVerifyMode};
+	use tokio_quiche::settings::CertificateKind;
+
+	use super::*;
+
+	// Test the actual hook against a client that prefers classical exchange.
+	// Reading the negotiated group distinguishes a real preference from merely
+	// including ML-KEM in an already-supported group list.
+	#[test]
+	fn pq_preference_server_negotiates_hybrid_or_classical_fallback() -> eyre::Result<()> {
+		let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+		let cert = generated.cert.pem();
+		let store = CertStore::from_pem(cert.as_bytes(), generated.signing_key.serialize_pem().as_bytes())?;
+		for (prefer, offered, expected) in [
+			(false, "X25519:X25519MLKEM768", "X25519"),
+			(true, "X25519:X25519MLKEM768", "X25519MLKEM768"),
+			(true, "X25519", "X25519"),
+		] {
+			let store = store.clone().with_prefer_post_quantum(prefer);
+			let mut server = store
+				.create_custom_ssl_context_builder(TlsCertificatePaths {
+					cert: "",
+					private_key: "",
+					kind: CertificateKind::X509,
+				})
+				.expect("in-memory server context");
+			store.configure_ssl_context(&mut server).expect("configure server groups");
+			let server = Ssl::new(&server.build())?;
+			let mut client = SslContextBuilder::new(SslMethod::tls())?;
+			client.set_curves_list(offered)?;
+			client.set_verify(SslVerifyMode::PEER);
+			client.cert_store_mut().add_cert(X509::from_pem(cert.as_bytes())?)?;
+			let client = Ssl::new(&client.build())?;
+			let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+			let socket = TcpStream::connect(listener.local_addr()?)?;
+			let (peer, _) = listener.accept()?;
+			for sock in [&socket, &peer] {
+				sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+				sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+			}
+			let worker = std::thread::spawn(move || server.accept(peer).expect("server handshake").ssl().curve_name());
+			let stream = client.connect(socket).expect("verified client handshake");
+			assert_eq!(stream.ssl().curve_name(), Some(expected));
+			assert_eq!(worker.join().expect("server worker"), Some(expected));
+		}
 		Ok(())
 	}
 }

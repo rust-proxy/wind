@@ -114,8 +114,12 @@ impl Plugin<WindRouter> for WindPlugin {
 				ResolvedOutbound::Socks { .. } => {
 					return Err(eyre::eyre!("SOCKS outbound was not built in the transport phase"));
 				}
-				ResolvedOutbound::Tuic { tag, opts } => {
-					let out = TuicOutbound::new(ctx.clone(), opts).await?;
+				ResolvedOutbound::Tuic {
+					tag,
+					opts,
+					prefer_post_quantum,
+				} => {
+					let out = TuicOutbound::new_with_pq(ctx.clone(), opts, prefer_post_quantum).await?;
 					out.start_poll().await?;
 					handlers.insert(tag.clone(), Arc::new(out));
 					info!(target: "wind_boot", "outbound '{tag}' [tuic]");

@@ -29,7 +29,7 @@ use wind_core::{
 pub use wind_quic::quiche::UdpSocketFactory;
 use wind_quic::{
 	ClientTlsConfig, QuicConnection as _,
-	quiche::{QuicheConnection, QuicheRecv, QuicheSend, connect_with_session_and_socket},
+	quiche::{QuicheConnection, QuicheRecv, QuicheSend, connect_with_session_and_socket_and_pq},
 };
 
 use crate::{
@@ -110,6 +110,7 @@ pub struct TuicheOutboundOpts {
 pub struct TuicheOutbound {
 	ctx: Arc<AppContext>,
 	socket_factory: Option<UdpSocketFactory>,
+	prefer_post_quantum: bool,
 	opts: TuicheOutboundOpts,
 	/// Root token for this outbound. Cancelling it (e.g. on drop) stops the
 	/// poll supervisor and every per-session accept loop.
@@ -144,6 +145,17 @@ impl TuicheOutbound {
 		opts: TuicheOutboundOpts,
 		socket_factory: Option<UdpSocketFactory>,
 	) -> Result<Self, Error> {
+		Self::new_with_socket_factory_and_pq(ctx, opts, socket_factory, false).await
+	}
+
+	/// Prefer hybrid key exchange on both the initial and subsequent
+	/// handshakes.
+	pub async fn new_with_socket_factory_and_pq(
+		ctx: Arc<AppContext>,
+		opts: TuicheOutboundOpts,
+		socket_factory: Option<UdpSocketFactory>,
+		prefer_post_quantum: bool,
+	) -> Result<Self, Error> {
 		if opts.heartbeat.is_zero() {
 			return Err(eyre::eyre!("TUIC heartbeat interval must be positive"));
 		}
@@ -159,11 +171,12 @@ impl TuicheOutbound {
 
 		let token = ctx.token.child_token();
 		let session: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-		let connection = establish(&opts, None, socket_factory.as_ref()).await?;
+		let connection = establish(&opts, None, socket_factory.as_ref(), prefer_post_quantum).await?;
 
 		let outbound = Self {
 			ctx,
 			socket_factory,
+			prefer_post_quantum,
 			opts,
 			token,
 			connection: Arc::new(ArcSwap::from_pointee(connection)),
@@ -203,6 +216,7 @@ impl TuicheOutbound {
 		let ctx = self.ctx.clone();
 		let opts = self.opts.clone();
 		let socket_factory = self.socket_factory.clone();
+		let prefer_post_quantum = self.prefer_post_quantum;
 		let udp_session = self.udp_session.clone();
 
 		let supervisor = async move {
@@ -224,7 +238,7 @@ impl TuicheOutbound {
 					SessionTransition::Reconnect => {}
 				}
 
-				match reconnect_loop(&opts, &session, &shutdown, socket_factory.as_ref()).await {
+				match reconnect_loop(&opts, &session, &shutdown, socket_factory.as_ref(), prefer_post_quantum).await {
 					Some(new_conn) => {
 						if opts.connection.enable_0rtt {
 							spawn_ticket_capture(&ctx, new_conn.clone(), session.clone(), shutdown.child_token());
@@ -283,6 +297,7 @@ async fn establish(
 	opts: &TuicheOutboundOpts,
 	session: Option<Vec<u8>>,
 	factory: Option<&UdpSocketFactory>,
+	prefer_post_quantum: bool,
 ) -> Result<QuicheConnection, Error> {
 	let tls = ClientTlsConfig {
 		ech_config_list: opts.ech_config_list.clone(),
@@ -297,7 +312,8 @@ async fn establish(
 	};
 	let transport = opts.connection.to_transport();
 
-	let conn = connect_with_session_and_socket(opts.peer_addr, &tls, &transport, session, factory).await?;
+	let conn =
+		connect_with_session_and_socket_and_pq(opts.peer_addr, &tls, &transport, session, factory, prefer_post_quantum).await?;
 	conn.send_auth(&opts.auth.0, &opts.auth.1).await?;
 	Ok(conn)
 }
@@ -354,6 +370,7 @@ async fn reconnect_loop(
 	session: &Arc<Mutex<Option<Vec<u8>>>>,
 	shutdown: &CancellationToken,
 	factory: Option<&UdpSocketFactory>,
+	prefer_post_quantum: bool,
 ) -> Option<QuicheConnection> {
 	redial(
 		opts.peer_addr,
@@ -366,7 +383,9 @@ async fn reconnect_loop(
 			} else {
 				None
 			};
-			establish(opts, cached, factory).await.map_err(|error| (peer, error))
+			establish(opts, cached, factory, prefer_post_quantum)
+				.await
+				.map_err(|error| (peer, error))
 		},
 	)
 	.await
