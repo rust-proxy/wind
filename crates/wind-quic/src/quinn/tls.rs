@@ -9,6 +9,32 @@ use crate::{
 	error::QuicError,
 };
 
+/// Prefer the standard X25519/ML-KEM-768 hybrid for this endpoint only.
+/// The provider's remaining groups (including classical fallbacks), ciphers,
+/// and verification algorithms are unchanged. A provider without the hybrid
+/// (e.g. ring) cannot implement an explicit preference.
+pub fn provider_with_pq_preference(
+	mut provider: Arc<rustls::crypto::CryptoProvider>,
+	prefer: bool,
+) -> Result<Arc<rustls::crypto::CryptoProvider>, rustls::Error> {
+	if prefer {
+		let pos = provider
+			.kx_groups
+			.iter()
+			.position(|group| group.name() == rustls::NamedGroup::X25519MLKEM768)
+			.ok_or_else(|| {
+				rustls::Error::General(
+					"prefer-post-quantum requires X25519MLKEM768 support from the TLS provider (e.g. aws-lc-rs, not ring)"
+						.into(),
+				)
+			})?;
+		if pos != 0 {
+			Arc::make_mut(&mut provider).kx_groups[..=pos].rotate_right(1);
+		}
+	}
+	Ok(provider)
+}
+
 /// Install the process-wide rustls crypto provider exactly once.
 ///
 /// `install_default` returns `Err` after the first call (the global is already
@@ -135,5 +161,45 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
 
 	fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
 		self.0.signature_verification_algorithms.supported_schemes()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	#[cfg(feature = "aws-lc-rs")]
+	#[test]
+	fn pq_preference_is_endpoint_local_and_preserves_fallback_order() {
+		use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+		use super::*;
+		let mut provider = default_provider();
+		provider.kx_groups = vec![kx_group::SECP256R1, kx_group::X25519, kx_group::X25519MLKEM768];
+		let provider = Arc::new(provider);
+		let unchanged = provider_with_pq_preference(provider.clone(), false).unwrap();
+		assert!(Arc::ptr_eq(&provider, &unchanged));
+		let preferred = provider_with_pq_preference(provider.clone(), true).unwrap();
+		assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::secp256r1);
+		assert_eq!(
+			preferred.kx_groups.iter().map(|g| g.name()).collect::<Vec<_>>(),
+			[
+				rustls::NamedGroup::X25519MLKEM768,
+				rustls::NamedGroup::secp256r1,
+				rustls::NamedGroup::X25519,
+			]
+		);
+	}
+
+	#[cfg(feature = "ring")]
+	#[test]
+	fn pq_preference_is_explicitly_unsupported_by_ring() {
+		use super::*;
+		let ring = Arc::new(rustls::crypto::ring::default_provider());
+		assert!(Arc::ptr_eq(&provider_with_pq_preference(ring.clone(), false).unwrap(), &ring));
+		assert!(
+			provider_with_pq_preference(ring, true)
+				.unwrap_err()
+				.to_string()
+				.contains("X25519MLKEM768")
+		);
 	}
 }

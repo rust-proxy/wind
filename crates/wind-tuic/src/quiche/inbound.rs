@@ -128,6 +128,12 @@ impl TuicheInbound {
 		self
 	}
 
+	/// Prefer hybrid key exchange without requiring it from legacy clients.
+	pub fn with_prefer_post_quantum(mut self, prefer: bool) -> Self {
+		self.cert_store = self.cert_store.with_prefer_post_quantum(prefer);
+		self
+	}
+
 	/// Handle to the hot-swappable certificate store. Call
 	/// [`CertStore::update`] to rotate the served certificate live.
 	pub fn cert_store(&self) -> CertStore {

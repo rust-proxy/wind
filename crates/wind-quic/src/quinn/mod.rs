@@ -20,6 +20,7 @@ use bytes::Bytes;
 use quinn::{
 	ClientConfig, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TokioRuntime, TransportConfig as QuinnTransport, VarInt,
 };
+pub use tls::provider_with_pq_preference;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use udp::wrap_server_socket;
 

@@ -189,6 +189,7 @@ pub struct TuicInbound {
 	dual_stack: bool,
 	fragment_gc: crate::server::FragmentGc,
 	pmtu: bool,
+	prefer_post_quantum: bool,
 	pub ctx: Arc<AppContext>,
 	opts: TuicInboundOpts,
 	cancel: CancellationToken,
@@ -200,6 +201,7 @@ impl TuicInbound {
 			dual_stack: true,
 			fragment_gc: Default::default(),
 			pmtu: true,
+			prefer_post_quantum: false,
 			opts,
 			cancel: ctx.token.child_token(),
 			ctx,
@@ -223,8 +225,23 @@ impl TuicInbound {
 		self
 	}
 
+	/// Prefer hybrid key exchange locally; rustls servers respect the order
+	/// of supported groups offered by the client when negotiating TLS 1.3.
+	pub fn with_prefer_post_quantum(mut self, prefer: bool) -> Self {
+		self.prefer_post_quantum = prefer;
+		self
+	}
+
 	fn create_server_config(&self) -> eyre::Result<ServerConfig> {
-		let builder = RustlsServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]).with_no_client_auth();
+		let builder = RustlsServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+		let builder = if self.prefer_post_quantum {
+			let provider = super::provider_with_pq_preference(builder.crypto_provider().clone(), true)?;
+			info!("X25519MLKEM768 is available; Quinn negotiates the first mutually supported group in the client's order");
+			RustlsServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13])?
+		} else {
+			builder
+		}
+		.with_no_client_auth();
 
 		let mut crypto = match &self.opts.tls {
 			TlsProvider::Resolver(resolver) => builder.with_cert_resolver(resolver.clone()),

@@ -71,11 +71,11 @@ fn resolve_crypto_provider() -> Result<Arc<CryptoProvider>, Error> {
 }
 
 #[allow(clippy::result_large_err)]
-pub(crate) fn tls_config(_servername: &str, opts: &TuicOutboundOpts) -> Result<rustls::ClientConfig, Error> {
+pub(crate) fn tls_config(opts: &TuicOutboundOpts, prefer_post_quantum: bool) -> Result<rustls::ClientConfig, Error> {
 	use rustls::ClientConfig;
 	use rustls_platform_verifier::BuilderVerifierExt;
 
-	let arc_crypto_provider = resolve_crypto_provider()?;
+	let arc_crypto_provider = super::provider_with_pq_preference(resolve_crypto_provider()?, prefer_post_quantum)?;
 	let mut config = if opts.skip_cert_verify {
 		warn!(
 			target: "tls",
@@ -215,7 +215,7 @@ mod tests {
 	fn alpn_honours_caller_supplied_list() {
 		install_provider();
 		let opts = opts_with(vec!["tuic".into(), "h3".into()]);
-		let cfg = tls_config("localhost", &opts).expect("tls_config must succeed");
+		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 		assert_eq!(
 			cfg.alpn_protocols,
 			vec![b"tuic".to_vec(), b"h3".to_vec()],
@@ -227,7 +227,7 @@ mod tests {
 	fn alpn_falls_back_to_h3_when_empty() {
 		install_provider();
 		let opts = opts_with(Vec::new());
-		let cfg = tls_config("localhost", &opts).expect("tls_config must succeed");
+		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 		assert_eq!(
 			cfg.alpn_protocols,
 			vec![b"h3".to_vec()],
@@ -239,7 +239,7 @@ mod tests {
 	fn alpn_does_not_silently_inject_h3_when_caller_specified_something_else() {
 		install_provider();
 		let opts = opts_with(vec!["my-protocol".into()]);
-		let cfg = tls_config("localhost", &opts).expect("tls_config must succeed");
+		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 		assert_eq!(cfg.alpn_protocols, vec![b"my-protocol".to_vec()]);
 		assert!(
 			!cfg.alpn_protocols.contains(&b"h3".to_vec()),
@@ -253,7 +253,7 @@ mod tests {
 
 		let mut off = opts_with(vec!["h3".into()]);
 		off.zero_rtt_handshake = false;
-		let cfg_off = tls_config("localhost", &off).expect("tls_config must succeed");
+		let cfg_off = tls_config(&off, false).expect("tls_config must succeed");
 		assert!(
 			!cfg_off.enable_early_data,
 			"0-RTT must stay disabled on the rustls client config when zero_rtt_handshake=false"
@@ -261,7 +261,7 @@ mod tests {
 
 		let mut on = opts_with(vec!["h3".into()]);
 		on.zero_rtt_handshake = true;
-		let cfg_on = tls_config("localhost", &on).expect("tls_config must succeed");
+		let cfg_on = tls_config(&on, false).expect("tls_config must succeed");
 		assert!(
 			cfg_on.enable_early_data,
 			"zero_rtt_handshake=true must enable enable_early_data on the rustls client config"
@@ -301,7 +301,7 @@ mod tests {
 			.enable_all()
 			.build()
 			.expect("current-thread runtime");
-		let cfg = rt.block_on(async { tls_config("localhost", &opts_with(vec!["h3".into()])) });
+		let cfg = rt.block_on(async { tls_config(&opts_with(vec!["h3".into()]), false) });
 		// The worker must fail the child (non-zero exit) instead of aborting.
 		let cfg = cfg.expect("tls_config must succeed without a preinstalled default provider");
 		assert_eq!(cfg.alpn_protocols, vec![b"h3".to_vec()]);
@@ -350,7 +350,7 @@ mod tests {
 	fn skip_verify_config_uses_the_resolved_crypto_provider() {
 		install_provider();
 		let opts = opts_with(vec!["h3".into()]);
-		let cfg = tls_config("localhost", &opts).expect("tls_config must succeed");
+		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 
 		let global = CryptoProvider::get_default().expect("a default provider must be installed after tls_config");
 		let expected = global.signature_verification_algorithms.supported_schemes();

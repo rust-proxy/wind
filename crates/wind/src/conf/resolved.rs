@@ -69,6 +69,7 @@ pub enum ResolvedOutbound {
 	Tuic {
 		tag: String,
 		opts: TuicOutboundOpts,
+		prefer_post_quantum: bool,
 	},
 	Hysteria2 {
 		tag: String,
@@ -336,6 +337,7 @@ fn resolve_outbound(oc: OutboundConfig) -> eyre::Result<ResolvedOutbound> {
 			})?;
 			Ok(ResolvedOutbound::Tuic {
 				tag: t.tag,
+				prefer_post_quantum: t.prefer_post_quantum,
 				opts: TuicOutboundOpts {
 					peer_addr,
 					peer_resolver: None,
@@ -489,6 +491,7 @@ password = "test-only"
 			uuid: UUID.parse().unwrap(),
 			password: "test_passwd".into(),
 			zero_rtt_handshake: false,
+			prefer_post_quantum: false,
 			congestion_control: Default::default(),
 			heartbeat_secs: 10,
 			gc_interval_secs: 20,
@@ -615,7 +618,7 @@ outbounds:
 		assert_eq!(spec.default_tag, "tuic-out");
 		assert_eq!(spec.inbounds.len(), 1);
 		assert_eq!(spec.inbounds[0].tag, "socks-in");
-		let ResolvedOutbound::Tuic { tag, opts } = &spec.outbounds[0] else {
+		let ResolvedOutbound::Tuic { tag, opts, .. } = &spec.outbounds[0] else {
 			panic!("expected tuic outbound");
 		};
 		assert_eq!(tag, "tuic-out");
@@ -640,6 +643,28 @@ congestion_control = "vivace-latency""#
 			panic!("expected TUIC outbound");
 		};
 		assert_eq!(opts.congestion_control, wind_tuic::quinn::CongestionControl::VivaceLatency);
+	}
+
+	#[test]
+	fn resolves_tuic_post_quantum_preference() -> eyre::Result<()> {
+		let base = toml::to_string_pretty(&PersistentConfig::default())?;
+		let (before, after) = base.split_once("prefer-post-quantum = false").expect("canonical TOML key");
+		for (setting, expected) in [
+			("", false),
+			("prefer-post-quantum = false", false),
+			("prefer-post-quantum = true", true),
+			("prefer_post_quantum = true", true),
+		] {
+			let config: PersistentConfig = toml::from_str(&format!("{before}{setting}{after}"))?;
+			let yaml = serde_yaml::to_string(&config)?;
+			assert!(yaml.contains(&format!("prefer-post-quantum: {expected}")));
+			let resolved = resolve(serde_yaml::from_str(&yaml)?)?;
+			let ResolvedOutbound::Tuic { prefer_post_quantum, .. } = &resolved.outbounds[0] else {
+				eyre::bail!("expected TUIC outbound");
+			};
+			assert_eq!(*prefer_post_quantum, expected);
+		}
+		Ok(())
 	}
 
 	#[test]

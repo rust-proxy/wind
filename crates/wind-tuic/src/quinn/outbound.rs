@@ -172,12 +172,27 @@ impl TuicOutbound {
 		Self::new_with_transport(ctx, opts, QuinnTransportOptions::default()).await
 	}
 
+	/// Like [`Self::new`], with an endpoint-local hybrid key exchange
+	/// preference.
+	pub async fn new_with_pq(ctx: Arc<AppContext>, opts: TuicOutboundOpts, prefer_post_quantum: bool) -> Result<Self, Error> {
+		Self::new_with_transport_and_pq(ctx, opts, QuinnTransportOptions::default(), prefer_post_quantum).await
+	}
+
 	/// Create an outbound with explicit packetization settings, preserved
 	/// across reconnects.
 	pub async fn new_with_transport(
 		ctx: Arc<AppContext>,
 		opts: TuicOutboundOpts,
 		transport: QuinnTransportOptions,
+	) -> Result<Self, Error> {
+		Self::new_with_transport_and_pq(ctx, opts, transport, false).await
+	}
+
+	async fn new_with_transport_and_pq(
+		ctx: Arc<AppContext>,
+		opts: TuicOutboundOpts,
+		transport: QuinnTransportOptions,
+		prefer_post_quantum: bool,
 	) -> Result<Self, Error> {
 		let peer_addr = opts.peer_addr;
 		let server_name = opts.sni.clone();
@@ -213,8 +228,20 @@ impl TuicOutbound {
 			// mTLS material, ALPN list, or SNI policy the built-in config
 			// cannot express.
 			let tls_config = match &opts.client_config {
+				Some(cfg)
+					if prefer_post_quantum
+						&& !cfg
+							.crypto_provider()
+							.kx_groups
+							.first()
+							.is_some_and(|g| g.name() == rustls::NamedGroup::X25519MLKEM768) =>
+				{
+					return Err(eyre::eyre!(
+						"prebuilt TUIC client config must prefer X25519MLKEM768 when prefer-post-quantum is enabled"
+					));
+				}
 				Some(cfg) => (**cfg).clone(),
-				None => super::tls::tls_config(&server_name, &opts)?,
+				None => super::tls::tls_config(&opts, prefer_post_quantum)?,
 			};
 
 			let mut client_config = quinn::ClientConfig::new(Arc::new(

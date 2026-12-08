@@ -22,6 +22,7 @@ use wind_tuic::quinn::CongestionControl;
 ///   - type: tuic
 ///     tag: tuic-out
 ///     server_addr: "127.0.0.1:9443"
+///     prefer-post-quantum: false
 ///     uuid: "c1e6dbe2-..."
 ///     password: "test_passwd"
 /// ```
@@ -64,6 +65,7 @@ impl Default for PersistentConfig {
 				uuid: "c1e6dbe2-f417-4890-994c-9ee15b926597".parse().unwrap(),
 				password: "test_passwd".into(),
 				zero_rtt_handshake: false,
+				prefer_post_quantum: false,
 				congestion_control: CongestionControl::default(),
 				heartbeat_secs: 10,
 				gc_interval_secs: 20,
@@ -264,6 +266,10 @@ pub struct TuicOutboundConfig {
 
 	#[serde(default)]
 	pub zero_rtt_handshake: bool,
+
+	/// Prefer hybrid post-quantum key exchange when supported by both peers.
+	#[serde(default, rename = "prefer-post-quantum", alias = "prefer_post_quantum")]
+	pub prefer_post_quantum: bool,
 
 	/// Quinn sender congestion controller; defaults to BBR.
 	#[serde(default)]

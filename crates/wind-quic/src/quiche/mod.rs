@@ -333,6 +333,18 @@ pub async fn connect_with_session_and_socket(
 	session: Option<Vec<u8>>,
 	factory: Option<&UdpSocketFactory>,
 ) -> Result<QuicheConnection, QuicError> {
+	connect_with_session_and_socket_and_pq(peer, tls_cfg, transport, session, factory, false).await
+}
+
+/// Connect with an optional hybrid-first key exchange preference.
+pub async fn connect_with_session_and_socket_and_pq(
+	peer: SocketAddr,
+	tls_cfg: &ClientTlsConfig,
+	transport: &TransportConfig,
+	session: Option<Vec<u8>>,
+	factory: Option<&UdpSocketFactory>,
+	prefer_post_quantum: bool,
+) -> Result<QuicheConnection, QuicError> {
 	let udp = if let Some(factory) = factory {
 		let socket = factory(peer).map_err(|e| QuicError::Endpoint(format!("client socket: {e}")))?;
 		socket
@@ -356,10 +368,12 @@ pub async fn connect_with_session_and_socket(
 	settings.verify_peer = tls_cfg.verify_certificate;
 	settings.alpn = tls_cfg.alpn.clone();
 	let hooks = Hooks {
-		connection_hook: tls_cfg
-			.ech_config_list
-			.as_ref()
-			.map(|list| Arc::new(tls::EchClientHook(list.clone())) as _),
+		connection_hook: (prefer_post_quantum || tls_cfg.ech_config_list.is_some()).then(|| {
+			Arc::new(tls::ClientTlsHook {
+				ech_config_list: tls_cfg.ech_config_list.clone(),
+				prefer_post_quantum,
+			}) as _
+		}),
 	};
 	let mut params = ConnectionParams::new_client(settings, None, hooks);
 	params.session = session;
