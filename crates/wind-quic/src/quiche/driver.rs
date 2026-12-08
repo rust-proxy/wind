@@ -32,13 +32,15 @@ use std::{
 	pin::Pin,
 	sync::{
 		Arc,
-		atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicU32, AtomicUsize, Ordering},
 	},
 	task::{Context, Poll},
 };
 
 use bytes::{Buf, Bytes};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+// 32-bit MIPS/PowerPC have no native 64-bit atomics.
+use portable_atomic::AtomicU64;
 use tokio::sync::{mpsc, mpsc::error::TrySendError, oneshot};
 use tokio_quiche::{
 	ApplicationOverQuic, QuicResult,
