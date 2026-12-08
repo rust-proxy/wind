@@ -208,6 +208,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: crate::quinn::UdpRelayMode::Native,
 			socket_factory: None,
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		}
 	}
 

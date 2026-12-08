@@ -363,6 +363,8 @@ fn resolve_outbound(oc: OutboundConfig) -> eyre::Result<ResolvedOutbound> {
 					max_idle_time: None,
 					udp_relay_mode: TuicUdpRelayMode::Native,
 					socket_factory: None,
+					socket_wrapper: None,
+					crypto_wrapper: None,
 				},
 			})
 		}

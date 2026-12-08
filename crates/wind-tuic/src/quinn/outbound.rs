@@ -43,6 +43,26 @@ pub type UdpSocketFactory = Arc<dyn Fn(SocketAddr) -> std::io::Result<std::net::
 /// instead of pinning the address resolved when the outbound was built. It is
 /// only consulted on reconnect; the initial connection uses `peer_addr`. The
 /// error is only logged, so it is intentionally dependency-free.
+/// Wraps the endpoint's UDP socket before quinn takes it.
+///
+/// Wind calls this with the socket it (or the [`UdpSocketFactory`]) created,
+/// both for the initial endpoint and when the endpoint is rebound. It lets a
+/// consumer interpose on the datagram path, for example to perform sends on a
+/// dedicated thread so the connection driver is not blocked in `sendmsg`.
+pub type SocketWrapper =
+	Arc<dyn Fn(Box<dyn quinn::AsyncUdpSocket>) -> std::io::Result<Box<dyn quinn::AsyncUdpSocket>> + Send + Sync + 'static>;
+
+/// Wraps the QUIC client crypto config before it is handed to quinn.
+///
+/// Lets a consumer interpose on packet protection, for example to defer
+/// 1-RTT encryption to the thread that sends the datagrams.
+/// The wrapper must delegate TLS handshakes to the supplied config so that
+/// initial connections and reconnects preserve its key exchange preferences,
+/// including offering X25519MLKEM768 first when post-quantum preference is
+/// enabled.
+pub type CryptoWrapper =
+	Arc<dyn Fn(Arc<dyn quinn::crypto::ClientConfig>) -> Arc<dyn quinn::crypto::ClientConfig> + Send + Sync + 'static>;
+
 pub type PeerResolver =
 	Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<SocketAddr, String>> + Send>> + Send + Sync + 'static>;
 
@@ -93,6 +113,11 @@ pub struct TuicOutboundOpts {
 	/// specific interface. When `None`, Wind binds an ephemeral socket on the
 	/// unspecified address matching the peer's address family.
 	pub socket_factory: Option<UdpSocketFactory>,
+	/// Optional wrapper for the endpoint's socket; see [`SocketWrapper`].
+	pub socket_wrapper: Option<SocketWrapper>,
+	/// Optional wrapper for the QUIC client crypto config; see
+	/// [`CryptoWrapper`].
+	pub crypto_wrapper: Option<CryptoWrapper>,
 }
 
 /// Optional Quinn packetization tuning. None preserves backend defaults.
@@ -244,10 +269,15 @@ impl TuicOutbound {
 				None => super::tls::tls_config(&opts, prefer_post_quantum)?,
 			};
 
-			let mut client_config = quinn::ClientConfig::new(Arc::new(
+			let crypto: Arc<dyn quinn::crypto::ClientConfig> = Arc::new(
 				quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
 					.map_err(|e| eyre::eyre!("Failed to build QUIC client config: {e}"))?,
-			));
+			);
+			let crypto = match &opts.crypto_wrapper {
+				Some(wrap) => wrap(crypto),
+				None => crypto,
+			};
+			let mut client_config = quinn::ClientConfig::new(crypto);
 			let mut transport_config = quinn::TransportConfig::default();
 			transport.apply(&mut transport_config)?;
 			transport_config
@@ -287,7 +317,12 @@ impl TuicOutbound {
 			.await
 			.map_err(|e| eyre::eyre!("Failed to create UDP socket for {}: {}", peer_addr, e))?;
 
-		let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(TokioRuntime))?;
+		let endpoint = quinn::Endpoint::new_with_abstract_socket(
+			quinn::EndpointConfig::default(),
+			None,
+			wrap_socket(socket, opts.socket_wrapper.as_ref())?,
+			Arc::new(TokioRuntime),
+		)?;
 		endpoint.set_default_client_config(client_config);
 
 		// Establish and authenticate the initial connection. The reconnect
@@ -320,6 +355,7 @@ impl TuicOutbound {
 		let reconnect = self.opts.reconnect.clone();
 		let peer_resolver = self.opts.peer_resolver.clone();
 		let socket_factory = self.opts.socket_factory.clone();
+		let socket_wrapper = self.opts.socket_wrapper.clone();
 		let ctx = self.ctx.clone();
 		let udp_session = self.udp_session.clone();
 
@@ -347,6 +383,7 @@ impl TuicOutbound {
 					&auth,
 					zero_rtt,
 					socket_factory.as_ref(),
+					socket_wrapper.as_ref(),
 					&reconnect,
 					&shutdown,
 				)
@@ -387,6 +424,19 @@ impl TuicOutbound {
 /// (interface binding, Linux `SO_MARK`) are applied. Otherwise binds an
 /// ephemeral socket on the unspecified address matching the peer's family:
 /// a quinn endpoint bound to `0.0.0.0` cannot dial an IPv6 peer.
+/// Hands `socket` to quinn's runtime and applies the consumer's wrapper.
+fn wrap_socket(
+	socket: std::net::UdpSocket,
+	wrapper: Option<&SocketWrapper>,
+) -> std::io::Result<Box<dyn quinn::AsyncUdpSocket>> {
+	use quinn::Runtime as _;
+	let socket = TokioRuntime.wrap_udp_socket(socket)?;
+	match wrapper {
+		Some(wrap) => wrap(socket),
+		None => Ok(socket),
+	}
+}
+
 async fn bind_endpoint_socket(peer: SocketAddr, factory: Option<&UdpSocketFactory>) -> std::io::Result<std::net::UdpSocket> {
 	match factory {
 		Some(factory) => factory(peer),
@@ -488,6 +538,7 @@ async fn reconnect_loop(
 	auth: &(Uuid, Arc<[u8]>),
 	zero_rtt: bool,
 	socket_factory: Option<&UdpSocketFactory>,
+	socket_wrapper: Option<&SocketWrapper>,
 	reconnect: &ReconnectConfig,
 	shutdown: &CancellationToken,
 ) -> Option<QuinnConnection> {
@@ -517,7 +568,8 @@ async fn reconnect_loop(
 			if family_changed {
 				match bind_endpoint_socket(current_peer, socket_factory).await {
 					Ok(socket) => {
-						if let Err(e) = endpoint.rebind(socket) {
+						let rebound = wrap_socket(socket, socket_wrapper).and_then(|socket| endpoint.rebind_abstract(socket));
+						if let Err(e) = rebound {
 							warn!(target: "tuic_out", "Failed to rebind endpoint socket for {current_peer}: {e}");
 						}
 					}
@@ -698,6 +750,8 @@ mod tests {
 			max_idle_time: None,
 			udp_relay_mode: UdpRelayMode::Native,
 			socket_factory: None,
+			socket_wrapper: None,
+			crypto_wrapper: None,
 		};
 
 		let err = match tokio::time::timeout(
