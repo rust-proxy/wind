@@ -31,7 +31,7 @@ Wind is a Rust 2024 workspace. Its crates are intentionally split by layer:
 | `crates/wind-acme/` | ACME resolvers, HTTP-01 provisioning, and self-signed certificate support |
 | `crates/wind-test/` | Shared protocol tests and benchmarks |
 | `forks/quiche/` | Patched quiche Git submodule; also supplies the workspace's `datagram-socket` and `tokio-quiche` patches |
-| `forks/rustls-acme/` | rustls-acme Git submodule used as the reference/editing checkout for the pinned Git dependency |
+| `forks/rustls-acme/` | Historical reference for resolver cache compatibility |
 
 Search for an existing abstraction, configuration type, test helper, or backend
 implementation before adding one. Keep protocol-neutral behavior in

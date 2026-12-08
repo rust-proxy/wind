@@ -1,45 +1,23 @@
-//! ACME certificate management for the wind proxy framework.
-//!
-//! Two strategies are provided behind features:
-//!
-//! - `resolver` (default): a [`rustls_acme`]-backed background renewal state
-//!   machine returning a `rustls` cert resolver — see [`resolver`]. Used by the
-//!   rustls-based (quinn) backend.
-//! - `http01`: file-backed HTTP-01 provisioning and automatic renewal
-//!   ([`http01`]), plus self-signed generation ([`selfsigned`]). Consumers can
-//!   subscribe to matching PEM certificate chains and private keys.
-//!
-//! [`is_valid_domain`] is always available.
-
-/// File-backed HTTP-01 certificate provisioning and automatic renewal.
+//! HTTP-01 certificate management using AsterACME.
+//! The resolver and file-backed entry points share the same issuance service.
+#[cfg(any(feature = "resolver", feature = "http01"))]
+mod account;
+#[cfg(any(feature = "resolver", feature = "http01"))]
+mod challenge;
 #[cfg(feature = "http01")]
 pub mod http01;
-/// `rustls-acme`-backed resolver flow with background renewal.
+#[cfg(any(feature = "resolver", feature = "http01"))]
+mod issuance;
+#[cfg(any(feature = "resolver", feature = "http01"))]
+mod pem;
 #[cfg(feature = "resolver")]
 pub mod resolver;
-/// Self-signed certificate generation to disk.
 #[cfg(feature = "http01")]
 pub mod selfsigned;
-
+#[cfg(any(feature = "resolver", feature = "http01"))]
+mod state;
 #[cfg(feature = "resolver")]
 pub use resolver::{CertPem, start_acme_with_cert};
-
-/// Write a TLS private key to disk with owner-only permissions.
-///
-/// On Unix the file is restricted to mode `0600` so other local users cannot
-/// read the key (a plain `fs::write` leaves it at the process umask, typically
-/// `0644`). On other platforms this is a normal write.
-#[cfg(feature = "http01")]
-pub(crate) async fn write_key_file(path: &std::path::Path, contents: &[u8]) -> eyre::Result<()> {
-	tokio::fs::write(path, contents).await?;
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-
-		tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
-	}
-	Ok(())
-}
 
 /// Check if a domain name is valid for ACME certificate issuance.
 pub fn is_valid_domain(hostname: &str) -> bool {

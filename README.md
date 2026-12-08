@@ -33,7 +33,7 @@ Wind is organized as a layered Cargo workspace:
 Two Git submodules live under `forks/` as reference and editing checkouts for upstream forks:
 
 - `forks/quiche`: patched `rust-proxy/quiche` supplying the workspace `[patch.crates-io]` entries for `quiche`, `tokio-quiche`, and `datagram-socket`.
-- `forks/rustls-acme`: forked `rustls-acme` consumed via a pinned Git dependency.
+- `forks/rustls-acme`: historical implementation of the resolver cache format supported by `wind-acme`.
 
 ## Quick start (CLI)
 
@@ -150,7 +150,7 @@ Wind documents its runtime state transitions and formally verifies core protocol
 
 ## Development
 
-Requires Rust 1.85+ (Edition 2024). Code formatting uses nightly `rustfmt` with hard tabs (see [`rustfmt.toml`](rustfmt.toml)).
+Building the full workspace, including `wind-acme`, requires Rust 1.99.1 or later (Edition 2024). Code formatting uses nightly `rustfmt` with hard tabs (see [`rustfmt.toml`](rustfmt.toml)).
 
 ```sh
 cargo +nightly fmt --all --check

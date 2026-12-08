@@ -4,35 +4,25 @@
 use std::path::Path;
 
 use eyre::Result;
-use tokio::fs;
+
+use crate::pem::CertificatePem;
 
 /// Generate a self-signed certificate and write it to disk if the files don't
 /// already exist. The QUIC listener loads TLS material from file paths, so both
 /// backends consume the same on-disk PEMs.
 pub async fn ensure_self_signed_cert_files(hostname: &str, cert_path: &Path, key_path: &Path) -> Result<()> {
-	// Reuse the existing pair only if the cert is still fresh. These certs have
-	// a ~45-day validity, so returning early merely because the files exist
-	// would serve an expired cert forever after the first 45 days.
-	if cert_path.exists()
-		&& key_path.exists()
-		&& let Ok(cert_pem) = fs::read(cert_path).await
-		&& let Ok(not_after) = crate::http01::cert_not_after(&cert_pem)
-		&& !crate::http01::should_renew(not_after, time::OffsetDateTime::now_utc())
+	if let Some((_, expiry)) = CertificatePem::cached(cert_path, key_path).await?
+		&& expiry.file_renew_at() > time::OffsetDateTime::now_utc()
 	{
 		return Ok(());
 	}
-	let (cert, key_pair) = generate_short_lived_self_signed(hostname)?;
-	let cert_pem = cert.pem();
-	let key_pem = key_pair.serialize_pem();
-
-	if let Some(parent) = cert_path.parent() {
-		fs::create_dir_all(parent).await?;
+	let (cert, key) = generate_short_lived_self_signed(hostname)?;
+	CertificatePem {
+		chain: cert.pem().into_bytes(),
+		key: key.serialize_pem().into_bytes(),
 	}
-	if let Some(parent) = key_path.parent() {
-		fs::create_dir_all(parent).await?;
-	}
-	fs::write(cert_path, cert_pem.as_bytes()).await?;
-	crate::write_key_file(key_path, key_pem.as_bytes()).await?;
+	.install(cert_path, key_path)
+	.await?;
 	Ok(())
 }
 
