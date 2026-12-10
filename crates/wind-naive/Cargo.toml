@@ -30,7 +30,7 @@ download-static = ["libcronet/download-static"]
 vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false, features = ["alloc"] }
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 # Cronet-based networking
-libcronet = { version = "0.2", default-features = false, features = ["tokio"] }
+libcronet = { version = "0.2", git = "https://github.com/rust-proxy/cronet-rs", rev = "1e83a9ec112bc19da3abc72ffc2c2e75849e29a9", default-features = false, features = ["tokio"] }
 
 # Wind core abstractions
 wind-core = { path = "../wind-core" }
