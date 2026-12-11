@@ -325,6 +325,20 @@ mod tests {
 	}
 
 	#[test]
+	fn geoip_ipv4_mapped_ipv6_matches_embedded_ipv4() {
+		let (_tmp, geo) = open_fixture();
+		let ip = geo.geoip_lookup();
+
+		for (native, mapped) in [("8.8.8.8", "::ffff:8.8.8.8"), ("9.9.9.9", "::ffff:9.9.9.9")] {
+			let native = native.parse::<IpAddr>().unwrap();
+			let mapped = mapped.parse::<IpAddr>().unwrap();
+			for country in ["US", "CN"] {
+				assert_eq!(ip(country, mapped), ip(country, native), "{mapped} must use the policy for {native}");
+			}
+		}
+	}
+
+	#[test]
 	fn geoip_overlapping_countries() {
 		// Regression: 104.16.0.1 is in both US /12 and CLOUDFLARE /13. The old
 		// first-match scan could report only one of them.

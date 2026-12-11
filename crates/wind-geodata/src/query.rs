@@ -230,6 +230,9 @@ impl ArchivedGeoIpIndex {
 			return false;
 		};
 		let c = &self.countries[idx];
+		// Dispatch by endpoint identity so an IPv4-mapped IPv6 spelling cannot
+		// bypass the IPv4 ranges used by GeoIP policy.
+		let ip = ip.to_canonical();
 		match ip {
 			std::net::IpAddr::V4(v4) => {
 				let addr = u32::from(v4);
