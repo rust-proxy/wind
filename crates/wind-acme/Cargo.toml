@@ -27,6 +27,8 @@ issuance = [
     "dep:sha2",
     "dep:socket2",
     "dep:tempfile",
+    "dep:rustix",
+    "dep:uuid",
     "dep:time",
     "dep:tokio",
     "dep:tokio-util",
@@ -55,6 +57,10 @@ tokio = { version = "1", features = ["macros", "net", "time", "rt", "fs", "sync"
 tokio-util = { version = "0.7", features = ["rt"], optional = true }
 tracing = { version = "0.1", optional = true }
 x509-parser = { version = "0.18", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }

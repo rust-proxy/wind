@@ -9,6 +9,8 @@ pub mod http01;
 #[cfg(any(feature = "resolver", feature = "http01"))]
 mod issuance;
 #[cfg(any(feature = "resolver", feature = "http01"))]
+mod output;
+#[cfg(any(feature = "resolver", feature = "http01"))]
 mod pem;
 #[cfg(feature = "resolver")]
 pub mod resolver;

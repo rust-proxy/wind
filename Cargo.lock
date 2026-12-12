@@ -6066,6 +6066,7 @@ dependencies = [
  "hex",
  "rcgen",
  "reqwest",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
@@ -6076,6 +6077,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "x509-parser",
 ]
 

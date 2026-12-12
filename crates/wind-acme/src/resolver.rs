@@ -23,7 +23,8 @@ use tracing::{info, warn};
 use crate::{
 	account::LegacyKey,
 	issuance::{Directory, Issuer},
-	pem::{Validity, stage_pem},
+	output::Output,
+	pem::Validity,
 };
 
 /// PKCS#8 private key followed by its certificate chain, in PEM format.
@@ -128,8 +129,7 @@ async fn renew(issuer: Issuer, cache: PathBuf, publication: Publication) {
 			let due = publication.publish(pem.clone())?;
 			let path = cache.clone();
 			if let Err(error) = tokio::task::spawn_blocking(move || -> Result<()> {
-				let (file, path) = stage_pem(&path, &pem, true)?;
-				file.persist(path)?;
+				Output::open(&path)?.stage(&pem, true)?.publish()?;
 				Ok(())
 			})
 			.await?
