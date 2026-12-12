@@ -306,11 +306,18 @@ impl fmt::Debug for MatchContext<'_> {
 	}
 }
 
+/// DNS absolute names and their undotted spellings share a policy key.
+/// Preserve the original spelling for DNS resolution (search-list semantics).
+pub fn policy_domain(name: &str) -> &str {
+	name.strip_suffix('.').unwrap_or(name)
+}
+
 impl Rule {
 	/// Returns `true` if this rule matches the given context.
 	pub fn matches(&self, ctx: &MatchContext) -> bool {
+		let domain = ctx.domain.map(policy_domain);
 		match &self.rule_type {
-			RuleType::Domain(d) => ctx.domain.is_some_and(|h| h.eq_ignore_ascii_case(d)),
+			RuleType::Domain(d) => domain.is_some_and(|h| h.eq_ignore_ascii_case(policy_domain(d))),
 
 			// `suffix` and `kw` are already lowercased at parse time
 			// (`parse_type` normalises both DOMAIN-SUFFIX and DOMAIN-KEYWORD
@@ -318,23 +325,20 @@ impl Rule {
 			// compare on the haystack — no `to_ascii_lowercase()` allocation,
 			// no `format!()` to build a `.suffix` string. Previously a
 			// hot-path call here allocated TWO `String`s per evaluation.
-			RuleType::DomainSuffix(suffix) => ctx.domain.is_some_and(|h| ascii_ci_ends_with_dot_or_eq(h, suffix)),
+			RuleType::DomainSuffix(suffix) => domain.is_some_and(|h| ascii_ci_ends_with_dot_or_eq(h, policy_domain(suffix))),
 
-			RuleType::DomainKeyword(kw) => ctx.domain.is_some_and(|h| ascii_ci_contains(h, kw)),
+			RuleType::DomainKeyword(kw) => domain.is_some_and(|h| ascii_ci_contains(h, kw)),
 
 			// Regex is compiled ONCE at parse time (`compile_wildcard`) and
 			// stored on the rule. The previous implementation recompiled the
 			// regex (and lowercased both operands) on every single match
 			// evaluation, which is extremely expensive on the routing hot
 			// path.
-			RuleType::DomainWildcard(p) => ctx.domain.is_some_and(|h| p.re.is_match(h)),
+			RuleType::DomainWildcard(p) => domain.is_some_and(|h| p.re.is_match(h)),
 
-			RuleType::DomainRegex(re) => ctx.domain.is_some_and(|h| re.is_match(h)),
+			RuleType::DomainRegex(re) => domain.is_some_and(|h| re.is_match(h)),
 
-			RuleType::GeoSite(site) => ctx
-				.domain
-				.and_then(|d| ctx.geosite_lookup.map(|f| f(site, d)))
-				.unwrap_or(false),
+			RuleType::GeoSite(site) => domain.and_then(|d| ctx.geosite_lookup.map(|f| f(site, d))).unwrap_or(false),
 
 			RuleType::IpCidr(net) => ctx.dst_ip.is_some_and(|ip| net_contains_ip(net, ip)),
 
@@ -494,6 +498,15 @@ impl Rule {
 		// `REJECT` rules an operator relies on — so reject it at parse time
 		// exactly like the existing empty `AND`/`OR`/`NOT` groups below.
 		let upper = type_str.to_ascii_uppercase();
+		let value = if matches!(upper.as_str(), "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-WILDCARD") {
+			let name = policy_domain(value);
+			if name.ends_with('.') || name.is_empty() && !value.is_empty() {
+				return Err(RuleParseError::InvalidFormat(format!("{upper} rule requires a valid domain")));
+			}
+			name
+		} else {
+			value
+		};
 		if value.is_empty() && matches!(upper.as_str(), "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD") {
 			return Err(RuleParseError::InvalidFormat(format!(
 				"{upper} rule requires a non-empty value"
@@ -1002,6 +1015,21 @@ fn split_top_level(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn policy_ignores_one_dns_root_dot() {
+		for line in ["DOMAIN,example.test.,reject", "DOMAIN-SUFFIX,example.test.,reject"] {
+			let rule = Rule::parse(line).unwrap();
+			for host in ["EXAMPLE.TEST", "example.test."] {
+				assert!(rule.matches(&MatchContext {
+					domain: Some(host),
+					..Default::default()
+				}));
+			}
+		}
+		assert!(Rule::parse("DOMAIN,.,reject").is_err());
+		assert!(Rule::parse("DOMAIN-SUFFIX,test..,reject").is_err());
+	}
 
 	#[test]
 	fn parse_domain_exact() {

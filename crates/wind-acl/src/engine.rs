@@ -129,7 +129,7 @@ impl AclEngine {
 	async fn guarded_target(&self, ctx: &FlowContext) -> eyre::Result<(TargetAddr, Option<String>)> {
 		let mut target = ctx.target.clone();
 		if let TargetAddr::Domain(name, port) = &target
-			&& let Ok(ip) = name.parse::<IpAddr>()
+			&& let Ok(ip) = wind_rule::policy_domain(name).parse::<IpAddr>()
 		{
 			target = SocketAddr::new(ip, *port).into();
 		}
@@ -153,6 +153,13 @@ impl AclEngine {
 	}
 
 	async fn do_route(&self, ctx: &FlowContext, domain: Option<&str>) -> eyre::Result<(RouteAction, TargetAddr)> {
+		// Reject empty labels before resolution, including malformed names
+		// from a sniffer. A single terminal DNS root label is valid.
+		let invalid = |name: &str| wind_rule::policy_domain(name).split('.').any(str::is_empty);
+		if domain.is_some_and(invalid) || matches!(&ctx.target,TargetAddr::Domain(name,_) if invalid(name)) {
+			return Ok((RouteAction::Reject("invalid domain".into()), ctx.target.clone()));
+		}
+
 		// Resolve and check once; rules still see the original domain, while
 		// the outbound receives only the exact address that passed the guards.
 		let (mut target, rejected) = self.guarded_target(ctx).await?;

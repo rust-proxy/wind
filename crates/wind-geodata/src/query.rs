@@ -173,6 +173,10 @@ impl ArchivedGeoSiteIndex {
 		let cat = &self.categories[idx];
 
 		// Domains are stored lowercase; normalise the query once and reuse it.
+		let domain = domain.strip_suffix('.').unwrap_or(domain);
+		if domain.is_empty() || domain.ends_with('.') {
+			return false;
+		}
 		let domain = domain.to_ascii_lowercase();
 
 		let exact_start = cat.exact_start.to_native() as usize;

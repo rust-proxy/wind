@@ -110,7 +110,7 @@ Library callers using `wind-socks` directly can choose a listener mode with `Soc
 
 SOCKS, HTTP, mixed and TCP tunnel listeners share a default limit of 4,096 live connections and 512 per source IP. Excess connections close before a task starts. Protocol detection and SOCKS negotiation share a 15-second deadline. HTTP headers and authentication each have a 15-second timeout. Established tunnels have no handshake deadline. Library callers can share or customize limits with `TcpAdmission::new` and `with_admission`, and adjust negotiation with `SocksInbound::with_handshake_timeout`.
 
-For library users, `AclEngine` checks each UDP destination while keeping the first outbound. Configure an ACL resolver when using destination IP rules. A hostname that reaches such a rule is resolved once and the checked address is passed to the outbound. Missing DNS configuration or lookup failure stops forwarding. Earlier domain matches avoid that lookup, and `no-resolve` rules only use already known addresses.
+For library users, `AclEngine` checks each UDP destination while keeping the first outbound. Configure an ACL resolver when using destination IP rules. A hostname that reaches such a rule is resolved once and the checked address is passed to the outbound. Missing DNS configuration or lookup failure stops forwarding. Policy matching ignores one trailing DNS root dot, including on sniffed names. The resolver still receives the absolute spelling. Earlier domain matches avoid that lookup, and `no-resolve` rules only use already known addresses.
 
 ## QUIC backends
 

@@ -16,7 +16,7 @@
 use std::{net::IpAddr, sync::Arc};
 
 use wind_core::RouteAction;
-use wind_rule::{MatchContext, Rule, net_contains_ip};
+use wind_rule::{MatchContext, Rule, net_contains_ip, policy_domain};
 
 use crate::{
 	matches::{Leaf, PredicateOracle, TypedFields},
@@ -41,11 +41,12 @@ impl Ruleset {
 
 	/// A prefix compiled with a Return policy can defer to the post-DNS rules.
 	pub(crate) fn route_optional(&self, ctx: &MatchContext) -> Option<RouteAction> {
+		let domain = ctx.domain.map(policy_domain);
 		let ports = (ctx.src_port, ctx.dst_port);
 		let test = |leaf: Leaf<'_>| match leaf {
-			Leaf::Exact(d) => ctx.domain.is_some_and(|host| host.eq_ignore_ascii_case(d)),
-			Leaf::Suffix(s) => ctx.domain.is_some_and(|host| ascii_ci_ends_with_dot_or_eq(host, s)),
-			Leaf::Keyword(k) => ctx.domain.is_some_and(|host| ascii_ci_contains(host, k)),
+			Leaf::Exact(d) => domain.is_some_and(|host| host.eq_ignore_ascii_case(policy_domain(d))),
+			Leaf::Suffix(s) => domain.is_some_and(|host| ascii_ci_ends_with_dot_or_eq(host, policy_domain(s))),
+			Leaf::Keyword(k) => domain.is_some_and(|host| ascii_ci_contains(host, k)),
 			Leaf::Ip(side, net) => side_ip(ctx, side).is_some_and(|ip| net_contains_ip(net, ip)),
 			Leaf::Port(side, range) => crate::port_map::port_hit(range, routing::key(ports, side)),
 			Leaf::Proto(n) => ctx.network.is_some_and(|nn| nn == n),

@@ -49,7 +49,11 @@ fn build_geosite(list: &GeoSiteList) -> Result<GeoSiteIndex, GeoDataError> {
 		let entry = by_name.entry(site.country_code.to_ascii_uppercase()).or_default();
 
 		for domain in &site.domain {
-			let value = domain.value.to_ascii_lowercase();
+			let mut value = domain.value.to_ascii_lowercase();
+			// Only exact and suffix values are names. Keep keyword punctuation.
+			if matches!(domain.r#type, 2 | 3) && value.ends_with('.') {
+				value.pop();
+			}
 			match domain.r#type {
 				0 => entry.keyword.push(value), // Plain → keyword (substring) match
 				1 => {}                         // Regex → skip (not in flat arrays)

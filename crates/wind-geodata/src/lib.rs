@@ -212,6 +212,9 @@ mod tests {
 		assert!(site("google", "mail.google.com")); // sub-label
 		assert!(site("GOOGLE", "mail.google.com")); // category is case-insensitive
 		assert!(site("google", "a.b.c.google.com"));
+		assert!(site("google", "Mail.Google.Com."));
+		assert!(site("google", "youtube.com."));
+		assert!(!site("google", "google.com.."));
 		assert!(!site("google", "notgoogle.com")); // not a label boundary
 		assert!(!site("google", "google.com.evil.com"));
 	}
@@ -333,7 +336,11 @@ mod tests {
 			let native = native.parse::<IpAddr>().unwrap();
 			let mapped = mapped.parse::<IpAddr>().unwrap();
 			for country in ["US", "CN"] {
-				assert_eq!(ip(country, mapped), ip(country, native), "{mapped} must use the policy for {native}");
+				assert_eq!(
+					ip(country, mapped),
+					ip(country, native),
+					"{mapped} must use the policy for {native}"
+				);
 			}
 		}
 	}

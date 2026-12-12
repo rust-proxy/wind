@@ -32,7 +32,7 @@ fn build_geodata() -> (tempfile::TempPath, Arc<GeoData>) {
 			// type 2 = Domain → suffix match (also matches subdomains).
 			domain: vec![Domain {
 				r#type: 2,
-				value: "google.com".to_string(),
+				value: "google.com.".to_string(),
 				..Default::default()
 			}],
 		}],
@@ -119,4 +119,39 @@ async fn geoip_rule_never_matches_without_geodata() {
 		matches!(engine.route(&fc(&cn)).await.unwrap(), RouteAction::Forward(o) if o == "direct"),
 		"without geodata the geoip rule must not match"
 	);
+}
+
+#[tokio::test]
+async fn ordinary_absolute_and_sniffed_domains_share_the_same_policy() {
+	let (_tmp, geo) = build_geodata();
+	let engine = AclEngine::builder("direct")
+		.clash_rules([
+			"DOMAIN,exact.test.,REJECT",
+			"DOMAIN-SUFFIX,suffix.test,REJECT",
+			"GEOSITE,GOOGLE,REJECT",
+		])
+		.unwrap()
+		.geodata(geo)
+		.build()
+		.unwrap();
+	for name in ["exact.test", "x.suffix.test", "mail.google.com"] {
+		for host in [name.to_owned(), format!("{name}.")] {
+			let target = TargetAddr::Domain(host.clone(), 443);
+			assert!(matches!(engine.route(&fc(&target)).await.unwrap(), RouteAction::Reject(_)));
+			let ip = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
+			assert!(matches!(
+				engine.route_with_sniffed_domain(&fc(&ip), &host).await.unwrap().0,
+				RouteAction::Reject(_)
+			));
+			assert!(engine.prepare_udp_target(&fc(&target)).await.is_err());
+		}
+	}
+	for host in [".", "bad..", "bad..example"] {
+		assert!(matches!(
+			engine.route(&fc(&TargetAddr::Domain(host.into(), 443))).await.unwrap(),
+			RouteAction::Reject(_)
+		));
+	}
+	let absolute = TargetAddr::Domain("allowed.test.".into(), 443);
+	assert_eq!(engine.prepare_udp_target(&fc(&absolute)).await.unwrap(), absolute);
 }
