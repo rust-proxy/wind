@@ -16,3 +16,7 @@ updates:
       actions-dependencies:
         patterns:
           - "*"
+  - package-ecosystem: "docker"
+    directory: "/.github"
+    schedule:
+      interval: monthly
