@@ -80,10 +80,10 @@ pub struct NaiveOutboundOpts {
 	/// Path to a `libcronet` shared library (`libcronet.so`, `cronet.dll`, or
 	/// `libcronet.dylib`).
 	///
-	/// If `None`, the loader tries:
-	///   - Unix: `libcronet.{so,dylib}` from `LD_LIBRARY_PATH` /
-	///     `DYLD_LIBRARY_PATH` or the system default, `./libcronet.{so,dylib}`,
-	///     then `/usr/local/lib` and `/opt/cronet`;
+	/// An explicit path must be absolute and disables fallback. With no path,
+	/// try a verified build-time download first, then trusted install
+	/// locations:
+	///   - Unix: /usr/local/lib and /opt/cronet.
 	///   - Windows: `libcronet.dll` and `cronet.dll` in the directory
 	///     containing the running executable. The current directory and `PATH`
 	///     are not searched implicitly.
@@ -380,21 +380,11 @@ async fn relay_uot(
 
 /// Default search paths for `libcronet` (dynamic loading only).
 #[cfg(target_vendor = "apple")]
-const CRONET_SEARCH_PATHS: &[&str] = &[
-	"libcronet.dylib",
-	"./libcronet.dylib",
-	"/usr/local/lib/libcronet.dylib",
-	"/opt/cronet/libcronet.dylib",
-];
+const CRONET_SEARCH_PATHS: &[&str] = &["/usr/local/lib/libcronet.dylib", "/opt/cronet/libcronet.dylib"];
 
 /// Default search paths for `libcronet` (dynamic loading only).
 #[cfg(all(not(target_vendor = "apple"), not(windows)))]
-const CRONET_SEARCH_PATHS: &[&str] = &[
-	"libcronet.so",
-	"./libcronet.so",
-	"/usr/local/lib/libcronet.so",
-	"/opt/cronet/libcronet.so",
-];
+const CRONET_SEARCH_PATHS: &[&str] = &["/usr/local/lib/libcronet.so", "/opt/cronet/libcronet.so"];
 
 /// Default DLL names for `libcronet` on Windows (dynamic loading only).
 ///
@@ -420,22 +410,34 @@ fn default_cronet_paths() -> Vec<String> {
 }
 
 /// Windows candidates resolved against the executable's directory when it is
-/// known, falling back to bare names otherwise.
+/// known. Without an absolute executable directory there is no safe default.
 #[cfg(windows)]
 fn windows_cronet_paths(exe_dir: Option<&std::path::Path>) -> Vec<String> {
-	match exe_dir {
+	match exe_dir.filter(|dir| dir.is_absolute()) {
 		Some(dir) => CRONET_SEARCH_PATHS
 			.iter()
 			.map(|name| dir.join(name).to_string_lossy().into_owned())
 			.collect(),
-		None => CRONET_SEARCH_PATHS.iter().map(|name| (*name).to_string()).collect(),
+		None => Vec::new(),
 	}
 }
 
-/// Load the `libcronet` shared library.
-///
-/// If `path` is `Some(...)`, that exact path is tried first.  On failure, or
-/// when `path` is `None`, the default search paths are tried.
+fn cronet_candidates(explicit: Option<&str>) -> eyre::Result<Vec<String>> {
+	if let Some(path) = explicit {
+		eyre::ensure!(std::path::Path::new(path).is_absolute(), "cronet_lib_path must be absolute");
+		return Ok(vec![path.to_owned()]);
+	}
+	let mut paths = Vec::new();
+	#[cfg(feature = "download")]
+	if let Some(path) = libcronet::sys::downloaded_library_path() {
+		paths.push(path.to_string());
+	}
+	paths.extend(default_cronet_paths());
+	paths.retain(|path| std::path::Path::new(path).is_absolute());
+	Ok(paths)
+}
+
+/// The first successful load pins Cronet for the lifetime of this process.
 fn load_cronet(path: Option<String>) -> eyre::Result<()> {
 	if libcronet::sys::STATIC_LINKED {
 		return Ok(());
@@ -447,19 +449,7 @@ fn load_cronet(path: Option<String>) -> eyre::Result<()> {
 		return Ok(());
 	}
 
-	// Candidate order: an explicit `cronet_lib_path` wins, then the prebuilt
-	// fetched by `libcronet-sys`'s build script under `--features download`,
-	// then the implicit system search paths.
-	let mut paths: Vec<String> = Vec::new();
-	if let Some(p) = &path {
-		paths.push(p.clone());
-	}
-	#[cfg(feature = "download")]
-	if let Some(p) = libcronet::sys::downloaded_library_path() {
-		paths.push(p.to_string());
-	}
-	paths.extend(default_cronet_paths());
-
+	let paths = cronet_candidates(path.as_deref())?;
 	for lib_path in &paths {
 		match unsafe { load_library(lib_path) } {
 			Ok(()) => {
@@ -478,19 +468,10 @@ fn load_cronet(path: Option<String>) -> eyre::Result<()> {
 		}
 	}
 
-	let mut msg = format!(
-		"Cannot load libcronet. Tried: {}. Please install libcronet and set `cronet_lib_path` in config, or place the shared \
-		 library on the loader search path.",
-		paths.join(", "),
-	);
-	#[cfg(feature = "download")]
-	msg.push_str(
-		" The `download` feature was enabled but no verified prebuilt was available; check the build output for the \
-		 download/checksum error.",
-	);
-	#[cfg(not(feature = "download"))]
-	msg.push_str(" Rebuild with `--features download` to fetch and SHA-256-verify a prebuilt libcronet.");
-	Err(eyre::eyre!("{msg}"))
+	eyre::bail!(
+		"Cannot load libcronet. Tried: {}. Set cronet_lib_path to a trusted absolute path.",
+		paths.join(", ")
+	)
 }
 
 fn warn_on_cronet_conflict(requested: Option<&str>) {
@@ -684,6 +665,22 @@ mod tests {
 		relay.unwrap();
 	}
 
+	#[test]
+	fn cronet_candidates_exclude_ambient_paths_and_disable_explicit_fallback() {
+		assert!(
+			cronet_candidates(None)
+				.unwrap()
+				.iter()
+				.all(|p| std::path::Path::new(p).is_absolute())
+		);
+		for path in ["", "libcronet.so", "./cronet.dll", "../libcronet"] {
+			assert!(cronet_candidates(Some(path)).is_err());
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let missing = dir.path().join("missing").to_string_lossy().into_owned();
+		assert_eq!(cronet_candidates(Some(&missing)).unwrap(), [missing]);
+	}
+
 	#[cfg(windows)]
 	#[test]
 	fn windows_default_paths_live_next_to_the_executable() {
@@ -694,10 +691,7 @@ mod tests {
 			.collect();
 		assert_eq!(windows_cronet_paths(Some(exe_dir)), expected);
 
-		let bare: Vec<String> = ["libcronet.dll", "cronet.dll"]
-			.iter()
-			.map(|name| (*name).to_string())
-			.collect();
-		assert_eq!(windows_cronet_paths(None), bare);
+		assert!(windows_cronet_paths(None).is_empty());
+		assert!(windows_cronet_paths(Some(std::path::Path::new("."))).is_empty());
 	}
 }

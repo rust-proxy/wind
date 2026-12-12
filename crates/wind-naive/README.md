@@ -89,7 +89,7 @@ Dynamic builds load the SagerNet Chromium 154.0.8037.49 shared library at runtim
 |------|---------|
 | 1. Get libcronet | Download the shared library for your architecture from [cronet-binaries v154.0.8037.49](https://github.com/rust-proxy/cronet-binaries/releases/tag/v154.0.8037.49) |
 | 2. Place it | `cp libcronet-linux-amd64.so /usr/local/lib/libcronet.so` (x86-64) |
-| 3. Set path | `cronet_lib_path: "/usr/local/lib/libcronet.so"` in config, or `LD_LIBRARY_PATH` |
+| 3. Set path | `cronet_lib_path: "/usr/local/lib/libcronet.so"` in config |
 
 ### Search order
 
@@ -98,15 +98,13 @@ downloaded library, when the `download` feature is enabled, comes first):
 
 ```
 0. <OUT_DIR>/libcronet-<platform>.so   ← only with `--features download`
-1. libcronet.so            ← LD_LIBRARY_PATH / system default
-2. ./libcronet.so          ← CWD
-3. /usr/local/lib/libcronet.so
-4. /opt/cronet/libcronet.so
+1. /usr/local/lib/libcronet.so
+2. /opt/cronet/libcronet.so
 ```
 
 On Windows the default candidates are `<exe directory>\libcronet.dll` and
 `<exe directory>\cronet.dll`; the current directory and `PATH` are not searched.
-Set `cronet_lib_path` to a DLL path or a directory to override them.
+On every platform, an explicit `cronet_lib_path` must be an absolute path to a trusted library or directory. A failed explicit load stops initialization. No working-directory or bare library names are tried.
 
 ## Architecture
 
@@ -116,7 +114,7 @@ Set `cronet_lib_path` to a DLL path or a directory to override them.
      ▼
 NaiveOutbound (libcronet)
      │
-     ├── load_library("libcronet.so")
+     ├── load_library("/usr/local/lib/libcronet.so")
      ├── NaiveClient::start()        ── Cronet engine init
      ├── dial_async(target).await  ── HTTP/2 CONNECT + padding
      │
@@ -176,8 +174,7 @@ the prebuilt library matching the target from
 [rust-proxy/cronet-binaries](https://github.com/rust-proxy/cronet-binaries/releases)
 into `OUT_DIR` and verifies its **SHA-256** against a pinned checksum. No network
 is touched unless the feature is enabled. In dynamic mode the downloaded path is
-tried automatically (after an explicit `cronet_lib_path`, before the system
-search paths); in static mode the archive is staged and linked automatically.
+tried automatically (when `cronet_lib_path` is omitted, before the fixed install paths); in static mode the archive is staged and linked automatically.
 
 ## Half-close end-to-end tests
 
