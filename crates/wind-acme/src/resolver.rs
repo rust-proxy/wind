@@ -107,7 +107,7 @@ impl NextAttempt {
 
 async fn renew(issuer: Issuer, cache: PathBuf, publication: Publication) {
 	let mut next = NextAttempt::Due(OffsetDateTime::now_utc());
-	match tokio::fs::read(&cache).await {
+	match crate::cache::read_pem(&cache).await {
 		Ok(bytes) => match publication.publish(Arc::new(bytes)) {
 			Ok(due) => {
 				info!(domain = issuer.hostname, renew_at = %due, "loaded cached ACME resolver identity");

@@ -120,6 +120,20 @@ impl Output {
 	}
 
 	#[cfg(feature = "http01")]
+	pub fn read_previous(&self) -> io::Result<Vec<u8>> {
+		#[cfg(unix)]
+		let file = File::from(fs::openat(
+			&self.dir,
+			self.name(),
+			OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+			Mode::empty(),
+		)?);
+		#[cfg(not(unix))]
+		let file = aster_acme_cli_storage::state_file::open_regular(&self.path)?;
+		crate::cache::read_file(file, crate::cache::PEM_LIMIT)
+	}
+
+	#[cfg(feature = "http01")]
 	pub fn remove(&self) -> io::Result<()> {
 		#[cfg(unix)]
 		return Ok(fs::unlinkat(&self.dir, self.name(), AtFlags::empty())?);

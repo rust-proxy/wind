@@ -3,6 +3,8 @@
 #[cfg(any(feature = "resolver", feature = "http01"))]
 mod account;
 #[cfg(any(feature = "resolver", feature = "http01"))]
+mod cache;
+#[cfg(any(feature = "resolver", feature = "http01"))]
 mod challenge;
 #[cfg(feature = "http01")]
 pub mod http01;

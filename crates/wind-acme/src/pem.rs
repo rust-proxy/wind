@@ -61,7 +61,7 @@ impl CertificatePem {
 	}
 
 	pub(crate) async fn cached(cert: &Path, key: &Path) -> Result<Option<(Self, Validity)>> {
-		let pair = tokio::try_join!(tokio::fs::read(cert), tokio::fs::read(key));
+		let pair = tokio::try_join!(crate::cache::read_pem(cert), crate::cache::read_pem(key));
 		let (chain, key) = match pair {
 			Ok(pair) => pair,
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -94,13 +94,8 @@ pub(crate) fn persist_pair(cert: &Path, key: &Path, pem: &CertificatePem) -> Res
 		.context("locking certificate/key installation")?;
 	let cert_file = cert.stage(&pem.chain, false)?;
 	let key_file = key.stage(&pem.key, true)?;
-	let previous = match aster_acme_cli_storage::state_file::open_regular(&key.path) {
-		Ok(mut file) => {
-			use std::io::Read;
-			let mut bytes = Vec::new();
-			file.read_to_end(&mut bytes)?;
-			Some(key.stage(&bytes, true)?)
-		}
+	let previous = match key.read_previous() {
+		Ok(bytes) => Some(key.stage(&bytes, true)?),
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
 		Err(e) => return Err(e).context("backing up current private key"),
 	};

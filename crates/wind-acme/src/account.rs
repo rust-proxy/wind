@@ -38,7 +38,7 @@ impl LegacyKey {
 			#[cfg(feature = "resolver")]
 			Self::Pkcs8(path) => path,
 		};
-		let raw = match std::fs::read(path) {
+		let raw = match crate::cache::read(path, crate::cache::LEGACY_KEY_LIMIT) {
 			Ok(raw) => raw,
 			Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
 			Err(e) => return Err(e).context("reading legacy ACME account key"),
