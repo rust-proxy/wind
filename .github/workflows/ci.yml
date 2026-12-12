@@ -22,9 +22,21 @@ env:
   RUSTC_BOOTSTRAP: "1"
 
 jobs:
+  check-pins:
+    name: Check workflow pins
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python3 .github/check_pins.py
+
   build:
     name: Build
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@main
+    needs: [check-pins]
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
     with:
       rust-toolchain: "stable"
       packages: "wind"
@@ -50,9 +62,12 @@ jobs:
 
   release:
     name: Release
+    permissions:
+      contents: write
+      pull-requests: read
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@main
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
     with:
       cliff-config: '.github/cliff.toml'
       create-latest-on-push: true
@@ -61,7 +76,7 @@ jobs:
     name: Docker
     if: github.event_name != 'push' || github.ref_type == 'tag'
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@main
+    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
     with:
       docker-file: '.github/Dockerfile'
       image-name: 'wind'
