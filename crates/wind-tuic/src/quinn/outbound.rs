@@ -222,7 +222,6 @@ impl TuicOutbound {
 		let peer_addr = opts.peer_addr;
 		let server_name = opts.sni.clone();
 
-		super::tls::resolve_crypto_provider()?;
 		info!(target: "tuic_out", "Creating a new outbound");
 		// `gc_interval`/`gc_lifetime` feed `tokio::time::interval` and the
 		// fragment buffer's per-group lifetime. A zero interval would panic on
@@ -238,6 +237,34 @@ impl TuicOutbound {
 		// supervisor would otherwise re-dial in a hot loop instead of waiting.
 		validate_reconnect(&opts.reconnect)?;
 		let client_config = {
+			// Validate transport options before TLS can install a process
+			// default.
+			let mut transport_config = quinn::TransportConfig::default();
+			transport.apply(&mut transport_config)?;
+			transport_config
+				.congestion_controller_factory(congestion_controller_factory(opts.congestion_control))
+				.keep_alive_interval(None);
+			if let Some(v) = opts.max_concurrent_bi_streams {
+				transport_config.max_concurrent_bidi_streams(v.into());
+			}
+			if let Some(v) = opts.max_concurrent_uni_streams {
+				transport_config.max_concurrent_uni_streams(v.into());
+			}
+			if let Some(v) = opts.send_window {
+				transport_config.send_window(v);
+			}
+			if let Some(v) = opts.stream_receive_window {
+				transport_config.stream_receive_window(
+					quinn::VarInt::from_u64(v)
+						.map_err(|_| eyre::eyre!("stream_receive_window {v} exceeds the QUIC VarInt range"))?,
+				);
+			}
+			if let Some(v) = opts.max_idle_time {
+				transport_config.max_idle_timeout(Some(
+					quinn::IdleTimeout::try_from(v).map_err(|_| eyre::eyre!("invalid max_idle_time {v:?}"))?,
+				));
+			}
+
 			// A caller-supplied config wins: it may carry a custom verifier,
 			// mTLS material, ALPN list, or SNI policy the built-in config
 			// cannot express.
@@ -267,31 +294,6 @@ impl TuicOutbound {
 				None => crypto,
 			};
 			let mut client_config = quinn::ClientConfig::new(crypto);
-			let mut transport_config = quinn::TransportConfig::default();
-			transport.apply(&mut transport_config)?;
-			transport_config
-				.congestion_controller_factory(congestion_controller_factory(opts.congestion_control))
-				.keep_alive_interval(None);
-			if let Some(v) = opts.max_concurrent_bi_streams {
-				transport_config.max_concurrent_bidi_streams(v.into());
-			}
-			if let Some(v) = opts.max_concurrent_uni_streams {
-				transport_config.max_concurrent_uni_streams(v.into());
-			}
-			if let Some(v) = opts.send_window {
-				transport_config.send_window(v);
-			}
-			if let Some(v) = opts.stream_receive_window {
-				transport_config.stream_receive_window(
-					quinn::VarInt::from_u64(v)
-						.map_err(|_| eyre::eyre!("stream_receive_window {v} exceeds the QUIC VarInt range"))?,
-				);
-			}
-			if let Some(v) = opts.max_idle_time {
-				transport_config.max_idle_timeout(Some(
-					quinn::IdleTimeout::try_from(v).map_err(|_| eyre::eyre!("invalid max_idle_time {v:?}"))?,
-				));
-			}
 
 			client_config.transport_config(Arc::new(transport_config));
 			client_config

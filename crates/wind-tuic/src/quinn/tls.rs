@@ -9,7 +9,7 @@ use tracing::warn;
 use crate::{Error, quinn::outbound::TuicOutboundOpts};
 
 /// Respect an application-installed provider and use AWS-LC as the fallback.
-pub(super) fn resolve_crypto_provider() -> Result<Arc<CryptoProvider>, Error> {
+fn resolve_crypto_provider() -> Result<Arc<CryptoProvider>, Error> {
 	if CryptoProvider::get_default().is_none() {
 		// Another thread may install its own provider first. Always use the
 		// winner.
@@ -122,7 +122,7 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::*;
-	use crate::quinn::outbound::TuicOutboundOpts;
+	use crate::quinn::outbound::{TuicOutbound, TuicOutboundOpts};
 
 	fn opts_with(alpn: Vec<String>) -> TuicOutboundOpts {
 		TuicOutboundOpts {
@@ -240,6 +240,27 @@ mod tests {
 			.enable_all()
 			.build()
 			.expect("current-thread runtime");
+		// Neither rejected options nor caller-provided TLS need a process
+		// default.
+		let ctx = Arc::new(wind_core::AppContext::default());
+		let mut opts = opts_with(vec!["h3".into()]);
+		opts.stream_receive_window = Some(u64::MAX);
+		let result = rt.block_on(TuicOutbound::new(ctx.clone(), opts));
+		assert!(result.is_err_and(|err| err.to_string().contains("stream_receive_window")));
+		assert!(CryptoProvider::get_default().is_none());
+
+		let mut opts = opts_with(vec!["h3".into()]);
+		let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(rustls::RootCertStore::empty())
+			.with_no_client_auth();
+		opts.client_config = Some(Arc::new(config));
+		opts.socket_factory = Some(Arc::new(|_| Err(std::io::Error::other("stop before dialing"))));
+		let result = rt.block_on(TuicOutbound::new(ctx, opts));
+		assert!(result.is_err_and(|err| err.to_string().contains("stop before dialing")));
+		assert!(CryptoProvider::get_default().is_none());
+
 		let cfg = rt.block_on(async { tls_config(&opts_with(vec!["h3".into()]), false) });
 		// The worker must fail the child (non-zero exit) instead of aborting.
 		let cfg = cfg.expect("tls_config must succeed without a preinstalled default provider");
