@@ -9,7 +9,7 @@ use hyper::{
 	header::{self, HeaderValue},
 	service::service_fn,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{net::TcpStream, task::JoinSet};
 use wind_core::{FlowContext, InboundCallback, UserId, types::TargetAddr};
 
@@ -98,6 +98,7 @@ pub(super) async fn serve(
 	ctx: FlowContext,
 	opts: &SocksInboundOpt,
 	record_auth: impl Fn(&UserId) + Sync,
+	handshake_timeout: std::time::Duration,
 ) -> eyre::Result<()> {
 	// The connection owns its upstream drivers. Dropping it cancels the
 	// drivers even if a client disconnects in the middle of a streamed body.
@@ -110,10 +111,16 @@ pub(super) async fn serve(
 		async move {
 			if opts.requires_password() {
 				if let Some((user, pass)) = credentials(req.headers()) {
-					ctx.user = opts.authenticate(&user, &pass).await;
+					ctx.user = tokio::time::timeout(handshake_timeout, opts.authenticate(&user, &pass))
+						.await
+						.unwrap_or(None);
 				}
 				let Some(user) = &ctx.user else {
 					let mut res = empty(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+					// Do not retain an unauthenticated keep-alive connection to
+					// drain a body.
+					res.headers_mut()
+						.insert(header::CONNECTION, HeaderValue::from_static("close"));
 					res.headers_mut()
 						.insert(header::PROXY_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"Wind\""));
 					return Ok::<_, Infallible>(res);
@@ -168,6 +175,8 @@ pub(super) async fn serve(
 		}
 	});
 	hyper::server::conn::http1::Builder::new()
+		.timer(TokioTimer::new())
+		.header_read_timeout(handshake_timeout)
 		.max_buf_size(32 * 1024)
 		.serve_connection(TokioIo::new(stream), service)
 		.with_upgrades()

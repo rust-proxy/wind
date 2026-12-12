@@ -1,4 +1,9 @@
-use std::future::Future;
+use std::{
+	collections::HashMap,
+	future::Future,
+	net::IpAddr,
+	sync::{Arc, Mutex, OnceLock},
+};
 
 use async_trait::async_trait;
 
@@ -70,4 +75,97 @@ pub trait InboundCallback: Send + Sync + Clone + 'static {
 		stream: impl AbstractTcpStream + 'static,
 	) -> impl Future<Output = eyre::Result<()>> + Send;
 	fn handle_udpstream(&self, ctx: FlowContext, udp_stream: UdpStream) -> impl Future<Output = eyre::Result<()>> + Send;
+}
+
+/// Shared non-blocking admission for TCP listeners. Clone the same limit
+/// across listeners to bound their combined load, including idle handshakes.
+#[derive(Clone)]
+pub struct TcpAdmission {
+	counts: Arc<Mutex<Counts>>,
+	max_sessions: usize,
+	max_per_source: usize,
+}
+
+#[derive(Default)]
+struct Counts {
+	active: usize,
+	sources: HashMap<IpAddr, usize>,
+}
+
+impl Default for TcpAdmission {
+	fn default() -> Self {
+		static GLOBAL: OnceLock<TcpAdmission> = OnceLock::new();
+		GLOBAL.get_or_init(|| Self::new(4096, 512)).clone()
+	}
+}
+
+impl TcpAdmission {
+	/// A zero ceiling disables admission. No waiting task is allocated on
+	/// overflow.
+	pub fn new(max_sessions: usize, max_per_source: usize) -> Self {
+		Self {
+			counts: Arc::default(),
+			max_sessions,
+			max_per_source,
+		}
+	}
+
+	pub fn try_admit(&self, source: IpAddr) -> Option<TcpPermit> {
+		let source = source.to_canonical();
+		let mut counts = self.counts.lock().ok()?;
+		if counts.active >= self.max_sessions || counts.sources.get(&source).copied().unwrap_or_default() >= self.max_per_source
+		{
+			return None;
+		}
+		*counts.sources.entry(source).or_default() += 1;
+		counts.active += 1;
+		Some(TcpPermit {
+			counts: self.counts.clone(),
+			source,
+		})
+	}
+}
+
+/// Keep this permit until the session task exits, including on cancellation.
+#[must_use]
+pub struct TcpPermit {
+	counts: Arc<Mutex<Counts>>,
+	source: IpAddr,
+}
+
+impl Drop for TcpPermit {
+	fn drop(&mut self) {
+		let Ok(mut counts) = self.counts.lock() else { return };
+		counts.active -= 1;
+		if let Some(active) = counts.sources.get_mut(&self.source) {
+			*active -= 1;
+			if *active == 0 {
+				counts.sources.remove(&self.source);
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn shared_admission_releases_source_and_global_capacity_on_abort() {
+		let limits = TcpAdmission::new(2, 1);
+		let first = "192.0.2.1".parse().unwrap();
+		let permit = limits.try_admit(first).unwrap();
+		assert!(limits.clone().try_admit("::ffff:192.0.2.1".parse().unwrap()).is_none());
+		let other = limits.try_admit("192.0.2.2".parse().unwrap()).unwrap();
+		assert!(limits.try_admit("192.0.2.3".parse().unwrap()).is_none());
+		let task = tokio::spawn(async move {
+			let _permit = permit;
+			std::future::pending::<()>().await;
+		});
+		task.abort();
+		assert!(task.await.unwrap_err().is_cancelled());
+		assert!(limits.try_admit(first).is_some());
+		drop(other);
+		assert!(limits.counts.lock().unwrap().sources.is_empty());
+	}
 }

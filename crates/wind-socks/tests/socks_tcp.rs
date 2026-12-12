@@ -85,6 +85,23 @@ async fn spawn_socks(auth: AuthMode) -> (SocketAddr, CancellationToken) {
 }
 
 async fn spawn_listener(mode: InboundMode, auth: AuthMode, outbound: Arc<dyn Outbound>) -> (SocketAddr, CancellationToken) {
+	spawn_limited(
+		mode,
+		auth,
+		outbound,
+		wind_core::TcpAdmission::default(),
+		Duration::from_secs(15),
+	)
+	.await
+}
+
+async fn spawn_limited(
+	mode: InboundMode,
+	auth: AuthMode,
+	outbound: Arc<dyn Outbound>,
+	admission: wind_core::TcpAdmission,
+	timeout: Duration,
+) -> (SocketAddr, CancellationToken) {
 	let (bound, mut address) = tokio::sync::watch::channel(None);
 
 	let opts = SocksInboundOpt {
@@ -98,7 +115,10 @@ async fn spawn_listener(mode: InboundMode, auth: AuthMode, outbound: Arc<dyn Out
 		bound_addr: Some(bound),
 	};
 	let cancel = CancellationToken::new();
-	let inbound = SocksInbound::new(opts, cancel.clone()).with_mode(mode);
+	let inbound = SocksInbound::new(opts, cancel.clone())
+		.with_mode(mode)
+		.with_admission(admission)
+		.with_handshake_timeout(timeout);
 	let mut dispatcher = Dispatcher::new(ForwardRouter);
 	dispatcher.add_handler("default", outbound);
 	tokio::spawn(async move {
@@ -425,4 +445,55 @@ async fn single_protocol_modes_reject_other_protocols() {
 		.unwrap();
 	assert!(!matches!(read, Ok(n) if n >= 2 && buf[..2] == [5,0]));
 	token.cancel();
+}
+
+async fn expect_closed(stream: &mut TcpStream) {
+	let mut data = Vec::new();
+	let closed = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut data)).await;
+	assert!(closed.is_ok(), "session remained open past its deadline");
+}
+
+#[tokio::test]
+async fn idle_detection_incomplete_auth_and_http_headers_expire() {
+	let (addr, cancel) = spawn_limited(
+		InboundMode::Mixed,
+		AuthMode::Password {
+			username: "a".into(),
+			password: "b".into(),
+		},
+		Arc::new(RelayOutbound),
+		wind_core::TcpAdmission::new(8, 8),
+		Duration::from_millis(150),
+	)
+	.await;
+	for partial in [b"".as_slice(), b"\x04", b"\x05\x01\x02", b"GET / HTTP/1.1\r\n"] {
+		let mut stream = TcpStream::connect(addr).await.unwrap();
+		stream.write_all(partial).await.unwrap();
+		expect_closed(&mut stream).await;
+	}
+	cancel.cancel();
+}
+
+#[tokio::test]
+async fn admission_precedes_peek_and_releases_after_command_timeout() {
+	let limit = wind_core::TcpAdmission::new(1, 1);
+	let (addr, cancel) = spawn_limited(
+		InboundMode::Mixed,
+		AuthMode::NoAuth,
+		Arc::new(RelayOutbound),
+		limit,
+		Duration::from_secs(1),
+	)
+	.await;
+	let mut first = TcpStream::connect(addr).await.unwrap();
+	negotiate_no_auth(&mut first).await;
+	let mut second = TcpStream::connect(addr).await.unwrap();
+	tokio::time::timeout(Duration::from_millis(500), expect_closed(&mut second))
+		.await
+		.unwrap();
+	expect_closed(&mut first).await;
+	let mut after = TcpStream::connect(addr).await.unwrap();
+	negotiate_no_auth(&mut after).await;
+	cancel.cancel();
+	expect_closed(&mut after).await;
 }

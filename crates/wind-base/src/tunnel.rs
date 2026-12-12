@@ -63,6 +63,7 @@ const MAX_UDP_TUNNEL_SESSIONS: usize = 4096;
 /// Each accepted connection is handed to the dispatcher via
 /// [`InboundCallback::handle_tcpstream`] with the configured remote target.
 pub struct TunnelTcpInbound {
+	admission: wind_core::TcpAdmission,
 	listen: SocketAddr,
 	remote: TargetAddr,
 	tag: Arc<str>,
@@ -75,6 +76,7 @@ impl TunnelTcpInbound {
 		Self {
 			listen,
 			remote: tuple_target(remote),
+			admission: wind_core::TcpAdmission::default(),
 			tag: "tunnel".into(),
 			listener: tokio::sync::OnceCell::new(),
 			cancel,
@@ -97,6 +99,7 @@ impl TunnelTcpInbound {
 		Ok(Self {
 			listen,
 			remote,
+			admission: wind_core::TcpAdmission::default(),
 			tag: "tunnel".into(),
 			listener: tokio::sync::OnceCell::new_with(Some(TcpListener::from_std(socket)?)),
 			cancel,
@@ -110,6 +113,12 @@ impl TunnelTcpInbound {
 			.get()
 			.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "TCP tunnel is not bound yet"))?
 			.local_addr()
+	}
+
+	/// Use a dedicated limit or share one with other TCP inbounds.
+	pub fn with_admission(mut self, admission: wind_core::TcpAdmission) -> Self {
+		self.admission = admission;
+		self
 	}
 
 	pub fn with_tag(mut self, tag: impl Into<Arc<str>>) -> Self {
@@ -141,6 +150,7 @@ impl<R: Router> AbstractInbound<R> for TunnelTcpInbound {
 				}
 				res = listener.accept() => match res {
 					Ok((stream, peer)) => {
+						let Some(permit) = self.admission.try_admit(peer.ip()) else { continue };
 						let cb = cb.clone();
 						let target = self.remote.clone();
 						let ctx = FlowContext {
@@ -156,6 +166,7 @@ impl<R: Router> AbstractInbound<R> for TunnelTcpInbound {
 						let conn_cancel = self.cancel.child_token();
 						conn_tasks.spawn(
 							async move {
+								let _permit = permit;
 								tokio::select! {
 									_ = conn_cancel.cancelled() => {}
 									res = cb.handle_tcpstream(ctx, stream) => {
@@ -168,7 +179,13 @@ impl<R: Router> AbstractInbound<R> for TunnelTcpInbound {
 							.in_current_span(),
 						);
 					}
-					Err(err) => warn!("[tunnel-tcp] accept error: {err}"),
+					Err(err) => {
+						warn!("[tunnel-tcp] accept error: {err}");
+						tokio::select! {
+							_ = self.cancel.cancelled() => break,
+							_ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+						}
+					}
 				}
 			}
 		}

@@ -1,6 +1,7 @@
 use std::{
 	net::{Ipv4Addr, SocketAddr},
 	sync::Arc,
+	time::Duration,
 };
 
 use async_trait::async_trait;
@@ -8,6 +9,7 @@ use tokio::{
 	io::AsyncReadExt,
 	net::{TcpListener, TcpStream},
 	sync::{mpsc, watch},
+	time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, error, info, warn};
@@ -105,6 +107,8 @@ impl InboundMode {
 }
 
 pub struct SocksInbound {
+	admission: wind_core::TcpAdmission,
+	handshake_timeout: Duration,
 	mode: InboundMode,
 	dual_stack: Option<bool>,
 	max_packet_size: usize,
@@ -152,11 +156,18 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 					let (stream, client_addr) = match res {
 						Err(err) => {
 							error!(target:"[IN] REACTOR", "{:}", err);
+							tokio::select! {
+								_ = self.cancel.cancelled() => break,
+								_ = tokio::time::sleep(Duration::from_millis(100)) => {}
+							}
 							continue;
 						}
 						Ok(conn) => conn,
 					};
 
+					let Some(permit) = self.admission.try_admit(client_addr.ip()) else { continue };
+					let handshake_timeout = self.handshake_timeout;
+					let Some(deadline) = Instant::now().checked_add(handshake_timeout) else { continue };
 					let opts = self.opts.clone();
 					let max_packet_size = self.max_packet_size;
 					let dual_stack = self.dual_stack;
@@ -165,9 +176,10 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 					let conn_cancel = self.cancel.child_token();
 					conn_tasks.spawn(
 						async move {
+							let _permit = permit;
 							let protocol = tokio::select! {
 								_ = conn_cancel.cancelled() => return,
-								p = mode.protocol(&stream) => match p { Some(p) => p, None => return },
+								p = timeout_at(deadline, mode.protocol(&stream)) => match p { Ok(Some(p)) => p, _ => return },
 							};
 							let conn_info = ConnInfo {
 								remote_addr: client_addr,
@@ -178,11 +190,18 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 							// Pre-auth connection veto — no identity exists yet, so
 							// it is reported as a plain accept/reject and never as a
 							// disconnected session.
-							if let Some(ch) = &opts.hooks.connection
-								&& let ConnectDecision::Reject(reason) = ch.on_connect(&conn_info).await
-							{
-								info!(target: "socks_in_handler", "connection from {} rejected by hook: {}", client_addr, reason);
-								return;
+							if let Some(ch) = &opts.hooks.connection {
+								tokio::select! {
+									_ = conn_cancel.cancelled() => return,
+									decision = timeout_at(deadline, ch.on_connect(&conn_info)) => match decision {
+										Ok(ConnectDecision::Accept) => (),
+										Ok(ConnectDecision::Reject(reason)) => {
+											info!(target: "socks_in_handler", "connection from {} rejected by hook: {}", client_addr, reason);
+											return;
+										}
+										Err(_) => return,
+									}
+								}
 							}
 
 							// The identity only exists inside the session, which
@@ -204,7 +223,10 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 									info!(target: "socks_in_handler", "session aborted by shutdown");
 									Ok(())
 								}
-								res = handle_session(opts, stream, client_addr, cb, protocol, record_auth, max_packet_size, dual_stack) => res,
+								res = handle_session(
+									opts, stream, client_addr, cb, protocol, record_auth, max_packet_size,
+									dual_stack, deadline, handshake_timeout,
+								) => res,
 							};
 							if let Err(err) = result {
 								error!(target: "socks_in_handler" , "{:}", err);
@@ -230,6 +252,19 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 }
 
 impl SocksInbound {
+	/// Use a dedicated limit or share one with other TCP inbounds.
+	pub fn with_admission(mut self, admission: wind_core::TcpAdmission) -> Self {
+		self.admission = admission;
+		self
+	}
+
+	/// Limit protocol detection, SOCKS negotiation and HTTP header/auth waits.
+	/// Established tunnels are not subject to the handshake timeout.
+	pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+		self.handshake_timeout = timeout;
+		self
+	}
+
 	pub fn with_mode(mut self, mode: InboundMode) -> Self {
 		self.mode = mode;
 		self
@@ -247,6 +282,8 @@ impl SocksInbound {
 	// `async`. Callers update from `.await` to plain call.
 	pub fn new(opts: SocksInboundOpt, cancel: CancellationToken) -> Self {
 		Self {
+			admission: wind_core::TcpAdmission::default(),
+			handshake_timeout: Duration::from_secs(15),
 			opts: Arc::new(opts),
 			mode: InboundMode::Socks5,
 			dual_stack: None,
@@ -321,6 +358,8 @@ async fn handle_session<C: InboundCallback>(
 	record_auth: impl Fn(&UserId) + Send + Sync,
 	max_packet_size: usize,
 	dual_stack: Option<bool>,
+	deadline: Instant,
+	handshake_timeout: Duration,
 ) -> eyre::Result<()> {
 	let bound = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 0);
 	let mut ctx = FlowContext {
@@ -336,11 +375,11 @@ async fn handle_session<C: InboundCallback>(
 	match protocol {
 		SessionProtocol::Http => {
 			ctx.inbound_type = Some(InboundType::Http);
-			return crate::http::serve(stream, cb, ctx, &opts, record_auth).await;
+			return crate::http::serve(stream, cb, ctx, &opts, record_auth, handshake_timeout).await;
 		}
 		SessionProtocol::Socks4 => {
 			// SOCKS4 has a USERID but no password authentication.
-			let target = wire::read_v4(&mut stream).await;
+			let target = timeout_at(deadline, wire::read_v4(&mut stream)).await?;
 			if opts.requires_password() {
 				wire::v4_status(&mut stream, false).await?;
 				return Ok(());
@@ -351,14 +390,14 @@ async fn handle_session<C: InboundCallback>(
 		}
 		SessionProtocol::Socks5 => {}
 	}
-	let Socks5Admission::Admitted { mut stream, user } = negotiate_socks5(stream, &opts).await? else {
+	let Socks5Admission::Admitted { mut stream, user } = timeout_at(deadline, negotiate_socks5(stream, &opts)).await?? else {
 		return Ok(());
 	};
 	if let Some(id) = &user {
 		record_auth(id);
 	}
 	ctx.user = user;
-	let (cmd, target) = match wire::read_command(&mut stream).await {
+	let (cmd, target) = match timeout_at(deadline, wire::read_command(&mut stream)).await? {
 		Ok(command) => command,
 		Err(error) => {
 			let code = if error.kind() == std::io::ErrorKind::Unsupported {
