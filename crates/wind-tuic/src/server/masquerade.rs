@@ -112,7 +112,7 @@ impl RequestBudget {
 }
 
 fn try_reserve_bytes(used: &AtomicUsize, amount: usize, limit: usize) -> bool {
-	used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+	used.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
 		current.checked_add(amount).filter(|next| *next <= limit)
 	})
 	.is_ok()
