@@ -12,7 +12,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 authors = ["proxy-rs"]
 repository = "https://github.com/rust-proxy/wind"
 edition = "2024"
@@ -21,16 +21,16 @@ readme = "README.md"
 license = "MPL-2.0"
 
 [workspace.dependencies]
-wind-base = { path = "crates/wind-base", version = "=0.2.0" }
-wind-core = { path = "crates/wind-core", version = "=0.2.0", default-features = false }
-wind-geodata = { path = "crates/wind-geodata", version = "=0.2.0" }
-wind-hysteria2 = { path = "crates/wind-hysteria2", version = "=0.2.0", default-features = false }
-wind-naive = { path = "crates/wind-naive", version = "=0.2.0" }
-wind-quic = { path = "crates/wind-quic", version = "=0.2.0", default-features = false }
-wind-rule = { path = "crates/wind-rule", version = "=0.2.0" }
-wind-sniff = { path = "crates/wind-sniff", version = "=0.2.0" }
-wind-socks = { path = "crates/wind-socks", version = "=0.2.0" }
-wind-tuic = { path = "crates/wind-tuic", version = "=0.2.0" }
+wind-base = { path = "crates/wind-base", version = "=0.2.1" }
+wind-core = { path = "crates/wind-core", version = "=0.2.1", default-features = false }
+wind-geodata = { path = "crates/wind-geodata", version = "=0.2.1" }
+wind-hysteria2 = { path = "crates/wind-hysteria2", version = "=0.2.1", default-features = false }
+wind-naive = { path = "crates/wind-naive", version = "=0.2.1" }
+wind-quic = { path = "crates/wind-quic", version = "=0.2.1", default-features = false }
+wind-rule = { path = "crates/wind-rule", version = "=0.2.1" }
+wind-sniff = { path = "crates/wind-sniff", version = "=0.2.1" }
+wind-socks = { path = "crates/wind-socks", version = "=0.2.1" }
+wind-tuic = { path = "crates/wind-tuic", version = "=0.2.1" }
 
 aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
