@@ -528,13 +528,19 @@ mod tests {
 
 	#[tokio::test]
 	async fn proxy_returns_redirect_without_following_it() {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let url = format!("http://{}/", listener.local_addr().unwrap());
 		let serve = async {
 			let (mut stream, _) = listener.accept().await.unwrap();
-			let mut buf = [0; 1024];
-			stream.read_exact(&mut buf[..4]).await.unwrap();
+			// Drain the headers to avoid a TCP reset on Windows.
+			let mut headers = BufReader::new(&mut stream).lines();
+			loop {
+				let line = headers.next_line().await.unwrap().expect("incomplete request headers");
+				if line.is_empty() {
+					break;
+				}
+			}
 			stream
 				.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 				.await
