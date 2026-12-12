@@ -1,8 +1,10 @@
 [package]
 name = "wind-naive"
 version.workspace = true
+repository.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Cronet-backed NaiveProxy outbound and UDP-over-TCP framing for Wind"
 
 [package.metadata.verus]
 verify = true
@@ -27,13 +29,13 @@ download = ["libcronet/download"]
 download-static = ["libcronet/download-static"]
 
 [dependencies]
-vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false, features = ["alloc"] }
+vest_lib = { workspace = true, features = ["alloc"] }
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 # Cronet-based networking
-libcronet = { version = "0.2", git = "https://github.com/rust-proxy/cronet-rs", rev = "1e83a9ec112bc19da3abc72ffc2c2e75849e29a9", default-features = false, features = ["tokio"] }
+libcronet = { version = "0.2", default-features = false, features = ["tokio"] }
 
 # Wind core abstractions
-wind-core = { path = "../wind-core" }
+wind-core = { workspace = true, default-features = true }
 
 # Async runtime
 async-trait = "0.1"
@@ -64,4 +66,4 @@ url = "2"
 time = "0.3"
 
 [build-dependencies]
-vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6" }
+vest.workspace = true

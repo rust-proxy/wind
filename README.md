@@ -30,9 +30,11 @@ Wind is organized as a layered Cargo workspace:
 | `wind-acme` | lib | ACME resolvers, file-backed HTTP-01 provisioning/renewal, and self-signed certificate support |
 | `wind-test` | lib | Shared cross-crate integration tests and benchmarks |
 
-Two Git submodules live under `forks/` as reference and editing checkouts for upstream forks:
+Normal builds resolve external dependencies from crates.io without Python or submodules. See [Maintaining Wind's crates.io forks](patches/README.md) for the pinned upstream sources, patches and packaging tools.
 
-- `forks/quiche`: patched `rust-proxy/quiche` supplying the workspace `[patch.crates-io]` entries for `quiche`, `tokio-quiche`, and `datagram-socket`.
+Two Git submodules remain as historical references:
+
+- `forks/quiche`: previous implementation of the Quiche patches.
 - `forks/rustls-acme`: historical implementation of the resolver cache format supported by `wind-acme`.
 
 ## Quick start (CLI)
@@ -122,7 +124,7 @@ wind-tuic = { git = "https://github.com/rust-proxy/wind", default-features = fal
 
 Enable `quiche` explicitly when defaults are disabled and the Quiche backend is needed.
 
-Building the Quiche backend requires the target's BoringSSL C/C++ toolchain, CMake, and `libclang`; Windows builds also require NASM, and cross builds require the corresponding compiler and sysroot. The workspace patches `quiche`, `tokio-quiche`, and `datagram-socket` to the same pinned Git revision of `rust-proxy/quiche` so every backend consumer receives the same portability fixes.
+Building the Quiche backend requires the target's BoringSSL C/C++ toolchain, CMake, and `libclang`. Windows builds also require NASM, and cross builds require the corresponding compiler and sysroot. The `wind-tokio-quiche` package pins matching releases of `wind-quiche` and `wind-datagram-socket`.
 
 Optional HTTP/3 masquerade forwards only the request path and query to the configured upstream origin. Redirects are relayed to the client without following them on the server.
 
@@ -171,6 +173,12 @@ git submodule update --init --recursive
 ```
 
 AI-assisted contributions must include the `Assisted-by:` commit trailer described in [LLM.md](LLM.md).
+
+## Publishing the workspace
+
+Pushing a `v<workspace version>` tag publishes all workspace crates to crates.io after the CI build succeeds. Configure the repository's `CARGO_REGISTRY_TOKEN` Actions secret with permission to create and update crates. Before tagging, update `workspace.package.version` and the exact internal dependency versions in the root `Cargo.toml`, refresh `Cargo.lock` and verify the archives with `cargo package --workspace --locked --registry crates-io`.
+
+The job skips versions already on crates.io and retries rate-limited uploads when the registry supplies a retry time. [Fork releases](patches/README.md) run separately.
 
 ## License
 

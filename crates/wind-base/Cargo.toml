@@ -3,7 +3,7 @@ name = "wind-base"
 version.workspace = true
 repository.workspace = true
 edition.workspace = true
-description.workspace = true
+description = "Direct, tunnel, load-balancing and loopback transports for Wind"
 license.workspace = true
 
 [package.metadata.verus]
@@ -14,7 +14,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [dependencies]
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
-wind-core = { path = "../wind-core" }
+wind-core = { workspace = true, default-features = true }
 
 tokio = { version = "1", default-features = false, features = ["io-util", "net", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }

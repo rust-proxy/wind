@@ -17,7 +17,7 @@ default = ["client"]
 client = ["dep:async-trait", "dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:quinn-congestions", "dep:serde", "dep:tokio", "dep:wind-quic"]
 
 [dependencies]
-vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false, features = ["alloc"] }
+vest_lib = { workspace = true, features = ["alloc"] }
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 async-trait = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }
@@ -27,8 +27,8 @@ http = { version = "1", optional = true }
 quinn-congestions = { workspace = true, optional = true }
 serde = { version = "1", optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"], optional = true }
-wind-core = { path = "../wind-core", default-features = false }
-wind-quic = { path = "../wind-quic", default-features = false, features = ["quinn", "h3"], optional = true }
+wind-core.workspace = true
+wind-quic = { workspace = true, features = ["quinn", "h3"], optional = true }
 
 [build-dependencies]
-vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6" }
+vest.workspace = true

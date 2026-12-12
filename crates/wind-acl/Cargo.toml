@@ -17,9 +17,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 [dependencies]
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 # Wind framework
-wind-core = { path = "../wind-core" }
-wind-rule = { path = "../wind-rule" }
-wind-geodata = { path = "../wind-geodata" }
+wind-core = { workspace = true, default-features = true }
+wind-rule.workspace = true
+wind-geodata.workspace = true
 
 # Rule parsing / matching
 pest = "2.8"

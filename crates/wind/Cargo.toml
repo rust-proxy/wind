@@ -7,12 +7,12 @@ description = "A proxy tool written in Rust"
 license = "AGPL-3.0-or-later"
 
 [dependencies]
-wind-core = { path = "../wind-core"}
-wind-base = { path = "../wind-base"}
-wind-socks = { path = "../wind-socks"}
-wind-tuic = { path = "../wind-tuic", features = ["quinn"] }
-wind-hysteria2 = { path = "../wind-hysteria2", default-features = false, features = ["client"] }
-wind-naive = { path = "../wind-naive" }
+wind-core = { workspace = true, default-features = true }
+wind-base.workspace = true
+wind-socks.workspace = true
+wind-tuic = { workspace = true, features = ["quinn"] }
+wind-hysteria2 = { workspace = true, features = ["client"] }
+wind-naive.workspace = true
 
 # Async
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "net"] }

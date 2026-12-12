@@ -30,7 +30,8 @@ Wind is a Rust 2024 workspace. Its crates are intentionally split by layer:
 | `crates/wind-naive/` | Cronet-backed Naive outbound |
 | `crates/wind-acme/` | ACME resolvers, HTTP-01 provisioning, and self-signed certificate support |
 | `crates/wind-test/` | Shared protocol tests and benchmarks |
-| `forks/quiche/` | Patched quiche Git submodule; also supplies the workspace's `datagram-socket` and `tokio-quiche` patches |
+| `patches/` | Upstream pins, source patches and packaging tools for the crates.io forks |
+| `forks/quiche/` | Historical reference for the Quiche patches |
 | `forks/rustls-acme/` | Historical reference for resolver cache compatibility |
 
 Search for an existing abstraction, configuration type, test helper, or backend
@@ -93,12 +94,11 @@ editing either one, inspect its own status and instructions and validate it from
 its own root. Do not treat an uncommitted submodule checkout as an ordinary
 directory change.
 
-The workspace intentionally patches `quiche`, `datagram-socket`, and
-`tokio-quiche` to one fixed Git revision of `rust-proxy/quiche`. Keep that
-revision synchronized with the `forks/quiche/` reference and editing submodule.
-Preserve these patches unless the task explicitly replaces them with a verified
-alternative. Initialize submodules only when the
-task requires their contents:
+Wind consumes the forks from crates.io. Maintain the source changes in
+[`patches/`](patches/README.md) and verify them with
+`uv run patches/publish.py --locked`. Keep internal dependency versions in
+`[workspace.dependencies]` aligned with `workspace.package.version` at release.
+Initialize reference submodules only when the task requires their contents:
 
 ```sh
 git submodule update --init --recursive

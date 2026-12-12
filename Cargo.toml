@@ -5,13 +5,8 @@ members = [
     "crates/*",
 ]
 
-# Vendored `[patch.crates-io]` crates live under patches/ but must not be treated
-# as workspace members (otherwise fmt/clippy/-D warnings would apply to upstream
-# code). Excluding them keeps cargo treating them as plain (cap-lint'd) deps.
 exclude = [
     "forks/quiche",
-    "patches/datagram-socket",
-    "patches/tokio-quiche",
     # Historical reference for the resolver cache format.
     "forks/rustls-acme",
 ]
@@ -19,25 +14,33 @@ exclude = [
 [workspace.package]
 version = "0.2.0"
 authors = ["proxy-rs"]
-repository = "https://github.com/proxy-rs/wind"
+repository = "https://github.com/rust-proxy/wind"
 edition = "2024"
 rust-version = "1.85"
 readme = "README.md"
-description = "Placeholder"
 license = "MPL-2.0"
 
-
 [workspace.dependencies]
+wind-base = { path = "crates/wind-base", version = "=0.2.0" }
+wind-core = { path = "crates/wind-core", version = "=0.2.0", default-features = false }
+wind-geodata = { path = "crates/wind-geodata", version = "=0.2.0" }
+wind-hysteria2 = { path = "crates/wind-hysteria2", version = "=0.2.0", default-features = false }
+wind-naive = { path = "crates/wind-naive", version = "=0.2.0" }
+wind-quic = { path = "crates/wind-quic", version = "=0.2.0", default-features = false }
+wind-rule = { path = "crates/wind-rule", version = "=0.2.0" }
+wind-sniff = { path = "crates/wind-sniff", version = "=0.2.0" }
+wind-socks = { path = "crates/wind-socks", version = "=0.2.0" }
+wind-tuic = { path = "crates/wind-tuic", version = "=0.2.0" }
+
 aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-quinn = { git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", default-features = false }
-quinn-congestions = { git = "https://github.com/rust-proxy/quinn-congestions.git", rev = "e481ba670cdb7cd29f7e48bd65ca590f185c04b3", default-features = false }
-
-[patch.crates-io]
-quiche = { git = "https://github.com/rust-proxy/quiche", rev = "4a75e1e0781812cec88aa4d0dd300d2b13546448" }
-datagram-socket = { git = "https://github.com/rust-proxy/quiche", rev = "4a75e1e0781812cec88aa4d0dd300d2b13546448" }
-tokio-quiche = { git = "https://github.com/rust-proxy/quiche", rev = "4a75e1e0781812cec88aa4d0dd300d2b13546448" }
+quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.1", default-features = false }
+quinn-congestions = { version = "=0.1.0", default-features = false }
+quinn-udp = { package = "wind-quinn-udp", version = "=0.1.0-0ebaf7e.1" }
+tokio-quiche = { package = "wind-tokio-quiche", version = "=0.23.0-1" }
+vest = "=0.2.4"
+vest_lib = { package = "wind-vest_lib", version = "=0.2.4-1", default-features = false }
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,22 @@
+# Patches apply in order to the exact Git revision. Each release bumps patch.
+[quiche]
+repository = "https://github.com/cloudflare/quiche"
+rev = "499e8a28828880b43b9c1b4d4a8f9a85c5a98e39"
+crates = ["datagram-socket", "quiche", "tokio-quiche"]
+patches = ["0001-wind-integration.patch", "0002-libc-compatibility.patch"]
+patch = 1
+
+[vest]
+repository = "https://github.com/secure-foundations/vest"
+rev = "2c7a32e304d7b1bfd8a93fa0dd48367b3f3126bc"
+crates = ["vest_lib"]
+patches = ["0001-support-32bit.patch"]
+patch = 1
+
+[quinn]
+repository = "https://github.com/Tipuch/quinn"
+rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
+crates = ["quinn-udp", "quinn-proto", "quinn"]
+patches = []
+patch = 1
+version = "0.1.0"

@@ -1279,18 +1279,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "datagram-socket"
-version = "0.8.1"
-source = "git+https://github.com/rust-proxy/quiche?rev=4a75e1e0781812cec88aa4d0dd300d2b13546448#4a75e1e0781812cec88aa4d0dd300d2b13546448"
-dependencies = [
- "bytes",
- "futures-util",
- "libc",
- "smallvec",
- "tokio",
-]
-
-[[package]]
 name = "debug_panic"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2769,7 +2757,8 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libcronet"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/cronet-rs?rev=1e83a9ec112bc19da3abc72ffc2c2e75849e29a9#1e83a9ec112bc19da3abc72ffc2c2e75849e29a9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6a529b67a8d4791a310d3b628c74de1104bee4585cae882847129169a9c9794"
 dependencies = [
  "libcronet-sys",
  "log",
@@ -2782,7 +2771,8 @@ dependencies = [
 [[package]]
 name = "libcronet-sys"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/cronet-rs?rev=1e83a9ec112bc19da3abc72ffc2c2e75849e29a9#1e83a9ec112bc19da3abc72ffc2c2e75849e29a9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9aa341bde773b043bc0962fc4814e5d78d67185f01d664d4530030a32f896f4"
 dependencies = [
  "libc",
  "libloading",
@@ -3756,32 +3746,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quiche"
-version = "0.30.1"
-source = "git+https://github.com/rust-proxy/quiche?rev=4a75e1e0781812cec88aa4d0dd300d2b13546448#4a75e1e0781812cec88aa4d0dd300d2b13546448"
-dependencies = [
- "boring",
- "boring-sys",
- "bytes",
- "debug_panic",
- "either",
- "enum_dispatch",
- "foreign-types-shared",
- "intrusive-collections",
- "libc",
- "libm",
- "log",
- "octets",
- "qlog",
- "serde",
- "serde_json",
- "serde_with",
- "slab",
- "smallvec",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3790,27 +3754,8 @@ dependencies = [
  "bytes",
  "cfg_aliases",
  "pin-project-lite",
- "quinn-proto 0.11.19",
- "quinn-udp 0.5.16",
- "rustc-hash",
- "rustls",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn"
-version = "0.12.0"
-source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
-dependencies = [
- "bytes",
- "cfg_aliases",
- "pin-project-lite",
- "quinn-proto 0.12.0",
- "quinn-udp 0.6.3 (git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e)",
+ "quinn-proto",
+ "quinn-udp",
  "rustc-hash",
  "rustls",
  "socket2",
@@ -3823,12 +3768,13 @@ dependencies = [
 [[package]]
 name = "quinn-congestions"
 version = "0.1.0"
-source = "git+https://github.com/rust-proxy/quinn-congestions.git?rev=e481ba670cdb7cd29f7e48bd65ca590f185c04b3#e481ba670cdb7cd29f7e48bd65ca590f185c04b3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "912628c5a97b965e634a4dab600d8b94601224f67bb9c459555f7297ab5cb0a1"
 dependencies = [
- "quinn 0.12.0",
- "quinn-proto 0.12.0",
  "rand 0.10.4",
  "rand_pcg",
+ "wind-quinn",
+ "wind-quinn-proto",
 ]
 
 [[package]]
@@ -3855,27 +3801,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quinn-proto"
-version = "0.12.0"
-source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
-dependencies = [
- "aws-lc-rs",
- "bytes",
- "getrandom 0.4.3",
- "lru-slab",
- "rand 0.10.4",
- "rand_pcg",
- "rustc-hash",
- "rustls",
- "rustls-pki-types",
- "slab",
- "thiserror 2.0.21",
- "tinyvec",
- "tracing",
- "web-time",
-]
-
-[[package]]
 name = "quinn-udp"
 version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3884,31 +3809,6 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "quinn-udp"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47091c86514c2e11452cb228dee77037334b99d92a23e4c69aa5982261f39247"
-dependencies = [
- "cfg_aliases",
- "libc",
- "socket2",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "quinn-udp"
-version = "0.6.3"
-source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
-dependencies = [
- "cfg_aliases",
- "libc",
  "socket2",
  "tracing",
  "windows-sys 0.61.2",
@@ -4169,7 +4069,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "pin-project-lite",
- "quinn 0.11.12",
+ "quinn",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
@@ -5216,42 +5116,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-quiche"
-version = "0.23.0"
-source = "git+https://github.com/rust-proxy/quiche?rev=4a75e1e0781812cec88aa4d0dd300d2b13546448#4a75e1e0781812cec88aa4d0dd300d2b13546448"
-dependencies = [
- "anyhow",
- "boring",
- "boring-sys",
- "bytes",
- "crossbeam",
- "datagram-socket",
- "debug_panic",
- "foundations",
- "futures",
- "futures-util",
- "hashlink",
- "ipnetwork",
- "libc",
- "log",
- "nix 0.31.4",
- "octets",
- "pin-project",
- "qlog",
- "quiche",
- "serde",
- "serde_with",
- "slog-scope",
- "slog-stdlog",
- "smallvec",
- "task-killswitch",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tokio-util",
-]
-
-[[package]]
 name = "tokio-rustls"
 version = "0.26.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5785,7 +5649,8 @@ dependencies = [
 [[package]]
 name = "vest"
 version = "0.2.4"
-source = "git+https://github.com/Itsusinn/vest?rev=ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6#ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0997820f7f628d8dfe701e6a4fde54498010d86e3e22ea2099ce0d80be3b32f"
 dependencies = [
  "ariadne",
  "clap",
@@ -5795,14 +5660,6 @@ dependencies = [
  "pest_derive",
  "proc-macro2",
  "quote",
-]
-
-[[package]]
-name = "vest_lib"
-version = "0.2.4"
-source = "git+https://github.com/Itsusinn/vest?rev=ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6#ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6"
-dependencies = [
- "vstd",
 ]
 
 [[package]]
@@ -6105,8 +5962,6 @@ dependencies = [
  "eyre",
  "pin-project-lite",
  "portable-atomic",
- "quinn 0.12.0",
- "quinn-udp 0.6.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "rand 0.10.4",
  "rustls",
  "serde",
@@ -6118,8 +5973,23 @@ dependencies = [
  "uuid",
  "vstd",
  "wind-acl",
+ "wind-quinn",
+ "wind-quinn-udp",
  "wind-rule",
  "wind-sniff",
+]
+
+[[package]]
+name = "wind-datagram-socket"
+version = "0.8.1-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "662f372ed1e9c3540cee8e2de0d57f763006dd67fc11cdde6f29fa5fde3e2768"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "libc",
+ "smallvec",
+ "tokio",
 ]
 
 [[package]]
@@ -6163,10 +6033,10 @@ dependencies = [
  "serde",
  "tokio",
  "vest",
- "vest_lib",
  "vstd",
  "wind-core",
  "wind-quic",
+ "wind-vest_lib",
 ]
 
 [[package]]
@@ -6190,9 +6060,9 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "vest",
- "vest_lib",
  "vstd",
  "wind-core",
+ "wind-vest_lib",
  "windows-sys 0.101.0",
 ]
 
@@ -6211,7 +6081,6 @@ dependencies = [
  "futures-util",
  "h3",
  "portable-atomic",
- "quinn 0.12.0",
  "quinn-congestions",
  "rcgen",
  "rustls",
@@ -6222,10 +6091,93 @@ dependencies = [
  "test-log",
  "thiserror 2.0.21",
  "tokio",
- "tokio-quiche",
  "tokio-util",
  "tracing",
  "wind-core",
+ "wind-quinn",
+ "wind-tokio-quiche",
+]
+
+[[package]]
+name = "wind-quiche"
+version = "0.30.1-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6376a1e3f1a1f313ac889ccd6d84e8affd1c4b58109beb6797278c86c5a94fce"
+dependencies = [
+ "boring",
+ "boring-sys",
+ "bytes",
+ "debug_panic",
+ "either",
+ "enum_dispatch",
+ "foreign-types-shared",
+ "intrusive-collections",
+ "libc",
+ "libm",
+ "log",
+ "octets",
+ "qlog",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "slab",
+ "smallvec",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "wind-quinn"
+version = "0.1.0-0ebaf7e.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "449f9dee081976459b2e4daddaf404614829abd62f5297b9b4bb1263876338cd"
+dependencies = [
+ "bytes",
+ "cfg_aliases",
+ "pin-project-lite",
+ "rustc-hash",
+ "rustls",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "web-time",
+ "wind-quinn-proto",
+ "wind-quinn-udp",
+]
+
+[[package]]
+name = "wind-quinn-proto"
+version = "0.1.0-0ebaf7e.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fd0770e5d9559d01c811b99188d76761c2af518a685b46b02e3d7f400f7c041"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "getrandom 0.4.3",
+ "lru-slab",
+ "rand 0.10.4",
+ "rand_pcg",
+ "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
+ "slab",
+ "thiserror 2.0.21",
+ "tinyvec",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "wind-quinn-udp"
+version = "0.1.0-0ebaf7e.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b956d5bf999db22295d191e6ad6ff56f722c3e28e958854eed2d47acb802a08"
+dependencies = [
+ "cfg_aliases",
+ "libc",
+ "socket2",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6270,9 +6222,9 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vest",
- "vest_lib",
  "vstd",
  "wind-core",
+ "wind-vest_lib",
 ]
 
 [[package]]
@@ -6298,6 +6250,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "wind-tokio-quiche"
+version = "0.23.0-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "771a639ce11bb70f599b289e34acd863612af0ea946d66a4598831e86d831be5"
+dependencies = [
+ "anyhow",
+ "boring",
+ "boring-sys",
+ "bytes",
+ "crossbeam",
+ "debug_panic",
+ "foundations",
+ "futures",
+ "futures-util",
+ "hashlink",
+ "ipnetwork",
+ "libc",
+ "log",
+ "nix 0.31.4",
+ "octets",
+ "pin-project",
+ "qlog",
+ "serde",
+ "serde_with",
+ "slog-scope",
+ "slog-stdlog",
+ "smallvec",
+ "task-killswitch",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "wind-datagram-socket",
+ "wind-quiche",
+]
+
+[[package]]
 name = "wind-tuic"
 version = "0.2.0"
 dependencies = [
@@ -6310,7 +6299,6 @@ dependencies = [
  "h3",
  "http",
  "moka",
- "quinn 0.12.0",
  "quinn-congestions",
  "rcgen",
  "reqwest",
@@ -6327,10 +6315,20 @@ dependencies = [
  "tracing",
  "uuid",
  "vest",
- "vest_lib",
  "vstd",
  "wind-core",
  "wind-quic",
+ "wind-quinn",
+ "wind-vest_lib",
+]
+
+[[package]]
+name = "wind-vest_lib"
+version = "0.2.4-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd6c625fefe8a3cecece93b86fb853877469eb34e8515aa58cfd508a8e2eb390"
+dependencies = [
+ "vstd",
 ]
 
 [[package]]

@@ -1,0 +1,345 @@
+diff --git a/datagram-socket/src/mmsg.rs b/datagram-socket/src/mmsg.rs
+index 941c3f65a0f37b86478c2d5056033e021b398463..1c35a2e193bd590d339e52014ca3e5fb9739ba35 100644
+--- a/datagram-socket/src/mmsg.rs
++++ b/datagram-socket/src/mmsg.rs
+@@ -59,16 +59,14 @@ pub fn recvmmsg(fd: BorrowedFd, bufs: &mut [ReadBuf<'_>]) -> io::Result<usize> {
+         // Only take pointers into `iovecs` once it is fully populated, as
+         // pushing to it would invalidate them.
+         for (buf, iov) in bufs.iter().zip(iovecs.iter_mut()) {
++            // SAFETY: zero is valid for msghdr, including private padding
++            // on musl. Assign the populated iovec storage afterwards.
++            let mut msg_hdr: libc::msghdr = unsafe { std::mem::zeroed() };
++            msg_hdr.msg_iov = iov;
++            msg_hdr.msg_iovlen = 1;
++
+             msgvec.push(libc::mmsghdr {
+-                msg_hdr: libc::msghdr {
+-                    msg_name: std::ptr::null_mut(),
+-                    msg_namelen: 0,
+-                    msg_iov: iov,
+-                    msg_iovlen: 1,
+-                    msg_control: std::ptr::null_mut(),
+-                    msg_controllen: 0,
+-                    msg_flags: 0,
+-                },
++                msg_hdr,
+                 msg_len: buf.capacity().try_into().unwrap(),
+             });
+         }
+@@ -163,16 +161,14 @@ fn sendmmsg_impl(
+         // ensures none of the pointers can be invalidated by a reallocation.
+         let iovecs_per_message = if suffix.is_some() { 2 } else { 1 };
+         for message_iovecs in iovecs.chunks_exact_mut(iovecs_per_message) {
++            // SAFETY: zero is valid for msghdr, including private padding
++            // on musl. Assign the populated iovec storage afterwards.
++            let mut msg_hdr: libc::msghdr = unsafe { std::mem::zeroed() };
++            msg_hdr.msg_iov = message_iovecs.as_mut_ptr();
++            msg_hdr.msg_iovlen = iovecs_per_message as _;
++
+             msgvec.push(libc::mmsghdr {
+-                msg_hdr: libc::msghdr {
+-                    msg_name: std::ptr::null_mut(),
+-                    msg_namelen: 0,
+-                    msg_iov: message_iovecs.as_mut_ptr(),
+-                    msg_iovlen: iovecs_per_message as _,
+-                    msg_control: std::ptr::null_mut(),
+-                    msg_controllen: 0,
+-                    msg_flags: 0,
+-                },
++                msg_hdr,
+                 // Output field populated by the kernel.
+                 msg_len: 0,
+             });
+diff --git a/tokio-quiche/src/quic/hooks.rs b/tokio-quiche/src/quic/hooks.rs
+index 33066951be72303ecc33f28645ad719ce539e189..5cc2af90ff99c71002ac0ea9518cd951f5320a22 100644
+--- a/tokio-quiche/src/quic/hooks.rs
++++ b/tokio-quiche/src/quic/hooks.rs
+@@ -25,12 +25,30 @@
+ // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+ use boring::ssl::SslContextBuilder;
++use boring::ssl::SslRef;
+
+ use crate::quic::QuicheConnection;
+ use crate::settings::TlsCertificatePaths;
+
+ /// A set of hooks executed at the level of a [quiche::Connection].
+ pub trait ConnectionHook {
++    /// Require a custom context instead of falling back to default TLS.
++    fn requires_custom_ssl_context(&self) -> bool {
++        false
++    }
++
++    /// Apply fallible TLS context options before any handshake can start.
++    fn configure_ssl_context(
++        &self, _builder: &mut SslContextBuilder,
++    ) -> crate::QuicResult<()> {
++        Ok(())
++    }
++
++    /// Configure a client's SSL object before its first ClientHello is sent.
++    fn configure_client_ssl(&self, _ssl: &mut SslRef) -> crate::QuicResult<()> {
++        Ok(())
++    }
++
+     /// Constructs an optional [`SslContextBuilder`].
+     ///
+     /// This method allows full customization of quiche's SSL context, for
+diff --git a/tokio-quiche/src/quic/io/gso.rs b/tokio-quiche/src/quic/io/gso.rs
+index d81a01ec0b3e0f052e0fef60a145ccfa15c101fb..07df732b63e4b2895ba1488336c600cfb9dd7450 100644
+--- a/tokio-quiche/src/quic/io/gso.rs
++++ b/tokio-quiche/src/quic/io/gso.rs
+@@ -116,6 +116,32 @@ impl PktInfo {
+     }
+ }
+
++// Absolute CLOCK_MONOTONIC nanoseconds for `t`, used as the SO_TXTIME cmsg
++// value.
++//
++// Portable across pointer widths. Upstream transmuted `0u128` into an `Instant`
++// to obtain the monotonic-clock epoch, which only compiles where `Instant` is
++// 16 bytes (64-bit). This variant correlates `Instant` with one real
++// `clock_gettime(CLOCK_MONOTONIC)` reading instead, so 32-bit targets build
++// too. (Local patch - see patches/tokio-quiche.)
++#[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
++fn instant_to_monotonic_nanos(t: Instant) -> u64 {
++    use std::sync::OnceLock;
++    static BASE: OnceLock<(Instant, u64)> = OnceLock::new();
++    let (base_instant, base_nanos) = *BASE.get_or_init(|| {
++        // SAFETY: an all-zero timespec is valid, including the private padding
++        // used by 32-bit musl with 64-bit time_t.
++        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
++        // SAFETY: `clock_gettime` only writes into the timespec we pass in.
++        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++        let nanos = (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64;
++        (Instant::now(), nanos)
++    });
++    base_nanos.saturating_add(
++        t.saturating_duration_since(base_instant).as_nanos() as u64,
++    )
++}
++
+ #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
+ #[allow(clippy::too_many_arguments)]
+ pub async fn send_to(
+@@ -124,18 +150,12 @@ pub async fn send_to(
+     dscp: Option<Dscp>, would_block_metric: Counter,
+     send_to_wouldblock_duration_s: TimeHistogram,
+ ) -> io::Result<usize> {
+-    // SAFETY: This Linux-only code assumes `Instant` uses the same layout as a
+-    // zero-valid timespec. The zero instant allows raw time extraction.
+-    const INSTANT_ZERO: Instant = unsafe { std::mem::transmute(0u128) };
+-
+     let mut sendmsg_retry_timer = None;
+     loop {
+         let iov = [std::io::IoSlice::new(send_buf)];
+         let segment_size_u16 = segment_size.map(|size| size as u16);
+
+-        let raw_time = tx_time
+-            .map(|t| t.duration_since(INSTANT_ZERO).as_nanos() as u64)
+-            .unwrap_or(0);
++        let raw_time = tx_time.map(instant_to_monotonic_nanos).unwrap_or(0);
+
+         let pkt_info = from.map(PktInfo::from_socket_addr);
+         let tos = dscp.map(Dscp::tos);
+@@ -432,28 +452,18 @@ pub(crate) mod test {
+     }
+
+     #[test]
+-    /// If this test begins to fail, it means the implementation of [`Instant`]
+-    /// has changed in the std library.
+-    fn instant_zero() {
+-        use std::time::Instant;
+-
+-        const INSTANT_ZERO: Instant = unsafe { std::mem::transmute(0u128) };
+-        const NANOS_PER_SEC: u128 = 1_000_000_000;
+-
+-        // Define a [`Timespec`] similar to the one backing [`Instant`]
+-        #[derive(Debug)]
+-        struct Timespec {
+-            tv_sec: i64,
+-            tv_nsec: u32,
+-        }
+-
++    fn monotonic_conversion_preserves_pacing_interval() {
++        // Initialize the clock correlation before selecting the test instant.
++        instant_to_monotonic_nanos(Instant::now());
+         let now = Instant::now();
+-        let now_timespec: Timespec = unsafe { std::mem::transmute(now) };
+-
+-        let ref_elapsed = now.duration_since(INSTANT_ZERO).as_nanos();
+-        let raw_elapsed = now_timespec.tv_sec as u128 * NANOS_PER_SEC +
+-            now_timespec.tv_nsec as u128;
+-
+-        assert_eq!(ref_elapsed, raw_elapsed);
++        let delay = Duration::from_millis(123);
++        let nanos = instant_to_monotonic_nanos(now);
++
++        assert!(nanos > 0);
++        assert_eq!(instant_to_monotonic_nanos(now), nanos);
++        assert_eq!(
++            instant_to_monotonic_nanos(now + delay) - nanos,
++            delay.as_nanos() as u64
++        );
+     }
+ }
+diff --git a/tokio-quiche/src/quic/mod.rs b/tokio-quiche/src/quic/mod.rs
+index a97305c309b681886e1e31528b25b79076500868..933a7b2ac62868e3fa47bfc05f2dcde9423a5cee 100644
+--- a/tokio-quiche/src/quic/mod.rs
++++ b/tokio-quiche/src/quic/mod.rs
+@@ -224,6 +224,10 @@ where
+     #[cfg(not(feature = "custom-client-dcid"))]
+     log::info!("created unestablished quiche::Connection"; "scid" => ?scid);
+
++    if let Some(hook) = &params.hooks.connection_hook {
++        hook.configure_client_ssl(quiche_conn.as_mut())?;
++    }
++
+     if let Some(session) = &params.session {
+         quiche_conn.set_session(session).map_err(|error| {
+             log::error!("application provided an invalid session"; "error"=>?error);
+diff --git a/tokio-quiche/src/settings/config.rs b/tokio-quiche/src/settings/config.rs
+index 3002cb4f023588386485f2aa5d7ca0493bde87cd..2c14b63f52d94aeb9868308ba8c3dc2ef4e9ab87 100644
+--- a/tokio-quiche/src/settings/config.rs
++++ b/tokio-quiche/src/settings/config.rs
+@@ -131,12 +131,23 @@ fn make_quiche_config(
+         .zip(params.tls_cert)
+         .and_then(|(hook, tls)| hook.create_custom_ssl_context_builder(tls));
+
+-    let mut config = if let Some(builder) = ssl_ctx_builder {
++    let mut config = if let Some(mut builder) = ssl_ctx_builder {
++        if let Some(hook) = &params.hooks.connection_hook {
++            hook.configure_ssl_context(&mut builder)?;
++        }
+         quiche::Config::with_boring_ssl_ctx_builder(
+             quiche::PROTOCOL_VERSION,
+             builder,
+         )?
+     } else {
++        if params
++            .hooks
++            .connection_hook
++            .as_ref()
++            .is_some_and(|hook| hook.requires_custom_ssl_context())
++        {
++            return Err("required custom TLS context could not be created".into());
++        }
+         quiche_config_with_tls(params.tls_cert)?
+     };
+
+@@ -190,6 +201,17 @@ fn make_quiche_config(
+     config.discover_pmtu(quic_settings.discover_path_mtu);
+     config.set_pmtud_max_probes(quic_settings.pmtud_max_probes);
+     config.enable_hystart(quic_settings.enable_hystart);
++    config.set_enable_cubic_idle_restart_fix(
++        quic_settings.enable_cubic_idle_restart_fix,
++    );
++
++    // Custom BBR (gcongestion) tuning. `set_custom_bbr_params` is gated behind
++    // quiche's `internal` feature (our `quiche_internal`); when that feature is
++    // off the params are simply ignored so the crate still builds.
++    #[cfg(feature = "quiche_internal")]
++    if let Some(bbr_params) = quic_settings.custom_bbr_params.0 {
++        config.set_custom_bbr_params(bbr_params);
++    }
+
+     config.enable_pacing(quic_settings.enable_pacing);
+     if let Some(max_pacing_rate) = quic_settings.max_pacing_rate {
+@@ -243,7 +265,7 @@ fn quiche_config_with_tls(
+     tls_cert: Option<TlsCertificatePaths>,
+ ) -> QuicResult<quiche::Config> {
+     let Some(tls) = tls_cert else {
+-        return Ok(quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap());
++        return Ok(quiche::Config::new(quiche::PROTOCOL_VERSION)?);
+     };
+
+     match tls.kind {
+@@ -299,8 +321,7 @@ fn quiche_config_with_tls(
+             )?)
+         },
+         CertificateKind::X509 => {
+-            let mut config =
+-                quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
++            let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+             config.load_cert_chain_from_pem_file(tls.cert)?;
+             config.load_priv_key_from_pem_file(tls.private_key)?;
+             Ok(config)
+diff --git a/tokio-quiche/src/settings/quic.rs b/tokio-quiche/src/settings/quic.rs
+index 97636dc38987cf2fe3d76b08c09abfd5e9d7e8cd..0c1c8fe80b920656fc3076a992c633d8382217ed 100644
+--- a/tokio-quiche/src/settings/quic.rs
++++ b/tokio-quiche/src/settings/quic.rs
+@@ -42,6 +42,39 @@ where
+     Ok(Option::<usize>::deserialize(deserializer)?.filter(|value| *value != 0))
+ }
+
++/// Newtype wrapper that carries [`quiche::BbrParams`] through
++/// `QuicSettings` without requiring serde support on the inner type.
++///
++/// `quiche::BbrParams` implements neither `Serialize` nor `Deserialize`,
++/// but `QuicSettings` must derive both (via `foundations::settings::Settings`).
++/// This newtype provides trivial, never-exercised serde impls (the
++/// [`QuicSettings::custom_bbr_params`] field is `#[serde(skip)]`) plus an empty
++/// `Settings` impl, so the BBR params can ride inside `QuicSettings` while
++/// still being set purely in code.
++#[derive(Clone, Debug, Default)]
++pub struct BbrParamsField(pub Option<quiche::BbrParams>);
++
++impl serde::Serialize for BbrParamsField {
++    fn serialize<S: serde::Serializer>(
++        &self, serializer: S,
++    ) -> Result<S::Ok, S::Error> {
++        // Set programmatically; never serialized (the field is `serde(skip)`).
++        serializer.serialize_none()
++    }
++}
++
++impl<'de> serde::Deserialize<'de> for BbrParamsField {
++    fn deserialize<D: serde::Deserializer<'de>>(
++        deserializer: D,
++    ) -> Result<Self, D::Error> {
++        // Ignore any input; BBR params are injected programmatically.
++        serde::de::IgnoredAny::deserialize(deserializer)?;
++        Ok(Self(None))
++    }
++}
++
++impl foundations::settings::Settings for BbrParamsField {}
++
+ /// QUIC configuration parameters.
+ #[serde_as]
+ #[settings]
+@@ -226,6 +259,22 @@ pub struct QuicSettings {
+     #[serde(default = "QuicSettings::default_enable_hystart")]
+     pub enable_hystart: bool,
+
++    /// Whether to enable the CUBIC idle-restart fix (only with `cubic` CC).
++    ///
++    /// Mirrors `quiche::Config::set_enable_cubic_idle_restart_fix`. Defaults to
++    /// `true` (quiche's own default).
++    #[serde(default = "QuicSettings::default_enable_cubic_idle_restart_fix")]
++    pub enable_cubic_idle_restart_fix: bool,
++
++    /// Custom BBR (`bbr2_gcongestion`) parameters applied via
++    /// `quiche::Config::set_custom_bbr_params`. Only takes effect when
++    /// `cc_algorithm` resolves to a BBR variant *and* the crate is built with
++    /// the `quiche_internal` feature. Set programmatically (never from config
++    /// files), hence `#[serde(skip)]`; defaults to `None` (quiche's built-in
++    /// BBR defaults). See [`BbrParamsField`].
++    #[serde(skip)]
++    pub custom_bbr_params: BbrParamsField,
++
+     /// Optionally enables pacing for outgoing packets.
+     ///
+     /// Note: this also requires pacing-compatible
+@@ -486,6 +535,11 @@ impl QuicSettings {
+         true
+     }
+
++    #[inline]
++    fn default_enable_cubic_idle_restart_fix() -> bool {
++        true
++    }
++
+     #[inline]
+     fn default_listen_backlog() -> usize {
+         // With a worst-case one-minute timeout and 4096 concurrent handshakes,

@@ -1,0 +1,38 @@
+name: Verify crate patches
+
+on:
+  pull_request:
+    paths:
+      - "patches/**"
+      - ".github/workflows/patches.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  push:
+    branches: [main]
+    paths:
+      - "patches/**"
+      - ".github/workflows/patches.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [quiche, vest, quinn]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rebuild patched crates and check Wind's locked versions
+        run: pipx run --spec uv==0.12.10 uv run patches/publish.py ${{ matrix.group }} --locked

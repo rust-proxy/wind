@@ -1,0 +1,42 @@
+diff --git a/vest_lib/src/combinators/length.rs b/vest_lib/src/combinators/length.rs
+index 331254fdd26b96c650ec4f8fa6d04fcd8c870ef8..751d1301dbed9a4bd74e0138f37daea780e04837 100644
+--- a/vest_lib/src/combinators/length.rs
++++ b/vest_lib/src/combinators/length.rs
+@@ -58,8 +58,9 @@ impl_as_len_for_uint!(u16);
+ impl_as_len_for_uint!(u32);
+ impl_as_len_for_uint!(usize);
+
++// u64 can represent a lossless runtime length only on 64-bit targets.
++#[cfg(target_pointer_width = "64")]
+ verus! {
+-
+ global size_of usize == 8;
+
+ impl AsLen for u64 {
+@@ -79,6 +80,9 @@ impl AsLen for u64 {
+     }
+ }
+
++} // verus!
++
++verus! {
+ impl<T: AsLen> AsLen for &T {
+     open spec fn as_nat(self) -> nat {
+         (*self).as_nat()
+diff --git a/vest_lib/src/lib.rs b/vest_lib/src/lib.rs
+index 96fc9703fe7a124519f7ab08ba344b8c54ce5098..3f2ffda3f7298516d449aa51fe61e9da616fda1e 100644
+--- a/vest_lib/src/lib.rs
++++ b/vest_lib/src/lib.rs
+@@ -42,8 +42,11 @@ pub type Never = combinators::marker::exec::ExecNever;
+ #[doc(hidden)]
+ pub const ERROR_TRACE_ENABLED: bool = cfg!(feature = "error-trace");
+
++// The ASN.1 integer and length codecs require 64-bit usize in their proofs.
++#[cfg(target_pointer_width = "64")]
+ pub mod asn1;
+-#[cfg(feature = "alloc")]
++// The generic CBOR format uses u64 as an infallible collection length.
++#[cfg(all(feature = "alloc", target_pointer_width = "64"))]
+ pub mod cbor;
+ pub mod combinators;
+ pub mod core;

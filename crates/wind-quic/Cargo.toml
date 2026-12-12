@@ -35,7 +35,7 @@ quinn = [
 h3 = ["dep:h3"]
 
 [dependencies]
-wind-core = { path = "../wind-core", default-features = false }
+wind-core.workspace = true
 
 # Async
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "sync", "io-util", "macros"] }
@@ -67,9 +67,9 @@ h3 = { version = "0.0.8", optional = true }
 # QUIC with quiche / tokio-quiche. `quiche_internal` unlocks
 # `quiche::Config::set_custom_bbr_params` (gated behind quiche's `internal`
 # feature) so the quiche backend can apply per-connection BBR tuning.
-tokio-quiche = { version = "0.23", features = ["quiche_internal"], optional = true }
+tokio-quiche = { workspace = true, features = ["quiche_internal"], optional = true }
 # `boring-sys` uses `links = "boringssl"`, so the whole graph resolves to one
-# major version. Pin 5 here (the version `forks/quiche` already adapts to via
+# major version. Pin 5 here (the version `wind-quiche` already adapts to via
 # its `cfg(boring_v5)` build detection) instead of leaving the choice implicit.
 boring = { version = "5", default-features = false, optional = true }
 boring-sys = { version = "5", default-features = false, optional = true }

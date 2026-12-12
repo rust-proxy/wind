@@ -3,7 +3,7 @@ name = "wind-socks"
 version.workspace = true
 repository.workspace = true
 edition.workspace = true
-description.workspace = true
+description = "SOCKS and HTTP proxy inbounds and SOCKS5 outbound for Wind"
 license.workspace = true
 
 [package.metadata.verus]
@@ -13,16 +13,16 @@ verify = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [build-dependencies]
-vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6" }
+vest.workspace = true
 
 [dependencies]
-vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false }
+vest_lib.workspace = true
 base64 = "0.23"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
-wind-core = { path = "../wind-core"}
+wind-core = { workspace = true, default-features = true }
 # Async
 tokio = { version = "1", default-features = false, features = ["net", "time", "sync", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
