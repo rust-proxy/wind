@@ -69,6 +69,9 @@ async fn geoip_rule_matches_when_geodata_is_wired() {
 		"CN IP should be rejected by geoip:cn"
 	);
 
+	let numeric = TargetAddr::Domain("1.2.3.4".into(), 443);
+	assert!(matches!(engine.route(&fc(&numeric)).await.unwrap(), RouteAction::Reject(_)));
+
 	// 9.9.9.9 is outside CN → falls through to the default outbound.
 	let other = TargetAddr::IPv4("9.9.9.9".parse().unwrap(), 443);
 	assert!(

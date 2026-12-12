@@ -9,7 +9,11 @@
 //! [`Ruleset::route`] — so its decisions are identical to evaluating the rules
 //! first-match-wins, with apernet-derived rules taking precedence over Clash.
 
-use std::{future::Future, net::IpAddr, sync::Arc};
+use std::{
+	future::Future,
+	net::{IpAddr, SocketAddr},
+	sync::Arc,
+};
 
 use tracing::Instrument as _;
 use wind_core::{
@@ -90,6 +94,8 @@ fn is_local_destination(ip: IpAddr) -> bool {
 pub struct AclEngine {
 	/// Compiled IR. apernet-converted rules precede Clash rules in source
 	/// order, so first-match-wins gives them precedence.
+	// If an IP rule requires DNS, first evaluate the prefix without DNS.
+	before_dns: Option<Ruleset>,
 	ruleset: Ruleset,
 	guards: GuardConfig,
 	/// Required whenever `guards.enabled()`. Validated at build time.
@@ -121,14 +127,20 @@ impl AclEngine {
 	}
 
 	async fn guarded_target(&self, ctx: &FlowContext) -> eyre::Result<(TargetAddr, Option<String>)> {
+		let mut target = ctx.target.clone();
+		if let TargetAddr::Domain(name, port) = &target
+			&& let Ok(ip) = name.parse::<IpAddr>()
+		{
+			target = SocketAddr::new(ip, *port).into();
+		}
 		if !self.guards.enabled() {
-			return Ok((ctx.target.clone(), None));
+			return Ok((target, None));
 		}
 		let resolver = self
 			.resolver
 			.as_ref()
 			.expect("guards enabled without a resolver (should be rejected at build time)");
-		let resolved = resolve_target(&ctx.target, resolver.as_ref()).await?;
+		let resolved = resolve_target(&target, resolver.as_ref()).await?;
 		if self.guards.drop_loopback && is_local_destination(resolved.ip()) {
 			tracing::debug!(resolved = %resolved, "dropping local-host connection");
 			return Ok((resolved.into(), Some(format!("local-host address rejected: {resolved}"))));
@@ -143,18 +155,38 @@ impl AclEngine {
 	async fn do_route(&self, ctx: &FlowContext, domain: Option<&str>) -> eyre::Result<(RouteAction, TargetAddr)> {
 		// Resolve and check once; rules still see the original domain, while
 		// the outbound receives only the exact address that passed the guards.
-		let (target, rejected) = self.guarded_target(ctx).await?;
+		let (mut target, rejected) = self.guarded_target(ctx).await?;
 		if let Some(reason) = rejected {
 			return Ok((RouteAction::Reject(reason), target));
 		}
 
-		// 2. Lower the per-connection context once; every rule shares it. The
-		// `FlowContext` carries the source address, inbound tag/port/type and
-		// authenticated user, so `SRC-*`, `IN-NAME`, `IN-PORT`, `IN-TYPE` and
-		// `IN-USER` rules now see real values instead of `None`.
+		if let Some(prefix) = &self.before_dns {
+			if let Some(action) = self.classify(prefix, ctx, domain, &target) {
+				return Ok((action, target));
+			}
+			if matches!(target, TargetAddr::Domain(..)) {
+				let resolver = self
+					.resolver
+					.as_deref()
+					.ok_or_else(|| eyre::eyre!("destination IP rule requires a resolver"))?;
+				target = resolve_target(&target, resolver).await?.into();
+			}
+		}
+		let action = self
+			.classify(&self.ruleset, ctx, domain, &target)
+			.ok_or_else(|| eyre::eyre!("missing terminal ACL policy"))?;
+		Ok((action, target))
+	}
+
+	fn classify(&self, rules: &Ruleset, ctx: &FlowContext, domain: Option<&str>, target: &TargetAddr) -> Option<RouteAction> {
 		let mut match_ctx = MatchContext::default();
 		ctx.apply_to_match_context(&mut match_ctx);
 		match_ctx.domain = domain.or(match_ctx.domain);
+		match_ctx.dst_ip = match target {
+			TargetAddr::IPv4(ip, _) => Some(IpAddr::V4(*ip)),
+			TargetAddr::IPv6(ip, _) => Some(IpAddr::V6(*ip)),
+			TargetAddr::Domain(..) => None,
+		};
 
 		// Bind the geodata lookup closures to locals so their borrows of
 		// `self.geodata` outlive the `MatchContext` that references them.
@@ -165,9 +197,7 @@ impl AclEngine {
 		match_ctx.geoip_lookup = geoip_fn.as_ref().map(|f| f as &dyn Fn(&str, std::net::IpAddr) -> bool);
 		match_ctx.geosite_lookup = geosite_fn.as_ref().map(|f| f as &dyn Fn(&str, &str) -> bool);
 
-		// 3. The IR evaluates first-match-wins and falls back to the default
-		// outbound policy. It is infallible.
-		Ok((self.ruleset.route(&match_ctx), target))
+		rules.route_optional(&match_ctx)
 	}
 }
 
@@ -246,8 +276,9 @@ impl AclEngineBuilder {
 		self
 	}
 
-	/// Set the resolver used by guards (and, in future, by IP-based rules on
-	/// domain targets).
+	/// Set the resolver for guards and destination IP rules. Without one, a
+	/// domain that reaches a resolving IP rule fails closed. A no-resolve rule
+	/// only uses an address already known at that point in rule order.
 	pub fn resolver(mut self, resolver: Arc<dyn Resolver>) -> Self {
 		self.resolver = Some(resolver);
 		self
@@ -302,10 +333,16 @@ impl AclEngineBuilder {
 		// apernet-converted rules take precedence, then directly-supplied raw
 		// rules, then explicit Clash rules. The IR embedding preserves source
 		// order and the optimizer preserves first-match-wins semantics.
-		let all: Vec<Rule> = self.apernet.into_iter().chain(self.raw).chain(self.clash).collect();
+		let mut all: Vec<Rule> = self.apernet.into_iter().chain(self.raw).chain(self.clash).collect();
+		let before_dns = all.iter().position(needs_destination_ip).map(|at| {
+			let mut prefix = Ruleset::from_rules(all.drain(..at).collect(), "");
+			prefix.chains[prefix.entry].policy = crate::Verdict::Return;
+			compile(prefix)
+		});
 		let ruleset = compile(Ruleset::from_rules(all, self.default_outbound));
 
 		Ok(AclEngine {
+			before_dns,
 			ruleset,
 			guards: self.guards,
 			resolver: self.resolver,
@@ -326,5 +363,17 @@ fn rule_geo_kinds(rule: &Rule) -> (bool, bool) {
 		}),
 		RuleType::Not(r) => rule_geo_kinds(r),
 		_ => (false, false),
+	}
+}
+
+fn needs_destination_ip(rule: &Rule) -> bool {
+	if rule.no_resolve() {
+		return false;
+	}
+	match &rule.rule_type {
+		RuleType::IpCidr(_) | RuleType::IpCidr6(_) | RuleType::IpSuffix(_) | RuleType::GeoIp(_) | RuleType::IpAsn(_) => true,
+		RuleType::And(rs) | RuleType::Or(rs) | RuleType::SubRule(rs, _) => rs.iter().any(needs_destination_ip),
+		RuleType::Not(r) => needs_destination_ip(r),
+		_ => false,
 	}
 }

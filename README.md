@@ -108,6 +108,8 @@ Configure [TLS ClientHello inspection](docs/tls-sniffer.md) to use the inner ser
 
 Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 
+For library users, `AclEngine` checks each UDP destination while keeping the first outbound. Configure an ACL resolver when using destination IP rules. A hostname that reaches such a rule is resolved once and the checked address is passed to the outbound. Missing DNS configuration or lookup failure stops forwarding. Earlier domain matches avoid that lookup, and `no-resolve` rules only use already known addresses.
+
 ## QUIC backends
 
 Both `wind-quic` and `wind-tuic` enable `quiche` by default (`wind-tuic` enables both `quinn` and `quiche` by default). For a Quinn-only build, disable default features and pick a Rustls crypto provider (`ring` or `aws-lc-rs`):

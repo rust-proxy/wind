@@ -35,6 +35,12 @@ impl PredicateOracle for LegacyPredicate<'_, '_> {
 impl Ruleset {
 	/// Classify a connection using the shared, depth-limited chain interpreter.
 	pub fn route(&self, ctx: &MatchContext) -> RouteAction {
+		self.route_optional(ctx)
+			.unwrap_or_else(|| RouteAction::Reject("no matching rule and non-terminal policy".into()))
+	}
+
+	/// A prefix compiled with a Return policy can defer to the post-DNS rules.
+	pub(crate) fn route_optional(&self, ctx: &MatchContext) -> Option<RouteAction> {
 		let ports = (ctx.src_port, ctx.dst_port);
 		let test = |leaf: Leaf<'_>| match leaf {
 			Leaf::Exact(d) => ctx.domain.is_some_and(|host| host.eq_ignore_ascii_case(d)),
@@ -52,15 +58,13 @@ impl Ruleset {
 			dst_port: ctx.dst_port.is_some(),
 			test,
 		};
-		match routing::route(self, ports, &typed, &mut LegacyPredicate(ctx)) {
+		Some(match routing::route(self, ports, &typed, &mut LegacyPredicate(ctx)) {
 			Resolution::Forward(o) => RouteAction::Forward(o),
 			Resolution::Reject(r) => RouteAction::Reject(r),
 			Resolution::Drop => RouteAction::Reject("dropped".into()),
 			Resolution::InvalidMap => RouteAction::Reject("invalid verdict map reference or cycle".into()),
-			Resolution::Fallthrough | Resolution::Returned => {
-				RouteAction::Reject("no matching rule and non-terminal policy".into())
-			}
-		}
+			Resolution::Fallthrough | Resolution::Returned => return None,
+		})
 	}
 }
 

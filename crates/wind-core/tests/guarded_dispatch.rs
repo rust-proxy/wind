@@ -475,3 +475,40 @@ async fn udp_target_lookup_is_cancelled_on_application_shutdown() {
 		.unwrap();
 	drop(input);
 }
+
+#[tokio::test]
+async fn ip_rules_resolve_once_and_pin_the_checked_address() {
+	for (addr, allowed) in [("192.0.2.1", false), ("203.0.113.1", true)] {
+		let resolver = Arc::new(ChangingResolver::new(addr));
+		let acl = AclEngine::builder("fallback")
+			.resolver(resolver.clone())
+			.clash_rules(["IP-CIDR,192.0.2.0/24,REJECT", "DOMAIN,rebind.example,allowed"])
+			.unwrap()
+			.build()
+			.unwrap();
+		let ctx = flow(TargetAddr::Domain("rebind.example".into(), 443), NetworkType::Tcp);
+		let (action, pinned) = acl.route_with_target(&ctx).await.unwrap();
+		assert_eq!(matches!(action,RouteAction::Forward(ref name) if name == "allowed"), allowed);
+		assert_eq!(pinned, target(addr, 443));
+		assert_eq!(resolver.rebind_calls.load(Ordering::SeqCst), 1);
+	}
+}
+
+#[tokio::test]
+async fn ip_rules_preserve_prefix_order_and_no_resolve() {
+	let acl = AclEngine::builder("direct")
+		.clash_rules([
+			"IP-CIDR,192.0.2.0/24,REJECT,no-resolve",
+			"DOMAIN,early.example,proxy",
+			"IP-CIDR,203.0.113.0/24,REJECT",
+		])
+		.unwrap()
+		.build()
+		.unwrap();
+	let ctx = |name: &str| flow(TargetAddr::Domain(name.into(), 53), NetworkType::Udp);
+	assert!(acl.prepare_udp_target(&ctx("192.0.2.4")).await.is_err());
+	assert!(acl.prepare_udp_target(&ctx("203.0.113.1")).await.is_err());
+	assert!(acl.prepare_udp_target(&ctx("late.example")).await.is_err());
+	let early = ctx("early.example");
+	assert_eq!(acl.prepare_udp_target(&early).await.unwrap(), early.target);
+}
