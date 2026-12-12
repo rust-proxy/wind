@@ -14,8 +14,8 @@ use bollard::{
 	API_DEFAULT_VERSION, Docker, body_full,
 	models::{ContainerCreateBody, HostConfig, PortBinding},
 	query_parameters::{
-		CreateContainerOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
-		UploadToContainerOptions,
+		CreateContainerOptions, CreateImageOptions, InspectImageOptions, LogsOptions, RemoveContainerOptions,
+		StartContainerOptions, UploadToContainerOptions,
 	},
 };
 use eyre::{Context, ContextCompat, Result, bail};
@@ -57,7 +57,7 @@ impl Server {
 		for image in [IMAGE, TARGET_IMAGE] {
 			// Digest-pinned fixtures can be reused without contacting the
 			// registry.
-			if image.contains("@sha256:") && docker.inspect_image(image).await.is_ok() {
+			if image.contains("@sha256:") && docker.inspect_image(image, None::<InspectImageOptions>).await.is_ok() {
 				continue;
 			}
 			let mut pull = docker.create_image(
