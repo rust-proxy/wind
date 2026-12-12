@@ -114,10 +114,10 @@ For library users, `AclEngine` checks each UDP destination while keeping the fir
 
 ## QUIC backends
 
-Both `wind-quic` and `wind-tuic` enable `quiche` by default (`wind-tuic` enables both `quinn` and `quiche` by default). For a Quinn-only build, disable default features and pick a Rustls crypto provider (`ring` or `aws-lc-rs`):
+By default, `wind-quic` enables `quiche`, while `wind-tuic` enables both `quinn` and `quiche`. Enabling `quinn` automatically enables AWS-LC for `rustls`. For a Quinn-only TUIC client, disable default features and select `client` and `quinn`.
 
 ```toml
-wind-tuic = { git = "https://github.com/rust-proxy/wind", default-features = false, features = ["client", "quinn", "ring"] }
+wind-tuic = { git = "https://github.com/rust-proxy/wind", default-features = false, features = ["client", "quinn"] }
 ```
 
 Enable `quiche` explicitly when defaults are disabled and the Quiche backend is needed.

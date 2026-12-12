@@ -621,22 +621,9 @@ mod tests {
 		}
 	}
 
-	/// The server TLS config is built through `rustls`'s implicit
-	/// process-level provider lookup, which panics when nothing is installed
-	/// (exactly what [`crate::quinn::tls`] resolves for the client side).
-	/// Install the feature-selected default once, the same way a real server
-	/// process does before building any config.
 	fn ensure_crypto_provider() {
-		#[cfg(feature = "aws-lc-rs")]
-		let install = || {
-			let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-		};
-		#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-		let install = || {
-			let _ = rustls::crypto::ring::default_provider().install_default();
-		};
 		if rustls::crypto::CryptoProvider::get_default().is_none() {
-			install();
+			let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 		}
 	}
 

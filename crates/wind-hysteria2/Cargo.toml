@@ -13,10 +13,8 @@ verify = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [features]
-default = ["client", "ring"]
+default = ["client"]
 client = ["dep:async-trait", "dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:quinn-congestions", "dep:serde", "dep:tokio", "dep:wind-quic"]
-ring = ["wind-quic?/ring"]
-aws-lc-rs = ["wind-quic?/aws-lc-rs"]
 
 [dependencies]
 vest_lib = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b6b86f187fe6c3eace6", default-features = false, features = ["alloc"] }

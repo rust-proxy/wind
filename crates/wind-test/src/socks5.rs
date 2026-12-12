@@ -19,14 +19,7 @@ use wind_core::{
 
 #[ctor::ctor(unsafe)]
 fn setup_crypto() {
-	#[cfg(feature = "aws-lc-rs")]
-	{
-		_ = rustls::crypto::aws_lc_rs::default_provider().install_default()
-	}
-	#[cfg(feature = "ring")]
-	{
-		_ = rustls::crypto::ring::default_provider().install_default()
-	}
+	let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Basic TCP connection test using native Tokio (without proxy)

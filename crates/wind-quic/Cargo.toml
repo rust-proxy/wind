@@ -19,28 +19,14 @@ quiche = [
     "dep:arc-swap",
 ]
 
-# quinn backend. The rustls crypto provider is selected separately via the
-# `aws-lc-rs` or `ring` feature, mirroring wind-tuic. Keeping the provider out
-# of this feature lets consumers on targets aws-lc-rs does not support build a
-# pure-ring stack instead of having it forced in.
+# Quinn uses rustls with AWS-LC.
 quinn = [
+    "dep:aws-lc-rs",
     "dep:quinn",
     "dep:quinn-congestions",
     "dep:rustls",
     "dep:rustls-pemfile",
     "dep:rustls-platform-verifier",
-]
-
-# rustls crypto provider selection for the quinn backend (pick one).
-aws-lc-rs = [
-    "dep:aws-lc-rs",
-    "rustls/aws-lc-rs",
-    "quinn/rustls-aws-lc-rs",
-    "aws-lc-rs/prebuilt-nasm",
-]
-ring = [
-    "rustls/ring",
-    "quinn/rustls-ring",
 ]
 
 # HTTP/3 masquerade adapter: an `h3::quic` server surface over `QuicConnection`,
@@ -68,12 +54,12 @@ tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 
 # QUIC with quinn
-quinn = { workspace = true, default-features = false, features = ["runtime-tokio"], optional = true }
+quinn = { workspace = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 quinn-congestions = { workspace = true, optional = true }
-rustls = { version = "0.23", default-features = false, optional = true }
+rustls = { workspace = true, optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls-platform-verifier = { version = "0.7", default-features = false, optional = true }
-aws-lc-rs = { version = "1", default-features = false, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
 
 # HTTP/3 (masquerade) — transport-agnostic h3 over the `QuicConnection` adapter.
 h3 = { version = "0.0.8", optional = true }
@@ -92,6 +78,6 @@ arc-swap = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
-rcgen = "0.14"
+rcgen.workspace = true
 tempfile = "3"
 test-log = { version = "0.2", features = ["trace"] }

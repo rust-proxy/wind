@@ -45,7 +45,7 @@ async-trait = "0.1"
 bytesize = "2"
 
 [dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls = { workspace = true, features = ["std"] }
 tokio = { version = "1", features = ["test-util"] }
 socket2 = "0.6"
 rand = "0.10"

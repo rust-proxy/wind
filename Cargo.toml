@@ -28,6 +28,9 @@ license = "MPL-2.0"
 
 
 [workspace.dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 quinn = { git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", default-features = false }
 quinn-congestions = { git = "https://github.com/rust-proxy/quinn-congestions.git", rev = "e481ba670cdb7cd29f7e48bd65ca590f185c04b3", default-features = false }
 
