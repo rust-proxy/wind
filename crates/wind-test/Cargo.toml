@@ -6,16 +6,6 @@ edition.workspace = true
 description.workspace = true
 license.workspace = true
 
-[features]
-default = ["aws-lc-rs"]
-aws-lc-rs = [
-    "rustls/aws-lc-rs",
-    "aws-lc-rs/prebuilt-nasm"
-]
-ring = [
-    "rustls/ring",
-]
-
 [dependencies]
 wind-core = { path = "../wind-core"}
 
@@ -26,9 +16,9 @@ ctor = "1.0"
 tokio = { version = "1", default-features = false, features = ["net"] }
 
 # TLS
-rustls = "0.23"
-rcgen = "0.14"
-aws-lc-rs = { version = "1", optional = true, default-features = false }
+rustls = { workspace = true, default-features = true }
+rcgen.workspace = true
+aws-lc-rs.workspace = true
 eyre = "0.6"
 async-trait = "0.1"
 tracing = { version = "0.1", default-features = false, features = ["attributes"] }

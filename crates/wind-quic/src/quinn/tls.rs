@@ -11,8 +11,7 @@ use crate::{
 
 /// Prefer the standard X25519/ML-KEM-768 hybrid for this endpoint only.
 /// The provider's remaining groups (including classical fallbacks), ciphers,
-/// and verification algorithms are unchanged. A provider without the hybrid
-/// (e.g. ring) cannot implement an explicit preference.
+/// and verification algorithms are unchanged.
 pub fn provider_with_pq_preference(
 	mut provider: Arc<rustls::crypto::CryptoProvider>,
 	prefer: bool,
@@ -23,10 +22,7 @@ pub fn provider_with_pq_preference(
 			.iter()
 			.position(|group| group.name() == rustls::NamedGroup::X25519MLKEM768)
 			.ok_or_else(|| {
-				rustls::Error::General(
-					"prefer-post-quantum requires X25519MLKEM768 support from the TLS provider (e.g. aws-lc-rs, not ring)"
-						.into(),
-				)
+				rustls::Error::General("prefer-post-quantum requires X25519MLKEM768 support from the TLS provider".into())
 			})?;
 		if pos != 0 {
 			Arc::make_mut(&mut provider).kx_groups[..=pos].rotate_right(1);
@@ -35,19 +31,12 @@ pub fn provider_with_pq_preference(
 	Ok(provider)
 }
 
-/// Install the process-wide rustls crypto provider exactly once.
-///
-/// `install_default` returns `Err` after the first call (the global is already
-/// set), so a `OnceLock` is the race-free single-init primitive. The provider
-/// is selected by the `aws-lc-rs` / `ring` feature; if neither is enabled no
-/// provider is installed and callers fall back to whatever is already global.
+/// Install AWS-LC once, respecting any provider already installed by the
+/// application.
 pub(super) fn ensure_provider() {
 	static INSTALLED: OnceLock<()> = OnceLock::new();
 	INSTALLED.get_or_init(|| {
-		#[cfg(feature = "aws-lc-rs")]
 		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-		#[cfg(feature = "ring")]
-		let _ = rustls::crypto::ring::default_provider().install_default();
 	});
 }
 
@@ -166,7 +155,6 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
 
 #[cfg(test)]
 mod tests {
-	#[cfg(feature = "aws-lc-rs")]
 	#[test]
 	fn pq_preference_is_endpoint_local_and_preserves_fallback_order() {
 		use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
@@ -189,14 +177,16 @@ mod tests {
 		);
 	}
 
-	#[cfg(feature = "ring")]
 	#[test]
-	fn pq_preference_is_explicitly_unsupported_by_ring() {
+	fn pq_preference_requires_the_hybrid_group_only_when_enabled() {
 		use super::*;
-		let ring = Arc::new(rustls::crypto::ring::default_provider());
-		assert!(Arc::ptr_eq(&provider_with_pq_preference(ring.clone(), false).unwrap(), &ring));
+		let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+		provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+		let provider = Arc::new(provider);
+		let unchanged = provider_with_pq_preference(provider.clone(), false).unwrap();
+		assert!(Arc::ptr_eq(&provider, &unchanged));
 		assert!(
-			provider_with_pq_preference(ring, true)
+			provider_with_pq_preference(provider, true)
 				.unwrap_err()
 				.to_string()
 				.contains("X25519MLKEM768")

@@ -13,7 +13,7 @@ verify = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [features]
-default = ["server", "client", "quinn", "quiche", "aws-lc-rs", "masquerade"]
+default = ["server", "client", "quinn", "quiche", "masquerade"]
 server = ["dep:moka"]
 client = ["dep:moka", "dep:arc-swap"]
 
@@ -42,18 +42,6 @@ quinn = [
     "rustls/std",
     "dep:rustls",
     "dep:rustls-platform-verifier",
-]
-aws-lc-rs = [
-    "wind-quic/aws-lc-rs",
-    "rustls/aws-lc-rs",
-    "quinn/rustls-aws-lc-rs",
-    "dep:aws-lc-rs",
-    "aws-lc-rs?/prebuilt-nasm"
-]
-ring = [
-    "wind-quic/ring",
-    "rustls/ring",
-    "quinn/rustls-ring"
 ]
 
 [dependencies]
@@ -88,13 +76,12 @@ thiserror = "2"
 tracing = "0.1"
 
 # QUIC with quinn
-quinn = { workspace = true, default-features = false, features = ["runtime-tokio"], optional = true }
+quinn = { workspace = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 quinn-congestions = { workspace = true, optional = true }
 
 # TLS for quinn
-rustls = { version  = "0.23", default-features = false, optional = true }
+rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { version = "0.7", default-features = false, optional = true }
-aws-lc-rs = { version = "1", optional = true, default-features = false }
 
 # HTTP/3 masquerade: the transport-agnostic h3 server engine plus a `reqwest`
 # reverse-proxy client to the upstream site (reqwest owns TLS/roots/pooling, so
@@ -111,6 +98,6 @@ vest = { git = "https://github.com/Itsusinn/vest", rev = "ead3ede470ff2ff0b6d80b
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util", "macros", "rt-multi-thread", "io-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["async-await"] }
-rcgen = "0.14"
+rcgen.workspace = true
 tempfile = "3"
 test-log = { version = "0.2", features = ["trace"] }

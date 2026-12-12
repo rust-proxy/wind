@@ -8,66 +8,16 @@ use tracing::warn;
 
 use crate::{Error, quinn::outbound::TuicOutboundOpts};
 
-/// Resolve the process-wide rustls crypto provider, returning an error instead
-/// of panicking when none can be obtained.
-///
-/// The global provider is normally installed by the caller
-/// ([`TuicOutbound::new`](crate::quinn::outbound::TuicOutbound::new)) or by any
-/// other rustls user in the process, so [`CryptoProvider::get_default`] usually
-/// succeeds. It must nevertheless stay a recoverable error rather than an
-/// `expect`: a consumer that drives [`tls_config`] directly (or links a rustls
-/// user that never installs a provider) used to abort the process here. When
-/// nothing is installed globally we install the feature-selected default
-/// exactly once and fall back to it.
+/// Respect an application-installed provider and use AWS-LC as the fallback.
 fn resolve_crypto_provider() -> Result<Arc<CryptoProvider>, Error> {
-	// A provider already installed by this crate, another rustls user, or an
-	// earlier call is authoritative; `install_default` can only ever succeed
-	// once per process, so never try to replace it.
-	if let Some(installed) = CryptoProvider::get_default() {
-		return Ok(installed.clone());
+	if CryptoProvider::get_default().is_none() {
+		// Another thread may install its own provider first. Always use the
+		// winner.
+		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 	}
-
-	// `build` mirrors the fallback `ClientConfig::builder()` would pick on its
-	// own. It yields the bare provider so `install_default`, which consumes
-	// `self`, can take ownership without racing on the shared `Arc`. When both
-	// provider features are enabled the `aws-lc-rs` arm wins, keeping the same
-	// precedence as the provider installation in `TuicOutbound::new`.
-	#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
-	let build = || -> CryptoProvider {
-		#[cfg(feature = "aws-lc-rs")]
-		{
-			rustls::crypto::aws_lc_rs::default_provider()
-		}
-		#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-		{
-			rustls::crypto::ring::default_provider()
-		}
-	};
-
-	#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
-	{
-		// Installing is only a race-safe way to make sure *some* provider
-		// exists; read the global back either way, because
-		// `install_default` returns the losing implementation when
-		// another thread installed first and only the global one is
-		// then shared by the config builder and the cert verifier.
-		match build().install_default() {
-			Ok(()) => Ok(CryptoProvider::get_default()
-				.cloned()
-				.ok_or_else(|| eyre::eyre!("no default rustls CryptoProvider is available"))?),
-			Err(_) => CryptoProvider::get_default()
-				.cloned()
-				.ok_or_else(|| eyre::eyre!("no default rustls CryptoProvider is available")),
-		}
-	}
-
-	// Neither provider feature is enabled, so there is nothing to install and
-	// no way to construct one: report a recoverable error instead of
-	// panicking.
-	#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
-	{
-		Err(eyre::eyre!("no default rustls CryptoProvider is available"))
-	}
+	CryptoProvider::get_default()
+		.cloned()
+		.ok_or_else(|| eyre::eyre!("no default rustls CryptoProvider is available"))
 }
 
 #[allow(clippy::result_large_err)]
@@ -172,15 +122,7 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::*;
-	use crate::quinn::outbound::TuicOutboundOpts;
-
-	fn install_provider() {
-		// Idempotent — install_default returns Err once the global is set.
-		#[cfg(feature = "aws-lc-rs")]
-		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-		#[cfg(feature = "ring")]
-		let _ = rustls::crypto::ring::default_provider().install_default();
-	}
+	use crate::quinn::outbound::{TuicOutbound, TuicOutboundOpts};
 
 	fn opts_with(alpn: Vec<String>) -> TuicOutboundOpts {
 		TuicOutboundOpts {
@@ -215,7 +157,6 @@ mod tests {
 
 	#[test]
 	fn alpn_honours_caller_supplied_list() {
-		install_provider();
 		let opts = opts_with(vec!["tuic".into(), "h3".into()]);
 		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 		assert_eq!(
@@ -227,7 +168,6 @@ mod tests {
 
 	#[test]
 	fn alpn_falls_back_to_h3_when_empty() {
-		install_provider();
 		let opts = opts_with(Vec::new());
 		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 		assert_eq!(
@@ -239,7 +179,6 @@ mod tests {
 
 	#[test]
 	fn alpn_does_not_silently_inject_h3_when_caller_specified_something_else() {
-		install_provider();
 		let opts = opts_with(vec!["my-protocol".into()]);
 		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 		assert_eq!(cfg.alpn_protocols, vec![b"my-protocol".to_vec()]);
@@ -251,8 +190,6 @@ mod tests {
 
 	#[test]
 	fn enable_early_data_tracks_zero_rtt_handshake() {
-		install_provider();
-
 		let mut off = opts_with(vec!["h3".into()]);
 		off.zero_rtt_handshake = false;
 		let cfg_off = tls_config(&off, false).expect("tls_config must succeed");
@@ -303,6 +240,27 @@ mod tests {
 			.enable_all()
 			.build()
 			.expect("current-thread runtime");
+		// Neither rejected options nor caller-provided TLS need a process
+		// default.
+		let ctx = Arc::new(wind_core::AppContext::default());
+		let mut opts = opts_with(vec!["h3".into()]);
+		opts.stream_receive_window = Some(u64::MAX);
+		let result = rt.block_on(TuicOutbound::new(ctx.clone(), opts));
+		assert!(result.is_err_and(|err| err.to_string().contains("stream_receive_window")));
+		assert!(CryptoProvider::get_default().is_none());
+
+		let mut opts = opts_with(vec!["h3".into()]);
+		let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(rustls::RootCertStore::empty())
+			.with_no_client_auth();
+		opts.client_config = Some(Arc::new(config));
+		opts.socket_factory = Some(Arc::new(|_| Err(std::io::Error::other("stop before dialing"))));
+		let result = rt.block_on(TuicOutbound::new(ctx, opts));
+		assert!(result.is_err_and(|err| err.to_string().contains("stop before dialing")));
+		assert!(CryptoProvider::get_default().is_none());
+
 		let cfg = rt.block_on(async { tls_config(&opts_with(vec!["h3".into()]), false) });
 		// The worker must fail the child (non-zero exit) instead of aborting.
 		let cfg = cfg.expect("tls_config must succeed without a preinstalled default provider");
@@ -350,7 +308,6 @@ mod tests {
 	/// make signature verification inconsistent.
 	#[test]
 	fn skip_verify_config_uses_the_resolved_crypto_provider() {
-		install_provider();
 		let opts = opts_with(vec!["h3".into()]);
 		let cfg = tls_config(&opts, false).expect("tls_config must succeed");
 

@@ -41,19 +41,6 @@ impl ResolvesServerCert for Resolver {
 	}
 }
 
-fn crypto_provider() -> Result<CryptoProvider> {
-	#[cfg(feature = "aws-lc-rs")]
-	let provider = rustls::crypto::aws_lc_rs::default_provider();
-	#[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-	let provider = rustls::crypto::ring::default_provider();
-	#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
-	let provider = CryptoProvider::get_default()
-		.ok_or_else(|| eyre::eyre!("install a rustls CryptoProvider for the ACME resolver"))?
-		.as_ref()
-		.clone();
-	Ok(provider)
-}
-
 struct Publication {
 	key: watch::Sender<Option<Arc<CertifiedKey>>>,
 	pem: watch::Sender<Option<CertPem>>,
@@ -185,7 +172,7 @@ pub async fn start_acme_with_cert(
 	let hostname = hostname.to_owned();
 	let (pem, rx) = watch::channel(None);
 	let (key, keys) = watch::channel(None);
-	let provider = crypto_provider()?;
+	let provider = rustls::crypto::aws_lc_rs::default_provider();
 	tokio::spawn(async move {
 		let issuer = Issuer {
 			hostname,
@@ -228,7 +215,7 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(2), rx.changed()).await??;
 		assert_eq!(rx.borrow_and_update().as_deref().unwrap(), blob.as_bytes());
 		// Drive a TLS handshake entirely in memory using the returned resolver.
-		let provider = Arc::new(crypto_provider()?);
+		let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 		let mut trust = rustls::RootCertStore::empty();
 		trust.add(cert.der().clone())?;
 		let client = rustls::ClientConfig::builder_with_provider(provider.clone())

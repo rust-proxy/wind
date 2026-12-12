@@ -14,8 +14,8 @@ use bollard::{
 	API_DEFAULT_VERSION, Docker, body_full,
 	models::{ContainerCreateBody, HostConfig, PortBinding},
 	query_parameters::{
-		CreateContainerOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
-		UploadToContainerOptions,
+		CreateContainerOptions, CreateImageOptions, InspectImageOptions, LogsOptions, RemoveContainerOptions,
+		StartContainerOptions, UploadToContainerOptions,
 	},
 };
 use eyre::{Context, ContextCompat, Result, bail};
@@ -37,27 +37,63 @@ struct Server {
 	target_id: Option<String>,
 }
 
+async fn docker_for_endpoint(endpoint: &str) -> Result<(Docker, String)> {
+	let (docker, host) = if endpoint.starts_with("tcp://") || endpoint.starts_with("http://") {
+		let url = url::Url::parse(endpoint)?;
+		let host = url.host_str().context("DOCKER_HOST has no host")?.to_owned();
+		(Docker::connect_with_http(endpoint, 60, API_DEFAULT_VERSION)?, host)
+	} else {
+		(
+			Docker::connect_with_socket(endpoint, 60, API_DEFAULT_VERSION)?,
+			"127.0.0.1".into(),
+		)
+	};
+	Ok((docker.negotiate_version().await?, host))
+}
+
+#[tokio::test]
+async fn explicit_docker_host_negotiates_an_older_api() -> Result<()> {
+	use tokio::io::{AsyncBufReadExt, BufReader};
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let endpoint = format!("tcp://{}", listener.local_addr()?);
+	let daemon = async {
+		let (mut stream, _) = listener.accept().await?;
+		let mut lines = BufReader::new(&mut stream).lines();
+		assert_eq!(lines.next_line().await?.as_deref(), Some("GET /version HTTP/1.1"));
+		while let Some(line) = lines.next_line().await? {
+			if line.is_empty() {
+				break;
+			}
+		}
+		let body = r#"{"ApiVersion":"1.53"}"#;
+		let response = format!(
+			"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+			body.len()
+		);
+		stream.write_all(response.as_bytes()).await?;
+		Ok::<_, eyre::Report>(())
+	};
+	let client = async {
+		let (docker, host) = docker_for_endpoint(&endpoint).await?;
+		assert_eq!(host, "127.0.0.1");
+		assert_eq!(docker.client_version().to_string(), "1.53");
+		Ok::<_, eyre::Report>(())
+	};
+	tokio::time::timeout(Duration::from_secs(5), async { tokio::try_join!(daemon, client) }).await??;
+	Ok(())
+}
+
 impl Server {
 	async fn start(quic: bool) -> Result<Self> {
 		let (docker, host) = match std::env::var("DOCKER_HOST") {
-			Ok(endpoint) if endpoint.starts_with("tcp://") || endpoint.starts_with("http://") => {
-				let url = url::Url::parse(&endpoint)?;
-				let host = url.host_str().context("DOCKER_HOST has no host")?.to_owned();
-				(
-					Docker::connect_with_http(&endpoint.replacen("tcp://", "http://", 1), 60, API_DEFAULT_VERSION)?,
-					host,
-				)
-			}
-			Ok(endpoint) => (
-				Docker::connect_with_socket(&endpoint, 60, API_DEFAULT_VERSION)?,
-				"127.0.0.1".into(),
-			),
+			Ok(endpoint) => docker_for_endpoint(&endpoint).await?,
 			Err(_) => (Docker::connect_with_socket_defaults()?, "127.0.0.1".into()),
 		};
 		for image in [IMAGE, TARGET_IMAGE] {
 			// Digest-pinned fixtures can be reused without contacting the
 			// registry.
-			if image.contains("@sha256:") && docker.inspect_image(image).await.is_ok() {
+			if image.contains("@sha256:") && docker.inspect_image(image, None::<InspectImageOptions>).await.is_ok() {
 				continue;
 			}
 			let mut pull = docker.create_image(

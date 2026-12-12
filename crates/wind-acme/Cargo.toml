@@ -8,9 +8,7 @@ description = "ACME certificate management for wind"
 license.workspace = true
 
 [features]
-default = ["aws-lc-rs", "resolver"]
-ring = ["rustls/ring"]
-aws-lc-rs = ["rustls/aws-lc-rs"]
+default = ["resolver"]
 resolver = ["issuance", "dep:rustls"]
 http01 = ["issuance", "dep:serde"]
 issuance = [
@@ -45,8 +43,8 @@ axum = { version = "0.8", features = ["tokio"], optional = true }
 base64 = { version = "0.23", optional = true }
 eyre = { version = "0.6", optional = true }
 hex = { version = "0.4", optional = true }
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
-rustls = { version = "0.23", default-features = false, optional = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
@@ -66,6 +64,6 @@ uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+rcgen = { workspace = true, features = ["x509-parser"] }
 reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
