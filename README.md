@@ -120,6 +120,8 @@ Enable `quiche` explicitly when defaults are disabled and the Quiche backend is 
 
 Building the Quiche backend requires the target's BoringSSL C/C++ toolchain, CMake, and `libclang`; Windows builds also require NASM, and cross builds require the corresponding compiler and sysroot. The workspace patches `quiche`, `tokio-quiche`, and `datagram-socket` to the same pinned Git revision of `rust-proxy/quiche` so every backend consumer receives the same portability fixes.
 
+Optional HTTP/3 masquerade forwards only the request path and query to the configured upstream origin. Redirects are relayed to the client without following them on the server.
+
 ## Naive / Cronet
 
 The `naive` outbound (`crates/wind-naive`) uses Chromium Cronet through [`libcronet`](https://crates.io/crates/libcronet/0.2.0). By default it dynamically loads `libcronet` at runtime so ordinary builds never touch the network. The first successful dynamic load pins the Cronet library for the lifetime of the process; switching libraries requires a restart.

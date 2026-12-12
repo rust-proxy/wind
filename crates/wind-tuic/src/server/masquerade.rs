@@ -195,7 +195,7 @@ fn build_client() -> Result<Client, reqwest::Error> {
 /// `ClientBuilder` chain through an option `reqwest` genuinely rejects (a
 /// header value with a control byte) instead of only exercising the happy path.
 fn build_client_with(timeout: Duration, user_agent: Option<&str>) -> Result<Client, reqwest::Error> {
-	let builder = Client::builder().timeout(timeout);
+	let builder = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(timeout);
 	match user_agent {
 		Some(value) => builder.user_agent(value).build(),
 		None => builder.build(),
@@ -474,11 +474,18 @@ where
 /// Point the request at the backend: keep the backend's scheme/host/port,
 /// append the incoming path and query.
 fn rewrite_target(backend: &Url, uri: &http::Uri) -> eyre::Result<Url> {
-	let path_and_query = uri.path_and_query().map(|v| v.as_str()).unwrap_or("/");
+	// HTTP/3 carries :scheme and :authority even on ordinary requests.
+	// Only consume :path, never resolve it as a URL reference.
+	let path = uri.path();
+	eyre::ensure!(
+		path.starts_with('/') && !path.starts_with("//") && !path.contains('\\'),
+		"invalid masquerade path"
+	);
 	let mut target = backend.clone();
-	target.set_path("");
-	target.set_query(None);
-	Ok(target.join(path_and_query)?)
+	target.set_path(path);
+	target.set_query(uri.query());
+	target.set_fragment(None);
+	Ok(target)
 }
 
 /// Whether a header may cross the proxy: drops hop-by-hop headers (RFC 9110
@@ -505,6 +512,39 @@ mod tests {
 	use super::*;
 	use crate::server::tests::DummyConn;
 
+	#[test]
+	fn rewrite_preserves_configured_origin() {
+		let backend = Url::parse("https://upstream.example:8443/base?old").unwrap();
+		for input in ["//other.example/path", "/\\other.example/", "*", "other.example:443"] {
+			if let Ok(uri) = input.parse() {
+				assert!(rewrite_target(&backend, &uri).is_err(), "{input}");
+			}
+		}
+		for input in ["/a%20b?x=1", "https://public.example/a%20b?x=1"] {
+			let url = rewrite_target(&backend, &input.parse().unwrap()).unwrap();
+			assert_eq!(url.as_str(), "https://upstream.example:8443/a%20b?x=1");
+		}
+	}
+
+	#[tokio::test]
+	async fn proxy_returns_redirect_without_following_it() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let serve = async {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			let mut buf = [0; 1024];
+			stream.read_exact(&mut buf[..4]).await.unwrap();
+			stream
+				.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				.await
+				.unwrap();
+		};
+		let client = build_client_with(Duration::from_secs(2), None).unwrap();
+		let (response, ()) = tokio::join!(client.get(url).send(), serve);
+		assert_eq!(response.unwrap().status(), http::StatusCode::FOUND);
+	}
+
 	/// Request slots reject excess work at both scopes and every permit is
 	/// returned when its request finishes.
 	#[test]
@@ -519,7 +559,9 @@ mod tests {
 			first_connection.try_acquire().is_err(),
 			"a connection cannot exceed its request-task ceiling"
 		);
-		let second = second_connection.try_acquire().expect("another connection can use the remaining process slot");
+		let second = second_connection
+			.try_acquire()
+			.expect("another connection can use the remaining process slot");
 		assert!(
 			third_connection.try_acquire().is_err(),
 			"a third connection cannot exceed the process-wide ceiling"
@@ -562,7 +604,11 @@ mod tests {
 			);
 		}
 
-		assert_eq!(first_connection.load(Ordering::Acquire), 0, "completion releases connection bytes");
+		assert_eq!(
+			first_connection.load(Ordering::Acquire),
+			0,
+			"completion releases connection bytes"
+		);
 		assert_eq!(process.load(Ordering::Acquire), 0, "completion releases process bytes");
 		BodyBudget::with_limits(second_connection, process, 8, 10)
 			.try_reserve(8)
