@@ -71,6 +71,12 @@ impl<C: QuicConnection> UdpStream<C> {
 		self
 	}
 
+	#[cfg(feature = "server")]
+	pub(crate) fn with_fragment_budget(mut self, shared: std::sync::Arc<tokio::sync::Semaphore>) -> Self {
+		self.fragment_buffer.shared = shared;
+		self
+	}
+
 	pub async fn send_packet(&self, packet: UdpPacket) -> eyre::Result<()> {
 		// The `size` field of a `Packet` command is a `u16`; refuse to send
 		// anything that would silently truncate (reachable in QUIC relay mode,

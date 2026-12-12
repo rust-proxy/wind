@@ -1,8 +1,10 @@
 use std::{
 	collections::{HashMap, hash_map::Entry},
-	sync::Mutex,
+	mem::size_of,
+	sync::{Arc, Mutex, OnceLock},
 };
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wind_core::{types::TargetAddr, udp::UdpPacket};
 
 use super::{Bytes, BytesMut, Duration, Instant, eviction, slots::FragmentSlots};
@@ -12,6 +14,32 @@ use super::{Bytes, BytesMut, Duration, Instant, eviction, slots::FragmentSlots};
 /// peer that opens many never-completing groups cannot grow the buffer without
 /// bound.
 const MAX_INCOMPLETE_GROUPS: usize = 1000;
+const ASSOCIATION_BYTES: usize = 2 * 1024 * 1024;
+const CONNECTION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PACKET_BYTES: usize = u16::MAX as usize;
+
+/// Servers share one budget among all associations on a connection. Client
+/// streams (including reconnects) share a single aggregate ceiling.
+pub(crate) fn connection_budget() -> Arc<Semaphore> {
+	Arc::new(Semaphore::new(CONNECTION_BYTES))
+}
+
+struct Reservation {
+	local: OwnedSemaphorePermit,
+	shared: OwnedSemaphorePermit,
+}
+
+impl Reservation {
+	fn grow(&mut self, extra: Self) {
+		self.local.merge(extra.local);
+		self.shared.merge(extra.shared);
+	}
+
+	fn shrink(&mut self, bytes: usize) {
+		drop(self.local.split(bytes));
+		drop(self.shared.split(bytes));
+	}
+}
 /// Timeout (ms) after which incomplete fragment groups are evicted.
 const FRAGMENT_TIMEOUT_MS: u64 = 30000;
 /// Default lifetime for incomplete fragment groups, exposed so callers can
@@ -31,15 +59,22 @@ pub struct FragmentInfo {
 /// A map entry owns one incomplete packet until completion or eviction.
 struct FragmentGroup {
 	slots: FragmentSlots,
+	created: Instant,
+	bytes: usize,
+	reservation: Reservation,
 	last_updated: Instant,
 	source: Option<TargetAddr>,
 	target: TargetAddr,
 }
 
 impl FragmentGroup {
+	fn live(&self, lifetime: Duration) -> bool {
+		eviction::within_lifetime(self.last_updated.elapsed(), lifetime)
+			&& eviction::within_lifetime(self.created.elapsed(), lifetime.saturating_mul(2))
+	}
+
 	fn into_packet(self) -> UdpPacket {
-		let size = self.slots.parts.iter().flatten().map(Bytes::len).sum();
-		let mut buffer = BytesMut::with_capacity(size);
+		let mut buffer = BytesMut::with_capacity(self.bytes);
 		self.slots.append_to(&mut buffer);
 		UdpPacket {
 			source: self.source,
@@ -61,6 +96,8 @@ impl FragmentGroup {
 /// `moka-0.12.16` before choosing this representation.
 pub struct FragmentReassemblyBuffer {
 	inner: Mutex<FragmentState>,
+	local: Arc<Semaphore>,
+	pub(crate) shared: Arc<Semaphore>,
 }
 
 /// State behind [`FragmentReassemblyBuffer::inner`].
@@ -85,12 +122,23 @@ impl FragmentReassemblyBuffer {
 	/// argument on purpose: a lifetime that only reaches cleanup could be
 	/// silently unreachable, which is exactly the no-op this type used to have.
 	pub fn new(lifetime: Duration) -> Self {
+		static CLIENT: OnceLock<Arc<Semaphore>> = OnceLock::new();
 		Self {
+			local: Arc::new(Semaphore::new(ASSOCIATION_BYTES)),
+			shared: CLIENT.get_or_init(connection_budget).clone(),
 			inner: Mutex::new(FragmentState {
 				groups: HashMap::new(),
 				lifetime,
 			}),
 		}
+	}
+
+	fn reserve(&self, bytes: usize) -> Option<Reservation> {
+		let count = u32::try_from(bytes).ok()?;
+		Some(Reservation {
+			local: self.local.clone().try_acquire_many_owned(count).ok()?,
+			shared: self.shared.clone().try_acquire_many_owned(count).ok()?,
+		})
 	}
 
 	/// Add a fragment to the buffer.
@@ -132,6 +180,9 @@ impl FragmentReassemblyBuffer {
 			return None;
 		}
 
+		if payload.len() > MAX_PACKET_BYTES {
+			return None;
+		}
 		let key = (assoc_id, pkt_id);
 
 		// Take the completed group out of the map in the same critical section
@@ -140,6 +191,11 @@ impl FragmentReassemblyBuffer {
 		let completed = {
 			let mut state = self.inner.lock().expect("fragment buffer mutex poisoned");
 
+			let lifetime = state.lifetime;
+			// A zero lifetime means expire on every explicit GC pass.
+			if !lifetime.is_zero() && state.groups.get(&key).is_some_and(|g| !g.live(lifetime)) {
+				state.groups.remove(&key);
+			}
 			if !state.groups.contains_key(&key) {
 				// Capacity pressure: drop the oldest groups first so a peer
 				// cannot pin unbounded memory with never-completing groups.
@@ -150,6 +206,12 @@ impl FragmentReassemblyBuffer {
 
 			let mut entry = match state.groups.entry(key) {
 				Entry::Vacant(slot) => slot.insert_entry(FragmentGroup {
+					// Charge slot storage as well, even for empty fragments.
+					reservation: self.reserve(
+						size_of::<FragmentGroup>() + usize::from(frag_total) * size_of::<Option<Bytes>>() + payload.len(),
+					)?,
+					bytes: payload.len(),
+					created: Instant::now(),
 					slots: FragmentSlots::new(frag_total),
 					last_updated: Instant::now(),
 					source,
@@ -165,6 +227,17 @@ impl FragmentReassemblyBuffer {
 						);
 						return None;
 					}
+					let old = group.slots.parts[usize::from(frag_id)].as_ref().map_or(0, Bytes::len);
+					let next = group.bytes - old + payload.len();
+					if next > MAX_PACKET_BYTES {
+						return None;
+					}
+					if next > group.bytes {
+						group.reservation.grow(self.reserve(next - group.bytes)?);
+					} else if next < group.bytes {
+						group.reservation.shrink(group.bytes - next);
+					}
+					group.bytes = next;
 					// A real address on fragment zero supersedes the address of
 					// the first arrival.
 					let placeholder = matches!(target, TargetAddr::IPv4(ip, 0) if ip.is_unspecified());
@@ -173,7 +246,8 @@ impl FragmentReassemblyBuffer {
 				}
 			};
 			let group = entry.get_mut();
-			let complete = group.slots.insert(frag_id, payload);
+			// A Bytes slice can pin a much larger transport allocation.
+			let complete = group.slots.insert(frag_id, Bytes::copy_from_slice(&payload));
 			group.last_updated = Instant::now();
 			if !complete {
 				return None;
@@ -186,15 +260,13 @@ impl FragmentReassemblyBuffer {
 	/// Evict fragment groups that outlived their lifetime.
 	///
 	/// A group is retained for the configured lifetime after its **last**
-	/// fragment arrived, and eviction is unconditional here (not merely
-	/// "scheduled"): callers drive this on a timer and depend on stale groups
-	/// being gone by the time it returns.
+	/// fragment arrived, up to twice that lifetime since creation. Eviction is
+	/// unconditional here (not merely "scheduled"): callers drive this on a
+	/// timer and depend on stale groups being gone by the time it returns.
 	pub async fn cleanup_expired(&self) {
 		let mut state = self.inner.lock().expect("fragment buffer mutex poisoned");
 		let lifetime = state.lifetime;
-		state
-			.groups
-			.retain(|_, meta| eviction::within_lifetime(meta.last_updated.elapsed(), lifetime));
+		state.groups.retain(|_, meta| meta.live(lifetime));
 	}
 
 	/// Drop the group whose last fragment is the oldest.
@@ -229,6 +301,55 @@ mod tests {
 	use std::{net::Ipv4Addr, time::Duration};
 
 	use super::*;
+
+	fn piece(id: u8) -> FragmentInfo {
+		FragmentInfo {
+			assoc_id: 1,
+			pkt_id: 1,
+			frag_total: 2,
+			frag_id: id,
+			source: None,
+			target: TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 80),
+		}
+	}
+
+	#[tokio::test]
+	async fn packet_limit_accounts_for_replacements_before_copying() {
+		let b = FragmentReassemblyBuffer::default();
+		b.add_fragment(piece(0), Bytes::from(vec![1; MAX_PACKET_BYTES])).await;
+		assert!(b.add_fragment(piece(1), Bytes::from_static(b"x")).await.is_none());
+		b.add_fragment(piece(0), Bytes::from_static(b"y")).await;
+		let pkt = b
+			.add_fragment(piece(1), Bytes::from(vec![1; MAX_PACKET_BYTES - 1]))
+			.await
+			.unwrap();
+		assert_eq!(pkt.payload.len(), MAX_PACKET_BYTES);
+		assert_eq!(b.local.available_permits(), ASSOCIATION_BYTES);
+	}
+
+	#[tokio::test]
+	async fn slot_budgets_span_associations_and_expire_even_after_refresh() {
+		let cost = size_of::<FragmentGroup>() + 2 * size_of::<Option<Bytes>>() + 1;
+		let shared = Arc::new(Semaphore::new(cost));
+		let mut a = FragmentReassemblyBuffer::default();
+		let mut b = FragmentReassemblyBuffer::default();
+		a.shared = shared.clone();
+		b.shared = shared.clone();
+		a.local = Arc::new(Semaphore::new(cost));
+		a.add_fragment(piece(0), Bytes::from_static(b"a")).await;
+		assert_eq!(a.local.available_permits(), 0);
+		assert!(a.reserve(1).is_none());
+		b.add_fragment(piece(0), Bytes::from_static(b"b")).await;
+		assert_eq!(b.incomplete_group_count().await, 0);
+		assert_eq!(b.local.available_permits(), ASSOCIATION_BYTES);
+		a.inner.lock().unwrap().groups.get_mut(&(1, 1)).unwrap().created = Instant::now() - DEFAULT_FRAGMENT_TIMEOUT * 3;
+		a.cleanup_expired().await;
+		assert_eq!(shared.available_permits(), cost);
+		b.add_fragment(piece(0), Bytes::from_static(b"b")).await;
+		assert_eq!(b.incomplete_group_count().await, 1);
+		drop(b);
+		assert_eq!(shared.available_permits(), cost);
+	}
 
 	/// Both eviction paths must discard the whole entry, including its
 	/// addresses.

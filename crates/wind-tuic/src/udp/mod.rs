@@ -24,6 +24,8 @@ mod slots;
 
 #[cfg(not(verus_only))]
 mod runtime;
+#[cfg(all(not(verus_only), feature = "server"))]
+pub(crate) use runtime::connection_budget;
 #[cfg(not(verus_only))]
 pub use runtime::{DEFAULT_FRAGMENT_TIMEOUT, FragmentInfo, FragmentReassemblyBuffer};
 

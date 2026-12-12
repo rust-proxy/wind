@@ -148,6 +148,7 @@ async fn acceptor_loop<A, AccFut, HFut, AccFn, HFn>(
 }
 
 struct InboundCtx<C: QuicConnection> {
+	fragment_budget: Arc<tokio::sync::Semaphore>,
 	fragment_gc: FragmentGc,
 	conn: C,
 	/// The per-connection `conn` span (created by the backend, entered for the
@@ -508,6 +509,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 		.build();
 
 	let connection = Arc::new(InboundCtx {
+		fragment_budget: crate::udp::connection_budget(),
 		fragment_gc,
 		conn,
 		conn_span,
@@ -1118,8 +1120,11 @@ async fn get_or_create_session<C: QuicConnection, CB: InboundCallback + Clone>(
 			// support and otherwise falls back to one uni stream per packet, so
 			// a client on stream relay (`udp_relay_mode = "quic"`) still
 			// receives its replies.
-			let tuic_stream =
-				Arc::new(UdpStream::new(conn, assoc_id, reassembled_tx).with_gc_lifetime(ctx.fragment_gc.lifetime));
+			let tuic_stream = Arc::new(
+				UdpStream::new(conn, assoc_id, reassembled_tx)
+					.with_gc_lifetime(ctx.fragment_gc.lifetime)
+					.with_fragment_budget(ctx.fragment_budget.clone()),
+			);
 
 			let outbound_stream = CoreUdpStream {
 				tx: from_outbound_tx,
@@ -1515,6 +1520,7 @@ pub(super) mod tests {
 			})
 		};
 		let ctx = Arc::new(InboundCtx {
+			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc {
 				interval: Duration::from_millis(10),
 				lifetime: Duration::from_millis(40),
@@ -1992,6 +1998,7 @@ pub(super) mod tests {
 	/// the auth state before sharing it.
 	fn unauthenticated_test_ctx(conn: DummyConn, auth: Arc<dyn TuicAuthenticator>) -> InboundCtx<DummyConn> {
 		InboundCtx {
+			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc::default(),
 			conn,
 			conn_span: tracing::Span::none(),
