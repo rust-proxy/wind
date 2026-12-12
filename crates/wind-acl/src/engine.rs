@@ -184,14 +184,6 @@ impl Router for AclEngine {
 	async fn route_with_sniffed_domain(&self, ctx: &FlowContext, domain: &str) -> eyre::Result<(RouteAction, TargetAddr)> {
 		self.do_route(ctx, Some(domain)).await
 	}
-
-	async fn prepare_udp_target(&self, ctx: &FlowContext) -> eyre::Result<TargetAddr> {
-		let (target, rejected) = self.guarded_target(ctx).await?;
-		if let Some(reason) = rejected {
-			eyre::bail!("{reason}");
-		}
-		Ok(target)
-	}
 }
 
 /// Builder for [`AclEngine`]. See [`AclEngine::builder`].

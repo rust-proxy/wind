@@ -72,12 +72,18 @@ pub trait Router: Send + Sync + 'static {
 
 	/// Validate and prepare a later packet's target in an existing UDP session.
 	///
-	/// The outbound remains the one selected for the first packet. An error
-	/// drops this packet without closing the session. Address-checking routers
-	/// and wrappers must override/delegate this alongside
-	/// [`Self::route_with_target`].
+	/// Evaluate the same destination policy as the first packet. Rejection
+	/// or lookup failure drops only this packet. A Forward verdict permits
+	/// delivery to its checked target through the already selected handler,
+	/// even if a new session would select another outbound. Overrides must
+	/// preserve both authorization and address pinning.
 	fn prepare_udp_target(&self, ctx: &FlowContext) -> impl Future<Output = eyre::Result<TargetAddr>> + Send {
-		async move { Ok(ctx.target.clone()) }
+		async move {
+			match self.route_with_target(ctx).await? {
+				(RouteAction::Forward(_), target) => Ok(target),
+				(RouteAction::Reject(reason), _) => eyre::bail!("{reason}"),
+			}
+		}
 	}
 }
 

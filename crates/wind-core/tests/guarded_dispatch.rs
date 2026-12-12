@@ -67,7 +67,7 @@ impl Resolver for ChangingResolver {
 				} else {
 					"127.0.0.1".parse().unwrap()
 				}),
-				"other.example" => Ok("2001:db8::1".parse().unwrap()),
+				"blocked.example" | "other.example" => Ok("2001:db8::1".parse().unwrap()),
 				"private.example" => Ok("::ffff:10.0.0.1".parse().unwrap()),
 				_ => eyre::bail!("synthetic DNS failure"),
 			}
@@ -291,7 +291,23 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
 	let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
 	let other = Arc::new(ResolvingOutbound::new(resolver.clone()));
-	let mut dispatcher = Dispatcher::new(engine(resolver.clone(), true));
+	let acl = AclEngine::builder("default")
+		.clash_rules([
+			"DOMAIN,rebind.example,guarded",
+			"DOMAIN,other.example,other",
+			"DOMAIN,blocked.example,REJECT",
+			"IP-CIDR,192.0.2.0/24,REJECT",
+			"DST-PORT,9000,REJECT",
+		])
+		.unwrap()
+		.guards(GuardConfig {
+			drop_private: true,
+			drop_loopback: true,
+		})
+		.resolver(resolver.clone())
+		.build()
+		.unwrap();
+	let mut dispatcher = Dispatcher::new(acl);
 	dispatcher.add_handler("guarded", handler.clone());
 	dispatcher.add_handler("other", other.clone());
 	let domain = TargetAddr::Domain("rebind.example".into(), 53);
@@ -304,6 +320,9 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 		target("10.0.0.1", 53),
 		TargetAddr::Domain("private.example".into(), 53),
 		TargetAddr::Domain("fail.example".into(), 53),
+		TargetAddr::Domain("blocked.example".into(), 53),
+		target("192.0.2.1", 53),
+		target("203.0.113.1", 9000),
 		TargetAddr::Domain("other.example".into(), 5353),
 	];
 	for (index, target) in targets.into_iter().enumerate() {
@@ -334,7 +353,7 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 	assert_eq!(seen.packets[0].0, target("203.0.113.1", 53));
 	assert_eq!(seen.packets[0].2.as_ref(), &[0]);
 	assert_eq!(seen.packets[1].0, target("2001:db8::1", 5353));
-	assert_eq!(seen.packets[1].2.as_ref(), &[6]);
+	assert_eq!(seen.packets[1].2.as_ref(), &[9]);
 	assert!(
 		other.seen.lock().unwrap().context.is_none(),
 		"later packets must keep the first outbound"
