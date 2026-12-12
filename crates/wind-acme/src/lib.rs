@@ -44,6 +44,13 @@ pub fn is_valid_domain(hostname: &str) -> bool {
 mod tests {
 	use super::*;
 
+	#[cfg(feature = "http01")]
+	pub(super) fn pem_tempdir() -> std::io::Result<tempfile::TempDir> {
+		// Resolve links in the system temp path before testing the PEM writer,
+		// which deliberately rejects linked output directories.
+		tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+	}
+
 	#[test]
 	fn test_domain_validation() {
 		assert!(is_valid_domain("example.com"));

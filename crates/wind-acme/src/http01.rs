@@ -191,7 +191,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn watcher_seeds_from_a_matching_pair_and_releases_it_on_drop() -> Result<()> {
-		let dir = tempfile::tempdir()?;
+		let dir = crate::tests::pem_tempdir()?;
 		let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
 		crate::selfsigned::ensure_self_signed_cert_files("localhost", &cert, &key).await?;
 		let receiver = watch_acme_cert("localhost", None, &cert, &key, true).await?;
@@ -233,7 +233,7 @@ mod tests {
 			chain: params.self_signed(&key)?.pem().into_bytes(),
 			key: key.serialize_pem().into_bytes(),
 		};
-		let dir = tempfile::tempdir()?;
+		let dir = crate::tests::pem_tempdir()?;
 		let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
 		persist_pair(&cert, &key, &pem)?;
 		let receiver = watch_acme_cert("example.test", None, &cert, &key, true).await?;

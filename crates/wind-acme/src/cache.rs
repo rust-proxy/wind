@@ -67,7 +67,8 @@ mod tests {
 		std::os::unix::fs::symlink(file, &link)?;
 		assert!(read(&link, PEM_LIMIT).is_err());
 		let pipe = dir.path().join("pipe");
-		rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
+		// The POSIX utility also works on macOS, where rustix lacks mkfifoat.
+		assert!(std::process::Command::new("mkfifo").arg(&pipe).status()?.success());
 		assert!(read(&pipe, PEM_LIMIT).is_err());
 		Ok(())
 	}

@@ -128,7 +128,7 @@ mod tests {
 	use super::*;
 	#[test]
 	fn failed_certificate_install_restores_the_old_key() -> Result<()> {
-		let dir = tempfile::tempdir()?;
+		let dir = crate::tests::pem_tempdir()?;
 		let key = dir.path().join("key.pem");
 		let cert = dir.path().join("cert.pem");
 		let pair = CertificatePem {
@@ -153,7 +153,7 @@ mod tests {
 	#[test]
 	fn pem_links_are_rejected_and_late_swaps_cannot_redirect_publication() -> Result<()> {
 		use std::os::unix::fs::symlink;
-		let dir = tempfile::tempdir()?;
+		let dir = crate::tests::pem_tempdir()?;
 		let link = dir.path().join("cert.pem");
 		let outside = tempfile::tempdir()?;
 		let victim = outside.path().join("other.pem");
@@ -182,7 +182,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn self_signed_replaces_a_mismatched_cached_key() -> Result<()> {
-		let dir = tempfile::tempdir()?;
+		let dir = crate::tests::pem_tempdir()?;
 		let cert = dir.path().join("cert.pem");
 		let key = dir.path().join("key.pem");
 		crate::selfsigned::ensure_self_signed_cert_files("localhost", &cert, &key).await?;
