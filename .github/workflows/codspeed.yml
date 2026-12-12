@@ -7,12 +7,6 @@ on:
     tags:
       - "v*"
   pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - labeled
-      - unlabeled
   # `workflow_dispatch` allows CodSpeed to trigger backtest
   # performance analysis in order to generate initial data.
   workflow_dispatch:
@@ -28,13 +22,12 @@ concurrency:
 jobs:
   codspeed:
     name: Run benchmarks (${{ matrix.instrument }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     strategy:
       # Report both instruments even if one runner has an issue.
       fail-fast: false
       matrix:
         instrument: [simulation, memory]
-        runner: [ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -71,48 +64,4 @@ jobs:
         uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5
         with:
           mode: ${{ matrix.instrument }}
-          run: cargo codspeed run --workspace
-
-  codspeed-walltime:
-    name: Run benchmarks (walltime)
-    runs-on: codspeed-macro
-    if: |
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'walltime')) ||
-      (github.event_name == 'push' && startsWith(github.ref_name, 'v'))
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Install cargo-codspeed
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
-        with:
-          tool: cargo-codspeed
-
-      # Pre-fetch wind-geodata's benchmark fixtures with curl so the bench's own
-      # TLS download doesn't run under CodSpeed's Valgrind instrumentation (rustls
-      # crypto can misbehave under Valgrind). The bench skips downloading when the
-      # files already exist.
-      - name: Fetch wind-geodata benchmark fixtures
-        run: |
-          mkdir -p crates/wind-geodata/testdata
-          base="https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest"
-          curl -fsSL -o crates/wind-geodata/testdata/geoip.dat "$base/geoip.dat"
-          curl -fsSL -o crates/wind-geodata/testdata/geosite.dat "$base/geosite.dat"
-
-      - name: Build benchmarks — walltime mode
-        run: cargo codspeed build --workspace -m walltime
-
-      - name: Run the benchmarks (walltime)
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5
-        with:
-          mode: walltime
           run: cargo codspeed run --workspace
