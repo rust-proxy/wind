@@ -266,7 +266,9 @@ impl SocksInboundOpt {
 			return auth.authenticate(name, pass).await;
 		}
 		match &self.auth {
-			AuthMode::Password { username, password } if username == name && password == pass => Some(UserId::from(name)),
+			AuthMode::Password { username, password } => {
+				wind_core::StaticUserPass::matches_credentials(username, password, name, pass).then(|| UserId::from(name))
+			}
 			_ => None,
 		}
 	}

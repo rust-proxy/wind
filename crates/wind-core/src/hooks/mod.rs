@@ -245,6 +245,12 @@ pub struct StaticUserPass {
 }
 
 impl StaticUserPass {
+	/// Check both fields in full for equal-length inputs. The password
+	/// comparison must also run when the username is wrong.
+	pub fn matches_credentials(expected_name: &str, expected_pass: &str, name: &str, pass: &str) -> bool {
+		secrets_match(name, expected_name) & secrets_match(pass, expected_pass)
+	}
+
 	pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
 		let username = username.into();
 		let user_id = UserId::from(username.as_str());
@@ -285,12 +291,7 @@ fn secrets_match(candidate: &str, expected: &str) -> bool {
 #[async_trait]
 impl UserPassAuthenticator for StaticUserPass {
 	async fn authenticate(&self, username: &str, password: &str) -> Option<UserId> {
-		// Both comparisons always run (bitwise `&`, not `&&`): short-circuiting
-		// would skip the password check for a wrong username, which by itself
-		// leaks whether the username matched.
-		let user_ok = secrets_match(username, &self.username);
-		let pass_ok = secrets_match(password, &self.password);
-		(user_ok & pass_ok).then(|| self.user_id.clone())
+		Self::matches_credentials(&self.username, &self.password, username, password).then(|| self.user_id.clone())
 	}
 }
 

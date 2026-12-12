@@ -224,11 +224,11 @@ async fn password_auth_rejects_wrong_credentials() {
 	})
 	.await;
 
-	let mut s = TcpStream::connect(proxy).await.unwrap();
-	let result = negotiate_password(&mut s, "alice", "wrong").await;
-	// Either the server reports a non-zero status, or it closes the stream.
-	let rejected = matches!(result, Ok(st) if st != 0x00) || result.is_err();
-	assert!(rejected, "wrong credentials must be rejected, got {result:?}");
+	for (name, pass) in [("alice", "wrong"), ("alice", "s3creX"), ("alicX", "s3cret")] {
+		let mut s = TcpStream::connect(proxy).await.unwrap();
+		let result = negotiate_password(&mut s, name, pass).await;
+		assert!(!matches!(result, Ok(0)), "wrong credentials must be rejected");
+	}
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -346,6 +346,19 @@ async fn http_forward_streams_body_and_checks_credentials_for_every_request() {
 		Arc::new(RelayOutbound),
 	)
 	.await;
+	// Incorrect one-byte usernames and passwords, the same length as the
+	// configured pair.
+	for value in ["djpw", "dTpx"] {
+		let mut invalid = TcpStream::connect(addr).await.unwrap();
+		invalid
+			.write_all(
+				format!("GET http://{upstream}/ HTTP/1.1\r\nHost: {upstream}\r\nProxy-Authorization: Basic {value}\r\n\r\n")
+					.as_bytes(),
+			)
+			.await
+			.unwrap();
+		assert!(http_head(&mut invalid).await.starts_with("HTTP/1.1 407"));
+	}
 	let task = tokio::spawn(async move {
 		let (mut socket, _) = origin.accept().await.unwrap();
 		let head = http_head(&mut socket).await.to_ascii_lowercase();
