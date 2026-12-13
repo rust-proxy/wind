@@ -46,7 +46,7 @@ enum Decision {
 
 fn norm_action(a: &RouteAction) -> Decision {
 	match a {
-		RouteAction::Forward(o) => Decision::Forward(o.clone()),
+		RouteAction::Forward(o) => Decision::Forward(o.to_string()),
 		RouteAction::Reject(_) => Decision::Reject,
 	}
 }

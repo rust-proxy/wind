@@ -160,6 +160,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4371,6 +4377,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "self_cell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6016,10 +6028,15 @@ dependencies = [
 name = "wind-geodata"
 version = "0.3.1"
 dependencies = [
+ "arrayvec",
  "codspeed-criterion-compat",
  "geosite-rs",
  "memmap2",
+ "regex",
+ "regex-automata",
  "rkyv",
+ "self_cell",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "ureq 3.6.0",
@@ -6236,6 +6253,7 @@ version = "0.3.1"
 dependencies = [
  "bytes",
  "eyre",
+ "geosite-rs",
  "humantime-serde",
  "ipnet",
  "rustls-pki-types",
@@ -6279,6 +6297,7 @@ dependencies = [
  "codspeed-criterion-compat",
  "ctor",
  "eyre",
+ "geosite-rs",
  "rcgen",
  "tokio",
  "tracing",
@@ -6286,6 +6305,7 @@ dependencies = [
  "uuid",
  "wind-acl",
  "wind-core",
+ "wind-geodata",
  "wind-rustls",
  "wind-socks",
  "wind-tuic",

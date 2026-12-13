@@ -25,7 +25,7 @@ use wind_core::{
 struct InspectRouter(mpsc::UnboundedSender<FlowContext>);
 
 impl Router for InspectRouter {
-	async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction> {
+	async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
 		self.0.send(ctx.clone())?;
 		Ok(RouteAction::Forward("default".into()))
 	}

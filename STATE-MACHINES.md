@@ -40,7 +40,7 @@ See the [Verus index](VERSU.md) for the properties proved about these transition
 | [quiche certificate rotation](crates/wind-quic/src/quiche/tls.rs) | `CertStore::update` parses the new certificate and key before publishing them atomically. If parsing fails, handshakes continue using the previous certificate. |
 | [TLS ClientHello inspection](crates/wind-sniff/src/lib.rs) | Eligible TCP flows wait for a record, identify the hello, or pass through. The policy returns `PassThrough`, `RouteByDomain`, or `OverrideDestination`. All forwarding paths replay the buffered prefix. |
 | [ACL evaluation](crates/wind-acl/src/eval.rs) and [rules](crates/wind-rule/src/lib.rs) | `Resolution` distinguishes forwarding, rejecting, dropping, returning from a chain, and exhausting its rules. The calling chain uses the result to continue evaluation or select a final route. Rule matching reads the current request's context. |
-| [DNS](crates/wind-dns/src/resolver.rs) and [geodata snapshots](crates/wind-geodata/src/lib.rs) | Hickory drives DNS queries. Wind handles IP literals and address-family selection. The geodata builder writes a separate temporary file, renames it, maps it into memory, and validates it before making the snapshot available for queries. |
+| [DNS](crates/wind-dns/src/resolver.rs) and [geodata snapshots](crates/wind-geodata/src/lib.rs) | Hickory drives DNS queries. Wind handles IP literals and address-family selection. GeoData validates mapped and in-memory archives and compiles GeoSite expressions before use. The [disk cache](crates/wind-geodata/src/cache.rs) checks input fingerprints for reuse and publishes validated replacements by atomic rename. |
 
 ## Tracing a stalled transition
 

@@ -33,7 +33,7 @@ Only the TLS ClientHello in a proxied TCP stream is inspected. The sniffer colle
 | `dns_mapping` | `{}` | Local IP-to-domain map for sniffing eligibility, with no reverse DNS. |
 | `force_dns_mapping` | `false` | Controls sniffing for traffic matched in `dns_mapping`. |
 | `rule_sets` | `{}` | Inline named lists for `rule-set:name` domain or address filters. |
-| `geodata` | unset | Path to a Wind snapshot for `geosite:tag` and `geoip:tag`. Defaults to the router’s snapshot when available. |
+| `geodata` | unset | Path to a [Wind v2 snapshot](../README.md#loading-geodata) for `geosite:tag`, `geosite:tag@key`, and `geoip:tag`. Defaults to the router’s snapshot when available. |
 
 ## Matchers
 

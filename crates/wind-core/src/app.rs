@@ -453,7 +453,7 @@ mod tests {
 	struct StubRouter;
 
 	impl Router for StubRouter {
-		async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction> {
+		async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
 			Ok(RouteAction::Reject("unit test".into()))
 		}
 	}

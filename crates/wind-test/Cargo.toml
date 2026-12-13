@@ -25,7 +25,9 @@ tracing = { version = "0.1", default-features = false, features = ["attributes"]
 criterion = { version = "5.0.2", package = "codspeed-criterion-compat" }
 
 [dev-dependencies]
+geosite-rs = "0.1.6"
 wind-acl = { path = "../wind-acl" }
+wind-geodata.workspace = true
 wind-socks = { path = "../wind-socks"}
 wind-tuic = { path = "../wind-tuic", features = ["quinn"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "io-util", "net", "time"] }

@@ -157,8 +157,8 @@ mod tests {
 
 	impl Router for ForwardSocks5 {
 		#[allow(clippy::manual_async_fn)]
-		fn route(&self, _ctx: &FlowContext) -> impl Future<Output = eyre::Result<RouteAction>> + Send {
-			async { Ok(RouteAction::Forward("socks5".to_string())) }
+		fn route(&self, _ctx: &FlowContext) -> impl Future<Output = eyre::Result<RouteAction<'_>>> + Send {
+			async { Ok(RouteAction::Forward("socks5".into())) }
 		}
 	}
 

@@ -109,6 +109,34 @@ SOCKS, HTTP, mixed and TCP tunnel listeners share a default limit of 4,096 live 
 
 For library users, `AclEngine` checks each UDP destination while keeping the first outbound. Configure an ACL resolver when using destination IP rules. A hostname that reaches such a rule is resolved once and the checked address is passed to the outbound. Missing DNS configuration or lookup failure stops forwarding. Policy matching ignores one trailing DNS root dot, including on sniffed names. The resolver still receives the absolute spelling. Earlier domain matches avoid that lookup, and `no-resolve` rules only use already known addresses.
 
+## GeoData matching
+
+`GEOSITE,media@ads@cn,REJECT` and `reject(geosite:media@ads@cn)` select rules in `media` that carry both keys on the same domain entry. Keys match regardless of ASCII case or stored value. `!cn` is a literal key. The bare tag `media` includes all entries.
+
+Wind matches GeoSite regexes against the ASCII-lowercased host after removing one trailing DNS root dot. It combines patterns within an attribute group into forward DFAs. Expressions that exceed the DFA budget or require unsupported features use Rust's `regex` crate. Invalid expressions fail snapshot construction and leave the previous cache intact during a rebuild.
+
+GeoIP `reverse_match` selects addresses outside an entry's CIDRs across both IP families. Wind applies this to each entry before combining entries with the same tag.
+
+The ACL engine and TLS sniffer bind selectors when building their policies. Rust callers can use `try_bind_geoip` and `try_bind_geosite` on an `Arc<GeoData>` to get handles that keep the snapshot alive. Reuse one `GeoSiteDomain::new(host)` per request across GeoSite `contains` calls to borrow lowercase names and fold ASCII case at most once.
+
+### Loading GeoData
+
+| Method | When to use it |
+| --- | --- |
+| `GeoData::open_or_build(geosite, geoip, path)` | Reuse a cache across restarts. Supply both original `.dat` byte slices on every call. |
+| `GeoData::build_and_open(geosite, geoip, path)` | Force a rebuild and map the result. |
+| `GeoData::from_bytes(geosite, geoip)` | Compile the two `.dat` byte slices entirely in memory without creating a file. |
+| `GeoData::open(path)` | Memory-map an existing v2 snapshot without the original inputs. |
+| `GeoData::from_snapshot_bytes(bytes)` | Copy the v2 directory and data blocks into aligned memory. Build derived indexes on demand. |
+
+Wind maps one v2 file. `open` validates only the header and directory. Each GeoSite tag and GeoIP country has its own offset, length and SHA-256 checksum. On first use, Wind checks the block checksum, validates the `rkyv` archive and checks its names, offsets and ordering. Subsequent bindings share the validated block.
+
+The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite` and `try_bind_geoip` report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup` and `try_geoip_lookup` for fallible direct queries. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
+
+Wind appends per-category DFA tables and ordered ACL indexes on demand. Each appended block has its own directory record and checksum. Wind rebuilds damaged indexes and uses memory for missing tables when the file is read-only or the 128 MiB append budget is full. Never overwrite or truncate mapped bytes.
+
+Use a cache path separate from the input files. Pass both original `.dat` inputs to `open_or_build` to replace a v1 cache, refresh stale data or repair a damaged header or directory. If binding reports a damaged category or country, use `build_and_open` to rebuild the file from those inputs.
+
 ## QUIC backends
 
 By default, `wind-quic` enables `quiche`, while `wind-tuic` enables both `quinn` and `quiche`. Enabling `quinn` automatically enables AWS-LC for `rustls`. For a Quinn-only TUIC client, disable default features and select `client` and `quinn`.

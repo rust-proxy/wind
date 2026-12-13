@@ -367,11 +367,11 @@ struct PendingTargetRouter {
 }
 
 impl Router for PendingTargetRouter {
-	async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction> {
+	async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
 		Ok(RouteAction::Forward("default".into()))
 	}
 
-	async fn prepare_udp_target(&self, _ctx: &FlowContext) -> eyre::Result<TargetAddr> {
+	async fn prepare_udp_target(&self, _ctx: &FlowContext) -> eyre::Result<Option<TargetAddr>> {
 		self.started.notify_one();
 		std::future::pending().await
 	}
@@ -489,7 +489,7 @@ async fn ip_rules_resolve_once_and_pin_the_checked_address() {
 		let ctx = flow(TargetAddr::Domain("rebind.example".into(), 443), NetworkType::Tcp);
 		let (action, pinned) = acl.route_with_target(&ctx).await.unwrap();
 		assert_eq!(matches!(action,RouteAction::Forward(ref name) if name == "allowed"), allowed);
-		assert_eq!(pinned, target(addr, 443));
+		assert_eq!(pinned, Some(target(addr, 443)));
 		assert_eq!(resolver.rebind_calls.load(Ordering::SeqCst), 1);
 	}
 }
@@ -510,5 +510,5 @@ async fn ip_rules_preserve_prefix_order_and_no_resolve() {
 	assert!(acl.prepare_udp_target(&ctx("203.0.113.1")).await.is_err());
 	assert!(acl.prepare_udp_target(&ctx("late.example")).await.is_err());
 	let early = ctx("early.example");
-	assert_eq!(acl.prepare_udp_target(&early).await.unwrap(), early.target);
+	assert_eq!(acl.prepare_udp_target(&early).await.unwrap(), None);
 }

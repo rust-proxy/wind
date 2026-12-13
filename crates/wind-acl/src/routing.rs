@@ -19,9 +19,9 @@ verus! {
 pub(crate) const MAX_CHAIN_DEPTH: usize = 64;
 pub(crate) type Ports = (Option<u16>, Option<u16>);
 
-pub(crate) enum Resolution {
-    Forward(String),
-    Reject(String),
+pub(crate) enum Resolution<T = String> {
+    Forward(T),
+    Reject(T),
     Drop,
     Fallthrough,
     Returned,
@@ -40,7 +40,7 @@ pub(crate) fn key(ports: Ports, side: Side) -> (k: Option<u16>)
 	requires rs.entry < rs.chains.len(), legal_matches(*rs), matches::fixed(typed),
 	ensures
 		final(env).effect() == old(env).effect(),
-		(result, final(env).state()) == route_result(*rs, old(env).state(),
+		(owned(result), final(env).state()) == route_result(*rs, old(env).state(),
 			evaluator(rs.sets@, matches::interp(typed), old(env).effect()), ports),
 ))]
 pub(crate) fn route<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
@@ -48,7 +48,7 @@ pub(crate) fn route<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
 	ports: Ports,
 	typed: &TypedFields<F>,
 	env: &mut O,
-) -> Resolution {
+) -> Resolution<&'a String> {
 	match eval_chain(rs, rs.entry, MAX_CHAIN_DEPTH, ports, typed, env) {
 		Resolution::Fallthrough | Resolution::Returned => {
 			match eval_verdict(rs, &rs.chains[rs.entry].policy, MAX_CHAIN_DEPTH - 1, ports, typed, env) {
@@ -64,7 +64,7 @@ pub(crate) fn route<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
 	requires legal_matches(*rs), matches::fixed(typed),
 	ensures
 		final(env).effect() == old(env).effect(),
-		(r, final(env).state()) == verdict_result(*rs, *verdict, fuel as nat, old(env).state(),
+		(owned(r), final(env).state()) == verdict_result(*rs, *verdict, fuel as nat, old(env).state(),
 			evaluator(rs.sets@, matches::interp(typed), old(env).effect()), ports),
 	decreases fuel, 1int,
 ))]
@@ -75,13 +75,13 @@ fn eval_verdict<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
 	ports: Ports,
 	typed: &TypedFields<F>,
 	env: &mut O,
-) -> Resolution {
+) -> Resolution<&'a String> {
 	let Ok(value) = resolve_maps(&rs.maps, verdict, ports) else {
 		return Resolution::InvalidMap;
 	};
 	match value {
-		Some(Verdict::Forward(outbound)) => Resolution::Forward(outbound.clone()),
-		Some(Verdict::Reject(reason)) => Resolution::Reject(reason.clone()),
+		Some(Verdict::Forward(outbound)) => Resolution::Forward(outbound),
+		Some(Verdict::Reject(reason)) => Resolution::Reject(reason),
 		Some(Verdict::Drop) => Resolution::Drop,
 		Some(Verdict::Return) => Resolution::Returned,
 		Some(Verdict::Jump(name)) => match find_chain(&rs.chains, name) {
@@ -144,11 +144,11 @@ fn find_chain(chains: &[Chain], name: &String) -> (out: Option<usize>)
 #[verifier::loop_isolation(false)]
 fn eval_chain<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
     rs: &'a Ruleset, chain: usize, fuel: usize, ports: Ports, typed: &TypedFields<F>, env: &mut O,
-) -> (r: Resolution)
+) -> (r: Resolution<&'a String>)
     requires legal_matches(*rs), matches::fixed(typed),
     ensures
         final(env).effect() == old(env).effect(),
-        (r,final(env).state()) == chain_result(*rs,chain,fuel as nat,old(env).state(),
+        (owned(r),final(env).state()) == chain_result(*rs,chain,fuel as nat,old(env).state(),
             evaluator(rs.sets@,matches::interp(typed),old(env).effect()),ports),
     decreases fuel, 0int,
 {

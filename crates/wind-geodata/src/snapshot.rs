@@ -9,25 +9,32 @@ pub struct GeoDataSnapshot {
 	pub geoip: GeoIpIndex,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Default)]
 pub struct GeoSiteIndex {
-	/// Sorted by `name` (uppercase) for binary search.
+	/// Sorted by uppercase name. Adjacent rows with the same name partition
+	/// the category by the complete set of attribute keys on each rule.
 	pub categories: Vec<CategoryInfo>,
 	pub exact_domains: Vec<String>,
 	pub suffix_domains: Vec<String>,
 	pub keyword_domains: Vec<String>,
+	/// Original expressions, including case-sensitive escapes.
+	pub regex_domains: Vec<String>,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Default)]
 pub struct CategoryInfo {
 	/// Category tag, stored uppercase (matching geosite.dat convention).
 	pub name: String,
+	/// Sorted, distinct lowercase keys. Selectors test key presence.
+	pub attributes: Vec<String>,
 	pub exact_start: u32,
 	pub exact_len: u32,
 	pub suffix_start: u32,
 	pub suffix_len: u32,
 	pub keyword_start: u32,
 	pub keyword_len: u32,
+	pub regex_start: u32,
+	pub regex_len: u32,
 }
 
 #[derive(Archive, Serialize, Deserialize)]

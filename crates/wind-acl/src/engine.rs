@@ -3,14 +3,12 @@
 //!
 //! The builder collects Clash/Mihomo rules and real Hysteria 2 (apernet) ACL
 //! rules (the latter converted via [`apernet::acl_to_rules`]), lowers them
-//! through the degenerate embedding ([`Ruleset::from_rules`]), and runs the
-//! order-preserving optimizer ([`compile`]). The resulting engine implements
-//! [`wind_core::Router`] and routes by building a `MatchContext` and calling
-//! [`Ruleset::route`] — so its decisions are identical to evaluating the rules
-//! first-match-wins, with apernet-derived rules taking precedence over Clash.
+//! into the IR with bound geodata leaves, and runs the order-preserving
+//! optimizer. Each DNS phase indexes contiguous geodata runs and compiles
+//! intervening rules separately, preserving first-match-wins order.
 
 use std::{
-	future::Future,
+	collections::HashMap,
 	net::{IpAddr, SocketAddr},
 	sync::Arc,
 };
@@ -21,16 +19,19 @@ use wind_core::{
 	resolve::{Resolver, resolve_target},
 	types::TargetAddr,
 };
-use wind_geodata::GeoData;
+use wind_geodata::{GeoData, GeoIp, GeoSite, GeoSiteDomain};
 use wind_rule::{MatchContext, Rule, RuleType};
 
 use crate::{
-	Ruleset, compile,
+	Match, Side,
 	syntax::{
 		apernet::{self, AclRule},
 		metacubex,
 	},
 };
+
+mod phase;
+use phase::Phase;
 
 /// Loopback / private-range guards applied *before* rule evaluation.
 ///
@@ -86,7 +87,7 @@ fn is_local_destination(ip: IpAddr) -> bool {
 	ip.is_loopback() || ip.is_unspecified()
 }
 
-/// A protocol-agnostic ACL / routing engine backed by the [`Ruleset`] IR.
+/// A protocol-agnostic ACL / routing engine backed by the [`Ruleset`](crate::Ruleset) IR.
 ///
 /// Construct one via [`AclEngine::builder`]. It implements [`Router`], so it
 /// can be handed directly to [`wind_core::Dispatcher::new`] or
@@ -95,8 +96,8 @@ pub struct AclEngine {
 	/// Compiled IR. apernet-converted rules precede Clash rules in source
 	/// order, so first-match-wins gives them precedence.
 	// If an IP rule requires DNS, first evaluate the prefix without DNS.
-	before_dns: Option<Ruleset>,
-	ruleset: Ruleset,
+	before_dns: Option<Phase>,
+	ruleset: Phase,
 	guards: GuardConfig,
 	/// Required whenever `guards.enabled()`. Validated at build time.
 	resolver: Option<Arc<dyn Resolver>>,
@@ -126,13 +127,14 @@ impl AclEngine {
 		self.geodata.clone()
 	}
 
-	async fn guarded_target(&self, ctx: &FlowContext) -> eyre::Result<(TargetAddr, Option<String>)> {
-		let mut target = ctx.target.clone();
-		if let TargetAddr::Domain(name, port) = &target
-			&& let Ok(ip) = wind_rule::policy_domain(name).parse::<IpAddr>()
-		{
-			target = SocketAddr::new(ip, *port).into();
-		}
+	async fn guarded_target(&self, ctx: &FlowContext) -> eyre::Result<(Option<TargetAddr>, Option<String>)> {
+		let target = match &ctx.target {
+			TargetAddr::Domain(name, port) => wind_rule::policy_domain(name)
+				.parse::<IpAddr>()
+				.ok()
+				.map(|ip| SocketAddr::new(ip, *port).into()),
+			_ => None,
+		};
 		if !self.guards.enabled() {
 			return Ok((target, None));
 		}
@@ -140,85 +142,95 @@ impl AclEngine {
 			.resolver
 			.as_ref()
 			.expect("guards enabled without a resolver (should be rejected at build time)");
-		let resolved = resolve_target(&target, resolver.as_ref()).await?;
+		let resolved = resolve_target(target.as_ref().unwrap_or(&ctx.target), resolver.as_ref()).await?;
 		if self.guards.drop_loopback && is_local_destination(resolved.ip()) {
 			tracing::debug!(resolved = %resolved, "dropping local-host connection");
-			return Ok((resolved.into(), Some(format!("local-host address rejected: {resolved}"))));
+			return Ok((
+				Some(resolved.into()),
+				Some(format!("local-host address rejected: {resolved}")),
+			));
 		}
 		if self.guards.drop_private && is_private_ip(&resolved.ip()) {
 			tracing::debug!(resolved = %resolved, "dropping private-range connection");
-			return Ok((resolved.into(), Some(format!("private address rejected: {resolved}"))));
+			return Ok((Some(resolved.into()), Some(format!("private address rejected: {resolved}"))));
 		}
-		Ok((resolved.into(), None))
+		Ok((Some(resolved.into()), None))
 	}
 
-	async fn do_route(&self, ctx: &FlowContext, domain: Option<&str>) -> eyre::Result<(RouteAction, TargetAddr)> {
+	async fn do_route(&self, ctx: &FlowContext, domain: Option<&str>) -> eyre::Result<(RouteAction<'_>, Option<TargetAddr>)> {
 		// Reject empty labels before resolution, including malformed names
 		// from a sniffer. A single terminal DNS root label is valid.
 		let invalid = |name: &str| wind_rule::policy_domain(name).split('.').any(str::is_empty);
 		if domain.is_some_and(invalid) || matches!(&ctx.target,TargetAddr::Domain(name,_) if invalid(name)) {
-			return Ok((RouteAction::Reject("invalid domain".into()), ctx.target.clone()));
+			return Ok((RouteAction::Reject("invalid domain".into()), None));
 		}
 
 		// Resolve and check once; rules still see the original domain, while
 		// the outbound receives only the exact address that passed the guards.
 		let (mut target, rejected) = self.guarded_target(ctx).await?;
 		if let Some(reason) = rejected {
-			return Ok((RouteAction::Reject(reason), target));
+			return Ok((RouteAction::Reject(reason.into()), target));
 		}
 
+		// Keep one lazy key through both phases. Only GeoSite sees the folded
+		// spelling; ordinary rules and the resolver retain the original name.
+		let domain = domain
+			.or(match &ctx.target {
+				TargetAddr::Domain(name, _) => Some(name.as_str()),
+				_ => None,
+			})
+			.map(GeoSiteDomain::new);
 		if let Some(prefix) = &self.before_dns {
-			if let Some(action) = self.classify(prefix, ctx, domain, &target) {
+			if let Some(action) = Self::classify(prefix, ctx, domain.as_ref(), target.as_ref().unwrap_or(&ctx.target)) {
 				return Ok((action, target));
 			}
-			if matches!(target, TargetAddr::Domain(..)) {
+			if target.is_none() && matches!(ctx.target, TargetAddr::Domain(..)) {
 				let resolver = self
 					.resolver
 					.as_deref()
 					.ok_or_else(|| eyre::eyre!("destination IP rule requires a resolver"))?;
-				target = resolve_target(&target, resolver).await?.into();
+				target = Some(resolve_target(&ctx.target, resolver).await?.into());
 			}
 		}
-		let action = self
-			.classify(&self.ruleset, ctx, domain, &target)
+		let action = Self::classify(&self.ruleset, ctx, domain.as_ref(), target.as_ref().unwrap_or(&ctx.target))
 			.ok_or_else(|| eyre::eyre!("missing terminal ACL policy"))?;
 		Ok((action, target))
 	}
 
-	fn classify(&self, rules: &Ruleset, ctx: &FlowContext, domain: Option<&str>, target: &TargetAddr) -> Option<RouteAction> {
+	fn classify<'a>(
+		rules: &'a Phase,
+		ctx: &FlowContext,
+		domain: Option<&GeoSiteDomain<'_>>,
+		target: &TargetAddr,
+	) -> Option<RouteAction<'a>> {
 		let mut match_ctx = MatchContext::default();
 		ctx.apply_to_match_context(&mut match_ctx);
-		match_ctx.domain = domain.or(match_ctx.domain);
+		match_ctx.domain = domain.map(GeoSiteDomain::original);
 		match_ctx.dst_ip = match target {
 			TargetAddr::IPv4(ip, _) => Some(IpAddr::V4(*ip)),
 			TargetAddr::IPv6(ip, _) => Some(IpAddr::V6(*ip)),
 			TargetAddr::Domain(..) => None,
 		};
 
-		// Bind the geodata lookup closures to locals so their borrows of
-		// `self.geodata` outlive the `MatchContext` that references them.
-		// Without this wiring `GEOIP` / `GEOSITE` rules would silently never
-		// match.
-		let geoip_fn = self.geodata.as_ref().map(|gd| gd.geoip_lookup());
-		let geosite_fn = self.geodata.as_ref().map(|gd| gd.geosite_lookup());
-		match_ctx.geoip_lookup = geoip_fn.as_ref().map(|f| f as &dyn Fn(&str, std::net::IpAddr) -> bool);
-		match_ctx.geosite_lookup = geosite_fn.as_ref().map(|f| f as &dyn Fn(&str, &str) -> bool);
-
-		rules.route_optional(&match_ctx)
+		rules.route(&match_ctx, domain)
 	}
 }
 
 impl Router for AclEngine {
-	async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction> {
-		self.route_with_target(ctx).await.map(|(action, _)| action)
+	async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
+		Ok(self.route_with_target(ctx).await?.0)
 	}
 
-	fn route_with_target(&self, ctx: &FlowContext) -> impl Future<Output = eyre::Result<(RouteAction, TargetAddr)>> + Send {
+	async fn route_with_target(&self, ctx: &FlowContext) -> eyre::Result<(RouteAction<'_>, Option<TargetAddr>)> {
 		let span = tracing::debug_span!("acl_route", target = %ctx.target, proto = if ctx.is_tcp() { "tcp" } else { "udp" });
-		async move { self.do_route(ctx, None).instrument(span).await }
+		self.do_route(ctx, None).instrument(span).await
 	}
 
-	async fn route_with_sniffed_domain(&self, ctx: &FlowContext, domain: &str) -> eyre::Result<(RouteAction, TargetAddr)> {
+	async fn route_with_sniffed_domain(
+		&self,
+		ctx: &FlowContext,
+		domain: &str,
+	) -> eyre::Result<(RouteAction<'_>, Option<TargetAddr>)> {
 		self.do_route(ctx, Some(domain)).await
 	}
 }
@@ -312,41 +324,23 @@ impl AclEngineBuilder {
 			tracing::info!("[acl] compiled {apernet_count} apernet ACL rule(s) to Metacubex format");
 		}
 
-		// Warn if geo rules are present but the data to evaluate them is not:
-		// without a database, `GEOIP` / `GEOSITE` rules can never match and
-		// their traffic silently falls through to later rules / the default
-		// outbound (fail-open). ASN rules (`IP-ASN`) are never supported yet.
-		if self.geodata.is_none() {
-			let (geo, asn) =
-				self.apernet
-					.iter()
-					.chain(self.raw.iter())
-					.chain(self.clash.iter())
-					.fold((false, false), |(geo, asn), r| {
-						let (g, a) = rule_geo_kinds(r);
-						(geo || g, asn || a)
-					});
-			if geo {
-				tracing::warn!(
-					"ACL contains GEOIP/GEOSITE rules but no geodata database was provided; those rules will never match. \
-					 Call `AclEngineBuilder::geodata(..)`."
-				);
-			}
-			if asn {
-				tracing::warn!("ACL contains IP-ASN rules, which are not yet supported; those rules will never match");
-			}
-		}
-
 		// apernet-converted rules take precedence, then directly-supplied raw
 		// rules, then explicit Clash rules. The IR embedding preserves source
 		// order and the optimizer preserves first-match-wins semantics.
 		let mut all: Vec<Rule> = self.apernet.into_iter().chain(self.raw).chain(self.clash).collect();
-		let before_dns = all.iter().position(needs_destination_ip).map(|at| {
-			let mut prefix = Ruleset::from_rules(all.drain(..at).collect(), "");
-			prefix.chains[prefix.entry].policy = crate::Verdict::Return;
-			compile(prefix)
-		});
-		let ruleset = compile(Ruleset::from_rules(all, self.default_outbound));
+		let mut bindings = GeoBindings::default();
+		let mut lower = |rule| bindings.lower(rule, self.geodata.as_ref());
+		let before_dns = all
+			.iter()
+			.position(needs_destination_ip)
+			.map(|at| Phase::build(all.drain(..at), None, &mut lower));
+		let ruleset = Phase::build(all, Some(self.default_outbound), lower);
+		// The IR lowering callback is infallible. Never publish a phase
+		// containing a placeholder for a corrupt block, including under NOT.
+		if let Some(error) = bindings.error {
+			return Err(error.into());
+		}
+		bindings.warn_missing();
 
 		Ok(AclEngine {
 			before_dns,
@@ -358,18 +352,71 @@ impl AclEngineBuilder {
 	}
 }
 
-/// Whether a rule (recursing through logical combinators) references a
-/// geo-database match: `.0` for GEOIP/GEOSITE, `.1` for IP-ASN.
-fn rule_geo_kinds(rule: &Rule) -> (bool, bool) {
-	match &rule.rule_type {
-		RuleType::GeoIp(_) | RuleType::SrcGeoIp(_) | RuleType::GeoSite(_) => (true, false),
-		RuleType::IpAsn(_) | RuleType::SrcIpAsn(_) => (false, true),
-		RuleType::And(rs) | RuleType::Or(rs) | RuleType::SubRule(rs, _) => rs.iter().fold((false, false), |(g, a), r| {
-			let (rg, ra) = rule_geo_kinds(r);
-			(g || rg, a || ra)
-		}),
-		RuleType::Not(r) => rule_geo_kinds(r),
-		_ => (false, false),
+// Intern handles across both DNS phases during construction. Only the
+// handles survive in the compiled rules, never the string lookup tables.
+#[derive(Default)]
+struct GeoBindings {
+	sites: HashMap<String, Option<Arc<GeoSite>>>,
+	ips: HashMap<String, Option<Arc<GeoIp>>>,
+	error: Option<wind_geodata::GeoDataError>,
+	missing_geo: bool,
+	missing_asn: bool,
+}
+
+impl GeoBindings {
+	fn lower(&mut self, rule: Rule, db: Option<&Arc<GeoData>>) -> Match {
+		match rule.rule_type {
+			RuleType::GeoSite(tag) => {
+				self.missing_geo |= db.is_none();
+				let site = self.sites.entry(tag).or_insert_with_key(|tag| {
+					db?.try_bind_geosite(tag)
+						.unwrap_or_else(|error| {
+							self.error.get_or_insert(error);
+							None
+						})
+						.map(Arc::new)
+				});
+				site.clone().map_or(Match::Never, Match::GeoSite)
+			}
+			RuleType::GeoIp(tag) => self.ip(tag, Side::Dst, db),
+			RuleType::SrcGeoIp(tag) => self.ip(tag, Side::Src, db),
+			// Preserve wind-rule's short-circuit order and SUB-RULE's AND
+			// semantics, including negation of an unavailable selector.
+			RuleType::And(children) | RuleType::SubRule(children, _) => {
+				Match::All(children.into_iter().map(|r| self.lower(r, db)).collect())
+			}
+			RuleType::Or(children) => Match::Any(children.into_iter().map(|r| self.lower(r, db)).collect()),
+			RuleType::Not(child) => Match::Not(Box::new(self.lower(*child, db))),
+			_ => {
+				self.missing_asn |= db.is_none() && matches!(rule.rule_type, RuleType::IpAsn(_) | RuleType::SrcIpAsn(_));
+				Match::Predicate(Arc::new(rule))
+			}
+		}
+	}
+
+	fn ip(&mut self, tag: String, side: Side, db: Option<&Arc<GeoData>>) -> Match {
+		self.missing_geo |= db.is_none();
+		let country = self.ips.entry(tag).or_insert_with_key(|tag| {
+			db?.try_bind_geoip(tag)
+				.unwrap_or_else(|error| {
+					self.error.get_or_insert(error);
+					None
+				})
+				.map(Arc::new)
+		});
+		country.clone().map_or(Match::Never, |country| Match::GeoIp { side, country })
+	}
+
+	fn warn_missing(&self) {
+		if self.missing_geo {
+			tracing::warn!(
+				"ACL contains GEOIP/GEOSITE rules but no geodata database was provided; those rules will never match. Call \
+				 `AclEngineBuilder::geodata(..)`."
+			);
+		}
+		if self.missing_asn {
+			tracing::warn!("ACL contains IP-ASN rules, which are not yet supported; those rules will never match");
+		}
 	}
 }
 

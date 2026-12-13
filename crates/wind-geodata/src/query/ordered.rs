@@ -1,0 +1,420 @@
+//! First matching rule across a run of selectors. The priority is the
+//! original rule position, independent of the specificity of a match.
+#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
+use std::{
+	collections::{BTreeMap, HashSet},
+	hash::Hasher,
+	net::IpAddr,
+	sync::Arc,
+};
+
+use rkyv::{Archive, Archived, Serialize, hash::FxHasher64, util::AlignedVec};
+
+use super::{GeoIp, GeoSite, GeoSiteDomain};
+use crate::{GeoDataError, blocks::SiteBlock, cache, snapshot::ArchivedCategoryInfo};
+
+// A stable hash selects a contiguous bucket. Resolve collisions against
+// the snapshot's strings, which need not be copied to the ACL cache.
+fn bucket(name: &str, count: usize) -> usize {
+	let mut hash = FxHasher64::default();
+	hash.write(name.as_bytes());
+	hash.finish() as usize & (count - 1)
+}
+
+#[derive(Archive, Serialize)]
+struct Names {
+	min_len: u32,
+	max_len: u32,
+	buckets: Vec<u32>,
+	// Group-local string offset and position in the run's rank table.
+	entries: Vec<(u32, u32)>,
+}
+
+struct Group {
+	block: Arc<SiteBlock>,
+	group: usize,
+}
+
+impl Group {
+	fn row(&self) -> &ArchivedCategoryInfo {
+		&self.block.index().categories[self.group]
+	}
+
+	fn names(&self, suffix: bool) -> &[Archived<String>] {
+		let index = self.block.index();
+		let row = self.row();
+		let (names, start, len) = if suffix {
+			(&index.suffix_domains, row.suffix_start, row.suffix_len)
+		} else {
+			(&index.exact_domains, row.exact_start, row.exact_len)
+		};
+		let start = start.to_native() as usize;
+		&names[start..start + len.to_native() as usize]
+	}
+
+	fn has_patterns(&self) -> bool {
+		let row = self.row();
+		row.keyword_len != 0 || row.regex_len != 0
+	}
+}
+
+impl Names {
+	fn build(groups: &[Group], suffix: bool) -> Result<Self, GeoDataError> {
+		let len = groups
+			.iter()
+			.try_fold(0u32, |len, g| len.checked_add(g.names(suffix).len() as u32))
+			.ok_or_else(|| GeoDataError::IndexOverflow("GeoSite table too large".into()))? as usize;
+		let count = len
+			.checked_next_power_of_two()
+			.ok_or_else(|| GeoDataError::IndexOverflow("GeoSite bucket count".into()))?;
+		let mut buckets = vec![0u32; count + 1];
+		let mut min_len = u32::MAX;
+		let mut max_len = 0;
+		for group in groups {
+			for name in group.names(suffix) {
+				min_len = min_len.min(name.len() as u32);
+				max_len = max_len.max(name.len() as u32);
+				buckets[bucket(name.as_str(), count)] += 1;
+			}
+		}
+		for i in 1..=count {
+			buckets[i] += buckets[i - 1];
+		}
+		// Fill backwards so the first matching entry always has lowest rank.
+		let mut entries = vec![(0, 0); len];
+		for (rule, group) in groups.iter().enumerate().rev() {
+			for (i, name) in group.names(suffix).iter().enumerate() {
+				let end = &mut buckets[bucket(name.as_str(), count)];
+				*end -= 1;
+				entries[*end as usize] = (i as u32, rule as u32);
+			}
+		}
+		Ok(Self {
+			min_len,
+			max_len,
+			buckets,
+			entries,
+		})
+	}
+}
+
+impl ArchivedNames {
+	fn valid(&self, groups: &[Group], suffix: bool) -> bool {
+		self.buckets.len() >= 2
+			&& (self.buckets.len() - 1).is_power_of_two()
+			&& self.buckets[0] == 0
+			&& self.buckets.last().unwrap().to_native() as usize == self.entries.len()
+			&& self.buckets.is_sorted()
+			&& self.entries.iter().all(|e| {
+				groups
+					.get(e.1.to_native() as usize)
+					.is_some_and(|g| (e.0.to_native() as usize) < g.names(suffix).len())
+			})
+	}
+
+	fn lookup(&self, groups: &[Group], suffix: bool, key: &str) -> Option<usize> {
+		if key.len() < self.min_len.to_native() as usize || key.len() > self.max_len.to_native() as usize {
+			return None;
+		}
+		let b = bucket(key, self.buckets.len() - 1);
+		let range = self.buckets[b].to_native() as usize..self.buckets[b + 1].to_native() as usize;
+		self.entries[range].iter().find_map(|e| {
+			let rule = e.1.to_native() as usize;
+			(groups[rule].names(suffix)[e.0.to_native() as usize].as_str() == key).then_some(rule)
+		})
+	}
+}
+
+#[derive(Archive, Serialize)]
+struct SiteIndex {
+	exact: Names,
+	suffix: Names,
+	patterns: Vec<u32>,
+	ranks: Vec<u64>,
+}
+
+impl SiteIndex {
+	fn build(groups: &[Group], ranks: &[u64]) -> Result<AlignedVec, GeoDataError> {
+		let patterns = groups
+			.iter()
+			.enumerate()
+			.filter_map(|(rule, g)| g.has_patterns().then_some(rule as u32))
+			.collect();
+		rkyv::to_bytes::<rkyv::rancor::Error>(&Self {
+			exact: Names::build(groups, false)?,
+			suffix: Names::build(groups, true)?,
+			patterns,
+			ranks: ranks.to_vec(),
+		})
+		.map_err(|e| GeoDataError::Serialize(e.to_string()))
+	}
+}
+
+type SiteView<'a> = &'a ArchivedSiteIndex;
+self_cell::self_cell! {
+	struct SiteTable {
+		owner: cache::Archive,
+		#[covariant]
+		dependent: SiteView,
+	}
+}
+
+/// First matching GeoSite rule across validated category blocks.
+pub struct GeoSiteMap {
+	groups: Box<[Group]>,
+	archive: Arc<SiteTable>,
+}
+
+impl GeoSiteMap {
+	/// Returns `None` for empty input or mixed snapshots.
+	pub fn new<'a>(sites: impl IntoIterator<Item = (usize, &'a GeoSite)>) -> Option<Self> {
+		let mut sites: Vec<_> = sites.into_iter().collect();
+		sites.sort_unstable_by_key(|&(rank, _)| rank);
+		let db = sites.first()?.1.db.clone();
+		let mut seen = HashSet::new();
+		let mut groups = Vec::new();
+		let mut keys = Vec::new();
+		for (rank, site) in sites {
+			if !Arc::ptr_eq(&db, &site.db) {
+				return None;
+			}
+			for &i in &site.groups {
+				if seen.insert((site.index, i)) {
+					keys.push((rank, site.index, i));
+					groups.push(Group {
+						block: site.block.clone(),
+						group: i,
+					});
+				}
+			}
+		}
+		let ranks: Vec<_> = keys.iter().map(|k| k.0 as u64).collect();
+		let key = db.indexes.as_ref().map(|c| c.key(b"ACLSITE1", keys.into_iter()));
+		let archive = cache::acl_index(
+			key,
+			|| SiteIndex::build(&groups, &ranks),
+			|archive| {
+				SiteTable::try_new(archive, |archive| {
+					let table = rkyv::access::<ArchivedSiteIndex, rkyv::rancor::Error>(archive.payload())
+						.map_err(|e| GeoDataError::Validate(e.to_string()))?;
+					if !table.ranks.iter().map(|r| r.to_native()).eq(ranks.iter().copied())
+						|| !table.exact.valid(&groups, false)
+						|| !table.suffix.valid(&groups, true)
+						|| !table
+							.patterns
+							.iter()
+							.map(|r| r.to_native() as usize)
+							.eq(groups.iter().enumerate().filter_map(|(i, g)| g.has_patterns().then_some(i)))
+					{
+						return Err(GeoDataError::Validate("invalid GeoSite rule index".into()));
+					}
+					Ok(table)
+				})
+			},
+		)
+		.ok()?;
+		Some(Self {
+			groups: groups.into(),
+			archive,
+		})
+	}
+
+	/// Return the lowest matching position below `end`. An earlier IP
+	/// verdict can rule out more expensive pattern checks in the same run.
+	pub fn first_before(&self, domain: &GeoSiteDomain<'_>, end: usize) -> Option<usize> {
+		if end == 0 {
+			return None;
+		}
+		let host = domain.normalized()?;
+		let table = self.archive.borrow_dependent();
+		let rank_of = |rule: usize| table.ranks[rule].to_native() as usize;
+		let mut best = table.exact.lookup(&self.groups, false, host).map_or(end, rank_of).min(end);
+		let mut name = host;
+		while best != 0 && name.len() >= table.suffix.min_len.to_native() as usize {
+			if let Some(rule) = table.suffix.lookup(&self.groups, true, name) {
+				best = best.min(rank_of(rule));
+			}
+			let Some((_, parent)) = name.split_once('.') else { break };
+			name = parent;
+		}
+		for p in table.patterns.iter() {
+			let rule = p.to_native() as usize;
+			let rank = rank_of(rule);
+			if best <= rank {
+				break;
+			}
+			let g = &self.groups[rule];
+			if g.block
+				.index()
+				.pattern_matches(g.row(), host, &|n, d| g.block.regex_matches(n, d))
+			{
+				return Some(rank);
+			}
+		}
+		(best < end).then_some(best)
+	}
+}
+
+type IpView<'a> = &'a ArchivedIpIndex;
+self_cell::self_cell! {
+	struct IpTable {
+		owner: cache::Archive,
+		#[covariant]
+		dependent: IpView,
+	}
+}
+
+/// Disjoint spans storing the first applicable GeoIP rule on each address.
+pub struct GeoIpMap {
+	archive: Arc<IpTable>,
+}
+
+#[derive(Archive, Serialize)]
+struct IpIndex {
+	v4: Spans<u32>,
+	v6: Spans<u128>,
+}
+
+// Every address is valid, including the last address of either family.
+// Encode gaps in the rule column instead.
+const NO_RULE: u32 = u32::MAX;
+
+impl GeoIpMap {
+	/// Build from (rule position, selector) pairs. Overlapping countries,
+	/// including complements, are resolved by lowest position.
+	///
+	/// Returns [`GeoDataError::IndexOverflow`] for positions at or above
+	/// `u32::MAX`, which is reserved for unmatched spans.
+	pub fn new<'a>(countries: impl IntoIterator<Item = (usize, &'a GeoIp)>) -> Result<Self, GeoDataError> {
+		let mut countries: Vec<_> = countries.into_iter().collect();
+		countries.sort_unstable_by_key(|&(rank, _)| rank);
+		if let Some(&(rank, _)) = countries.last()
+			&& rank >= NO_RULE as usize
+		{
+			return Err(GeoDataError::IndexOverflow(format!(
+				"GeoIP rule position {rank} must be below {NO_RULE}"
+			)));
+		}
+		let mut seen = HashSet::new();
+		countries.retain(|&(_, country)| seen.insert((Arc::as_ptr(&country.db), country.index)));
+		// Mixed snapshots have no single cache owner.
+		let key = countries
+			.first()
+			.filter(|(_, first)| countries.iter().all(|(_, c)| Arc::ptr_eq(&first.db, &c.db)))
+			.and_then(|(_, first)| first.db.indexes.as_ref())
+			.map(|cache| cache.key(b"ACLIP001", countries.iter().map(|&(rank, c)| (rank, c.index, 0))));
+		let archive = cache::acl_index(
+			key,
+			|| IpIndex::build(&countries),
+			|archive| {
+				IpTable::try_new(archive, |archive| {
+					let index = rkyv::access::<ArchivedIpIndex, rkyv::rancor::Error>(archive.payload())
+						.map_err(|e| GeoDataError::Validate(e.to_string()))?;
+					if index.v4.starts.len() != index.v4.ranks.len()
+						|| index.v6.starts.len() != index.v6.ranks.len()
+						|| !index.v4.starts.is_sorted()
+						|| !index.v6.starts.is_sorted()
+						|| !index.v4.ranks.iter().chain(index.v6.ranks.iter()).all(|r| {
+							r.to_native() == NO_RULE
+								|| countries
+									.binary_search_by_key(&(r.to_native() as usize), |&(rank, _)| rank)
+									.is_ok()
+						}) {
+						return Err(GeoDataError::Validate("invalid GeoIP rule index".into()));
+					}
+					Ok(index)
+				})
+			},
+		)?;
+		Ok(Self { archive })
+	}
+
+	/// Return the lowest matching rule position in one binary search.
+	#[inline]
+	pub fn first(&self, ip: IpAddr) -> Option<usize> {
+		let index = self.archive.borrow_dependent();
+		let rank = match ip.to_canonical() {
+			IpAddr::V4(ip) => {
+				let end = index.v4.starts.partition_point(|start| start.to_native() <= u32::from(ip));
+				index.v4.ranks[end.checked_sub(1)?]
+			}
+			IpAddr::V6(ip) => {
+				let end = index.v6.starts.partition_point(|start| start.to_native() <= u128::from(ip));
+				index.v6.ranks[end.checked_sub(1)?]
+			}
+		}
+		.to_native();
+		(rank != NO_RULE).then_some(rank as usize)
+	}
+}
+
+impl IpIndex {
+	fn build(countries: &[(usize, &GeoIp)]) -> Result<AlignedVec, GeoDataError> {
+		let mut v4 = Vec::new();
+		let mut v6 = Vec::new();
+		for &(rank, country) in countries {
+			let rank = rank as u32;
+			let index = country.block.index();
+			let c = &index.countries[0];
+			let start = c.v4_start.to_native() as usize;
+			for range in &index.v4_ranges[start..start + c.v4_len.to_native() as usize] {
+				let (lo, hi) = range.bounds();
+				v4.push((lo, true, rank));
+				if let Some(end) = hi.checked_add(1) {
+					v4.push((end, false, rank));
+				}
+			}
+			let start = c.v6_start.to_native() as usize;
+			for range in &index.v6_ranges[start..start + c.v6_len.to_native() as usize] {
+				let (lo, hi) = range.bounds();
+				v6.push((lo, true, rank));
+				if let Some(end) = hi.checked_add(1) {
+					v6.push((end, false, rank));
+				}
+			}
+		}
+		rkyv::to_bytes::<rkyv::rancor::Error>(&Self {
+			v4: Spans::build(v4),
+			v6: Spans::build(v6),
+		})
+		.map_err(|e| GeoDataError::Serialize(e.to_string()))
+	}
+}
+
+// Only the final lookup touches ranks. Separate, exact-length columns avoid
+// padding each IPv6 boundary to the alignment of a (u128, u32) tuple.
+#[derive(Archive, Serialize)]
+struct Spans<T> {
+	starts: Vec<T>,
+	ranks: Vec<u32>,
+}
+
+impl<T: Ord + Copy> Spans<T> {
+	fn build(mut events: Vec<(T, bool, u32)>) -> Self {
+		events.sort_unstable();
+		let mut active = BTreeMap::new();
+		let mut starts = Vec::new();
+		let mut ranks = Vec::new();
+		let mut previous = NO_RULE;
+		for group in events.chunk_by(|a, b| a.0 == b.0) {
+			// At a shared boundary remove ending ranges before adding new ones.
+			for &(_, start, rank) in group {
+				if start {
+					*active.entry(rank).or_insert(0usize) += 1;
+				} else if let Some(count) = active.get_mut(&rank) {
+					*count -= 1;
+					if *count == 0 {
+						active.remove(&rank);
+					}
+				}
+			}
+			let winner = active.keys().next().copied().unwrap_or(NO_RULE);
+			if winner != previous {
+				starts.push(group[0].0);
+				ranks.push(winner);
+				previous = winner;
+			}
+		}
+		Self { starts, ranks }
+	}
+}

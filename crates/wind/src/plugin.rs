@@ -33,8 +33,8 @@ impl Router for DefaultRouter {
 	fn route(
 		&self,
 		_ctx: &wind_core::FlowContext,
-	) -> impl std::future::Future<Output = eyre::Result<wind_core::RouteAction>> + Send {
-		async move { Ok(wind_core::RouteAction::Forward(self.default.clone())) }
+	) -> impl std::future::Future<Output = eyre::Result<wind_core::RouteAction<'_>>> + Send {
+		async move { Ok(wind_core::RouteAction::Forward(self.default.as_str().into())) }
 	}
 }
 
@@ -50,7 +50,7 @@ impl Router for WindRouter {
 	fn route(
 		&self,
 		ctx: &wind_core::FlowContext,
-	) -> impl std::future::Future<Output = eyre::Result<wind_core::RouteAction>> + Send {
+	) -> impl std::future::Future<Output = eyre::Result<wind_core::RouteAction<'_>>> + Send {
 		async move {
 			match self {
 				WindRouter::Default(r) => r.route(ctx).await,

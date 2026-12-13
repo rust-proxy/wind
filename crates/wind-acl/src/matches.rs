@@ -3,6 +3,7 @@ use std::{ops::RangeInclusive, sync::Arc};
 
 use ipnet::IpNet;
 use vstd::prelude::*;
+use wind_geodata::{GeoIp, GeoSite};
 use wind_rule::{NetworkType, Rule};
 
 use crate::model::{DomainTest, Match, NamedSet, SetData, Side};
@@ -22,6 +23,8 @@ pub(crate) enum Leaf<'a> {
     Ip(Side, &'a IpNet),
     Port(Side, &'a RangeInclusive<u16>),
     Proto(NetworkType),
+    GeoSite(&'a Arc<GeoSite>),
+    GeoIp(Side, &'a Arc<GeoIp>),
     #[cfg(verus_only)]
     Predicate(&'a Arc<Rule>),
 }
@@ -175,6 +178,9 @@ pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
         },
         Match::Not(x) => !evaluate(x, sets, f, oracle),
         Match::Always => true,
+        Match::Never => false,
+        Match::GeoSite(site) => f.domain && leaf(Leaf::GeoSite(site), f),
+        Match::GeoIp {side, country} => f.has_ip(*side) && leaf(Leaf::GeoIp(*side, country), f),
         Match::Domain(DomainTest::Exact(d)) => f.domain && leaf(Leaf::Exact(d), f),
         Match::Domain(DomainTest::Suffix(s)) => f.domain && leaf(Leaf::Suffix(s), f),
         Match::Domain(DomainTest::Keyword(k)) => f.domain && leaf(Leaf::Keyword(k), f),

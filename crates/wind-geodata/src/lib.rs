@@ -1,136 +1,125 @@
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
-use std::{
-	fs::File,
-	net::IpAddr,
-	path::{Path, PathBuf},
-	sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{io::ErrorKind, net::IpAddr, path::Path};
 
-use memmap2::Mmap;
+use rkyv::util::AlignedVec;
 
-use crate::{builder::build_snapshot, snapshot::ArchivedGeoDataSnapshot};
+use crate::cache::Archive;
 
+mod automata;
+mod blocks;
 pub mod builder;
+mod cache;
 mod error;
 mod query;
 mod ranges;
 pub mod snapshot;
 
 pub use error::GeoDataError;
-
-/// File magic identifying a wind-geodata cache.
-const MAGIC: [u8; 8] = *b"WINDGEO\0";
-/// Snapshot schema version. Bump on any change to `snapshot.rs` layout.
-const FORMAT_VERSION: u32 = 1;
-/// Header is 8 (magic) + 4 (version) + 4 (reserved) = 16 bytes. The 16-byte
-/// size keeps the rkyv payload aligned to 16 relative to the (page-aligned)
-/// mmap base.
-const HEADER_LEN: usize = 16;
-
-/// Distinguishes the temp files of concurrent builders living in the same
-/// process (see `temp_cache_path`).
-static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-/// Temp path used to stage a cache write before the atomic rename.
-///
-/// It must sit next to `cache_path` (the rename is only atomic within one
-/// filesystem) and it must be unique per call: a pid alone is not enough,
-/// because two builders in the same process — a second task, or parallel
-/// tests using one cache path — would otherwise write, rename, and delete one
-/// shared temp file out from under each other.
-fn temp_cache_path(cache_path: &Path) -> PathBuf {
-	let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-	let mut tmp_name = cache_path.file_name().unwrap_or_default().to_os_string();
-	tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
-	cache_path.with_file_name(tmp_name)
-}
+pub use query::{
+	GeoIp, GeoSite, GeoSiteDomain,
+	ordered::{GeoIpMap, GeoSiteMap},
+};
 
 pub struct GeoData {
-	mmap: Mmap,
+	blocks: blocks::Blocks,
+	indexes: Option<cache::IndexCache>,
+}
+
+fn compile_regex(pattern: &str) -> Result<regex::Regex, GeoDataError> {
+	regex::Regex::new(pattern).map_err(|e| GeoDataError::Validate(format!("invalid GeoSite regex: {e}")))
+}
+
+fn build_payload(geosite: &[u8], geoip: &[u8], source: &cache::Fingerprint) -> Result<AlignedVec, GeoDataError> {
+	blocks::encode(builder::build_snapshot(geosite, geoip)?, source)
 }
 
 impl GeoData {
+	/// Map a v2 snapshot and validate its header and directory. Binding
+	/// validates the selected data blocks and may append DFA and ACL records.
+	/// Replace by rename, never modify or truncate existing mapped bytes.
 	pub fn open(cache_path: &Path) -> Result<Self, GeoDataError> {
-		let file = File::open(cache_path)?;
-		let mmap = unsafe { Mmap::map(&file)? };
-		Self::validate(&mmap)?;
-		Ok(Self { mmap })
+		Archive::open(cache_path, None)
 	}
 
+	/// Compile the two .dat inputs into an owned, aligned archive without file
+	/// I/O.
+	pub fn from_bytes(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<Self, GeoDataError> {
+		let source = cache::fingerprint(geosite_bytes, geoip_bytes);
+		Self::memory(build_payload(geosite_bytes, geoip_bytes, &source)?)
+	}
+
+	/// Copy the directory and data blocks into owned, aligned storage.
+	/// Rebuild optional indexes on demand instead of copying the append log.
+	pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self, GeoDataError> {
+		let (_, end) = cache::bounds(bytes)?;
+		let mut aligned = AlignedVec::with_capacity(end);
+		aligned.extend_from_slice(&bytes[..end]);
+		Self::memory(aligned)
+	}
+
+	fn memory(bytes: AlignedVec) -> Result<Self, GeoDataError> {
+		let (blocks, _) = blocks::Blocks::open(Archive::Memory(bytes), None)?;
+		Ok(Self { blocks, indexes: None })
+	}
+
+	/// Reuse matching inputs. A missing file, stale fingerprint or invalid
+	/// header or directory triggers an atomic rebuild. Errors from individual
+	/// data blocks surface at first use. Rebuild those with build_and_open.
+	/// Use a dedicated cache path, separate from the source files.
+	pub fn open_or_build(geosite_bytes: &[u8], geoip_bytes: &[u8], cache_path: &Path) -> Result<Self, GeoDataError> {
+		let source = cache::fingerprint(geosite_bytes, geoip_bytes);
+		match Archive::open(cache_path, Some(&source)) {
+			Ok(geo) => Ok(geo),
+			Err(GeoDataError::Io(e)) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+			Err(_) => cache::publish(cache_path, &source, build_payload(geosite_bytes, geoip_bytes, &source)?),
+		}
+	}
+
+	/// Always rebuild and atomically replace the cache, even when inputs match.
 	pub fn build_and_open(geosite_bytes: &[u8], geoip_bytes: &[u8], cache_path: &Path) -> Result<Self, GeoDataError> {
-		let snapshot = build_snapshot(geosite_bytes, geoip_bytes)?;
-		let payload =
-			rkyv::api::high::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| GeoDataError::Serialize(e.to_string()))?;
-
-		let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
-		buf.extend_from_slice(&MAGIC);
-		buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-		buf.extend_from_slice(&[0u8; 4]);
-		buf.extend_from_slice(&payload[..]);
-		// Write atomically: a partial write (process killed mid-write) or a
-		// concurrent builder must never leave a truncated cache that a later
-		// `open()` would read. Write to a per-call temp file, then rename it
-		// into place (atomic on the same filesystem).
-		let tmp_path = temp_cache_path(cache_path);
-		std::fs::write(&tmp_path, &buf)?;
-		if let Err(e) = std::fs::rename(&tmp_path, cache_path) {
-			let _ = std::fs::remove_file(&tmp_path);
-			return Err(e.into());
-		}
-
-		let file = File::open(cache_path)?;
-		let mmap = unsafe { Mmap::map(&file)? };
-		Self::validate(&mmap)?;
-		Ok(Self { mmap })
+		let source = cache::fingerprint(geosite_bytes, geoip_bytes);
+		cache::publish(cache_path, &source, build_payload(geosite_bytes, geoip_bytes, &source)?)
 	}
 
-	/// Validate the header and fully type-check the rkyv archive. Run once at
-	/// open time so `snapshot()` can use the cheap unchecked accessor
-	/// afterwards.
-	fn validate(bytes: &[u8]) -> Result<(), GeoDataError> {
-		if bytes.len() < HEADER_LEN {
-			return Err(GeoDataError::Truncated);
-		}
-		if bytes[..8] != MAGIC {
-			return Err(GeoDataError::BadMagic);
-		}
-		let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-		if version != FORMAT_VERSION {
-			return Err(GeoDataError::UnsupportedVersion(version));
-		}
-		let snapshot = rkyv::access::<ArchivedGeoDataSnapshot, rkyv::rancor::Error>(&bytes[HEADER_LEN..])
-			.map_err(|e| GeoDataError::Validate(e.to_string()))?;
-		// rkyv confirms the archive is structurally sound; additionally check
-		// the application-level slice-offset invariants so a corrupt cache
-		// can't cause an out-of-bounds panic at query time.
-		snapshot.validate_offsets().map_err(GeoDataError::Validate)?;
-		Ok(())
+	pub fn try_geoip_lookup(&self, country: &str, ip: IpAddr) -> Result<bool, GeoDataError> {
+		Ok(self
+			.country(country)?
+			.is_some_and(|(_, block)| block.index().contains_at(0, ip)))
 	}
 
-	fn snapshot(&self) -> &ArchivedGeoDataSnapshot {
-		// Safety: the archive was validated by `validate()` in
-		// `open`/`build_and_open`, and the payload starts at a 16-byte
-		// boundary (page-aligned base + 16).
-		unsafe { rkyv::access_unchecked(&self.mmap[HEADER_LEN..]) }
+	pub fn try_geosite_lookup(&self, selector: &str, domain: &str) -> Result<bool, GeoDataError> {
+		Ok(self.site(selector)?.is_some_and(|(_, block)| {
+			block
+				.index()
+				.contains_with(selector, domain, |range, host| block.regex_matches(range, host))
+		}))
 	}
 
+	/// Boolean adapter. Use try_geoip_lookup to distinguish a bad block from a
+	/// miss.
 	pub fn geoip_lookup(&self) -> impl Fn(&str, IpAddr) -> bool + '_ {
-		|country, ip| self.snapshot().geoip.contains(country, ip)
+		|country, ip| self.try_geoip_lookup(country, ip).unwrap_or(false)
 	}
 
+	/// A selector like `media@cn@ads` requires both keys on the same rule.
+	/// Use try_geosite_lookup to distinguish a bad block from a miss.
 	pub fn geosite_lookup(&self) -> impl Fn(&str, &str) -> bool + '_ {
-		|category, domain| self.snapshot().geosite.contains(category, domain)
+		|category, domain| self.try_geosite_lookup(category, domain).unwrap_or(false)
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use std::{net::IpAddr, sync::atomic::AtomicUsize};
+	use std::{
+		net::IpAddr,
+		sync::atomic::{AtomicUsize, Ordering},
+	};
 
 	use geosite_rs::{Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, encode_geoip, encode_geosite};
 
 	use super::*;
+	use crate::{blocks::write_cache, cache::temp_cache_path};
 
 	fn domain(r#type: i32, value: &str) -> Domain {
 		Domain {
@@ -235,6 +224,217 @@ mod tests {
 		assert!(site("category-ads", "x.doubleclick.net"));
 		assert!(site("category-ads", "doubleclick.com"));
 		assert!(!site("category-ads", "example.com"));
+	}
+
+	#[test]
+	fn geosite_attributes_filter_individual_rules_after_reopen() {
+		use geosite_rs::domain::{Attribute, attribute::TypedValue};
+
+		let tagged = |kind, value: &str, keys: &[&str]| Domain {
+			attribute: keys
+				.iter()
+				.map(|key| Attribute {
+					key: key.to_string(),
+					typed_value: match *key {
+						"CN" => Some(TypedValue::BoolValue(false)),
+						"ads" => Some(TypedValue::IntValue(0)),
+						_ => None,
+					},
+				})
+				.collect(),
+			..domain(kind, value)
+		};
+		let sites = encode_geosite(GeoSiteList {
+			entry: vec![
+				GeoSite {
+					country_code: "Media".into(),
+					domain: vec![
+						domain(3, "bare.test"),
+						tagged(3, "same.test", &["CN"]),
+						tagged(2, "suffix.test.", &["ads", "CN", "ads"]),
+						tagged(0, "banner", &["!cn"]),
+						tagged(1, r"^cdn-\D+\.test$", &["CN", "ads"]),
+					],
+				},
+				GeoSite {
+					country_code: "MEDIA".into(),
+					domain: vec![tagged(3, "same.test", &["ads"])],
+				},
+				GeoSite {
+					country_code: "OTHER".into(),
+					domain: vec![domain(1, "^other$")],
+				},
+			],
+		});
+		let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+		let built = GeoData::build_and_open(&sites, &[], &path).unwrap();
+		let reopened = GeoData::open(&path).unwrap();
+		let memory = GeoData::from_bytes(&sites, &[]).unwrap();
+		let copied = GeoData::from_snapshot_bytes(&std::fs::read(&path).unwrap()).unwrap();
+		for db in [&built, &reopened, &memory, &copied] {
+			let lookup = db.geosite_lookup();
+			for host in ["bare.test", "same.test", "a.suffix.test", "banner.test", "CDN-Edge.Test."] {
+				assert!(lookup("media", host), "{host}");
+			}
+			assert!(lookup("media@CN", "same.test"));
+			assert!(lookup("media@ADS", "same.test"));
+			assert!(!lookup("media@ads@cn", "same.test"));
+			assert!(!lookup("media@cn", "bare.test"));
+			assert!(lookup("media@!cn", "banner.test"));
+			assert!(!lookup("media@cn", "banner.test"));
+			assert!(lookup("MEDIA@cn@ADS", "a.suffix.test"));
+			assert!(lookup("media@ads@cn", "CDN-Edge.Test."));
+			assert!(!lookup("media@ads", "cdn-123.test"));
+			assert!(!lookup("media@missing", "cdn-edge.test"));
+			assert!(!lookup("media", "other"));
+			assert!(lookup("other", "other"));
+			assert!(
+				db.site("media")
+					.unwrap()
+					.unwrap()
+					.1
+					.index()
+					.contains("media@cn", "cdn-edge.test")
+			);
+		}
+		let db = std::sync::Arc::new(reopened);
+		assert!(db.bind_geosite("unknown").is_none());
+		assert!(db.bind_geosite("media@missing").is_none());
+		for tag in ["media", "MEDIA@cn", "media@ads@cn", "media@!cn", "other"] {
+			let bound = db.bind_geosite(tag).unwrap();
+			for host in [
+				"bare.test",
+				"same.test",
+				"banner.test",
+				"x.suffix.test",
+				"CDN-Edge.Test.",
+				"other",
+				"bare.test..",
+			] {
+				assert_eq!(
+					bound.contains(&GeoSiteDomain::new(host)),
+					db.geosite_lookup()(tag, host),
+					"{tag} {host}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn bound_categories_keep_their_own_snapshot_alive() {
+		let (_path, db) = open_fixture();
+		let db = std::sync::Arc::new(db);
+		let site = db.bind_geosite("google").unwrap();
+		let country = db.bind_geoip("us").unwrap();
+		assert!(db.bind_geoip("missing").is_none());
+		drop(db);
+		assert!(site.contains(&GeoSiteDomain::new("Mail.Google.Com.")));
+		assert!(country.contains("::ffff:8.8.8.8".parse().unwrap()));
+		assert!(!country.contains("2001:db8::1".parse().unwrap()));
+	}
+
+	#[test]
+	fn invalid_regex_does_not_replace_a_working_cache() {
+		let sites = encode_geosite(GeoSiteList {
+			entry: vec![GeoSite {
+				country_code: "BAD".into(),
+				domain: vec![domain(1, "[")],
+			}],
+		});
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("cache");
+		let (gs, gi) = fixture();
+		drop(GeoData::build_and_open(&gs, &gi, &path).unwrap());
+		assert!(matches!(builder::build_snapshot(&sites, &[]), Err(GeoDataError::Validate(_))));
+		assert!(matches!(GeoData::from_bytes(&sites, &[]), Err(GeoDataError::Validate(_))));
+		assert!(matches!(
+			GeoData::build_and_open(&sites, &[], &path),
+			Err(GeoDataError::Validate(msg)) if msg.contains("invalid GeoSite regex")
+		));
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+		assert!(GeoData::open(&path).unwrap().geosite_lookup()("google", "google.com"));
+	}
+
+	#[test]
+	fn reverse_geoip_complements_each_entry_before_union() {
+		let reverse = |name: &str, cidr| GeoIp {
+			country_code: name.into(),
+			cidr,
+			reverse_match: true,
+		};
+		let ips = encode_geoip(GeoIpList {
+			entry: vec![
+				reverse(
+					"outside",
+					vec![
+						cidr_v4([192, 0, 2, 0], 24),
+						cidr_v4([192, 0, 2, 16], 28),
+						cidr_v6(0, 128),
+						cidr_v6(u128::MAX, 128),
+					],
+				),
+				GeoIp {
+					country_code: "OUTSIDE".into(),
+					cidr: vec![cidr_v4([192, 0, 2, 1], 32)],
+					..Default::default()
+				},
+				reverse("v6", vec![cidr_v4([0; 4], 0)]),
+				reverse("none", vec![cidr_v4([0; 4], 0), cidr_v6(0, 0)]),
+				reverse("all", vec![]),
+			],
+		});
+		let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+		drop(GeoData::build_and_open(&[], &ips, &path).unwrap());
+		let db = GeoData::open(&path).unwrap();
+		let lookup = db.geoip_lookup();
+		for (host, expected) in [
+			("0.0.0.0", true),
+			("192.0.1.255", true),
+			("192.0.2.0", false),
+			("192.0.2.1", true),
+			("192.0.2.16", false),
+			("192.0.2.255", false),
+			("::ffff:192.0.2.2", false),
+			("192.0.3.0", true),
+			("255.255.255.255", true),
+			("::", false),
+			("::1", true),
+			("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe", true),
+			("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+		] {
+			let ip: IpAddr = host.parse().unwrap();
+			assert_eq!(lookup("outside", ip), expected, "{host}");
+			assert_eq!(lookup("v6", ip), ip.to_canonical().is_ipv6());
+			assert!(!lookup("none", ip));
+			assert!(lookup("all", ip));
+			assert!(!lookup("unknown", ip));
+		}
+	}
+
+	#[test]
+	fn invalid_reverse_cidr_is_not_treated_as_an_empty_exclusion() {
+		let ips = encode_geoip(GeoIpList {
+			entry: vec![GeoIp {
+				country_code: "TEST".into(),
+				cidr: vec![Cidr {
+					ip: vec![192, 0, 2],
+					prefix: 24,
+				}],
+				reverse_match: true,
+			}],
+		});
+		assert!(matches!(builder::build_snapshot(&[], &ips), Err(GeoDataError::Decode(_))));
+	}
+
+	#[test]
+	fn first_access_rejects_invalid_regex_slices() {
+		let (gs, gi) = fixture();
+		let mut snapshot = builder::build_snapshot(&gs, &gi).unwrap();
+		snapshot.geosite.categories[0].regex_len = 1;
+		let invalid = write_cache(&snapshot);
+		assert!(
+			matches!(GeoData::open(invalid.path()).unwrap().site("category-ads"), Err(GeoDataError::Validate(msg)) if msg.contains("geosite regex"))
+		);
 	}
 
 	#[test]
@@ -412,6 +612,155 @@ mod tests {
 	}
 
 	#[test]
+	fn open_or_build_reuses_only_the_same_pair_of_inputs() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("geo.cache");
+		let (gs, gi) = fixture();
+		drop(GeoData::open_or_build(&gs, &gi, &path).unwrap());
+
+		// A fixed timestamp distinguishes a real hit from a byte-identical
+		// rewrite.
+		let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+		std::fs::File::options()
+			.write(true)
+			.open(&path)
+			.unwrap()
+			.set_modified(stamp)
+			.unwrap();
+		let original = GeoData::open_or_build(&gs, &gi, &path).unwrap();
+		assert_eq!(path.metadata().unwrap().modified().unwrap(), stamp);
+
+		let mut sites = geosite_rs::decode_geosite(&gs).unwrap();
+		sites.entry[0].domain[0].value = "sample.com".into();
+		let changed_gs = encode_geosite(sites);
+		assert_eq!(changed_gs.len(), gs.len());
+		let changed = GeoData::open_or_build(&changed_gs, &gi, &path).unwrap();
+		assert!(changed.geosite_lookup()("google", "sample.com"));
+		assert!(!changed.geosite_lookup()("google", "google.com"));
+		assert!(original.geosite_lookup()("google", "google.com"));
+
+		let mut ips = geosite_rs::decode_geoip(&gi).unwrap();
+		ips.entry[0].cidr[0].ip[0] = 9;
+		let changed_gi = encode_geoip(ips);
+		assert_eq!(changed_gi.len(), gi.len());
+		let latest = GeoData::open_or_build(&changed_gs, &changed_gi, &path).unwrap();
+		let old = "8.8.8.8".parse().unwrap();
+		assert!(changed.geoip_lookup()("US", old));
+		assert!(!latest.geoip_lookup()("US", old));
+		assert!(GeoData::open(&path).unwrap().geoip_lookup()("US", "9.8.8.8".parse().unwrap()));
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+	}
+
+	#[test]
+	fn v1_requires_rebuilding_from_inputs() {
+		let (gs, gi) = fixture();
+		let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+		let mut v1 = [0u8; 16];
+		v1[..8].copy_from_slice(b"WINDGEO\0");
+		v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+		std::fs::write(&path, v1).unwrap();
+		assert!(matches!(GeoData::open(&path), Err(GeoDataError::UnsupportedVersion(1))));
+		assert!(matches!(
+			GeoData::from_snapshot_bytes(&v1),
+			Err(GeoDataError::UnsupportedVersion(1))
+		));
+		let rebuilt = GeoData::open_or_build(&gs, &gi, &path).unwrap();
+		assert!(rebuilt.geosite_lookup()("google", "mail.google.com"));
+		let bytes = std::fs::read(&path).unwrap();
+		assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+		assert_eq!(&bytes[12..16], b"SHA2");
+		assert!(GeoData::from_snapshot_bytes(&bytes).unwrap().geosite_lookup()(
+			"google",
+			"google.com"
+		));
+	}
+
+	#[test]
+	fn open_or_build_repairs_corruption_and_preserves_cache_on_failure() {
+		let (gs, gi) = fixture();
+		let (path, geo) = open_fixture();
+		drop(geo);
+		let valid = std::fs::read(&path).unwrap();
+		let mut missing_marker = valid.clone();
+		missing_marker[12..16].fill(0);
+		let mut unknown_version = valid.clone();
+		unknown_version[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+		let mut damaged = valid.clone();
+		// Check the directory checksum before following any offset.
+		damaged[96] ^= 1;
+		for bytes in [
+			&[][..],
+			&valid[..16],
+			&missing_marker,
+			&unknown_version,
+			&damaged,
+			b"invalid cache file",
+		] {
+			std::fs::write(&path, bytes).unwrap();
+			assert!(GeoData::open(&path).is_err());
+			assert!(GeoData::from_snapshot_bytes(bytes).is_err());
+			let geo = GeoData::open_or_build(&gs, &gi, &path).unwrap();
+			assert!(geo.geosite_lookup()("google", "google.com"));
+		}
+		assert!(matches!(
+			GeoData::open_or_build(&[0xff], &gi, &path),
+			Err(GeoDataError::Decode(_))
+		));
+		assert_eq!(std::fs::read(&path).unwrap(), valid);
+		let dir = tempfile::tempdir().unwrap();
+		assert!(matches!(
+			GeoData::open_or_build(&gs, &gi, &dir.path().join("absent/geo")),
+			Err(GeoDataError::Io(_))
+		));
+	}
+
+	#[test]
+	fn owned_archives_outlive_unaligned_inputs_and_support_prebinding() {
+		let (gs, gi) = fixture();
+		let memory = GeoData::from_bytes(&gs, &gi).unwrap();
+		let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+		let mapped = GeoData::open_or_build(&gs, &gi, &file).unwrap();
+		let mut bytes = vec![0];
+		bytes.extend(std::fs::read(&file).unwrap());
+		let copied = GeoData::from_snapshot_bytes(&bytes[1..]).unwrap();
+		drop((gs, gi, bytes));
+		for db in [memory, copied, mapped] {
+			let db = std::sync::Arc::new(db);
+			let site = db.bind_geosite("google").unwrap();
+			let country = db.bind_geoip("US").unwrap();
+			drop(db);
+			assert!(site.contains(&GeoSiteDomain::new("Mail.Google.Com.")));
+			assert!(country.contains("::ffff:8.8.8.8".parse().unwrap()));
+		}
+		assert!(matches!(GeoData::from_bytes(&[], &[0xff]), Err(GeoDataError::Decode(_))));
+	}
+
+	#[test]
+	fn concurrent_rebuilds_return_their_own_inputs() {
+		let (gs, gi) = fixture();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("geo.cache");
+		let barrier = std::sync::Barrier::new(2);
+		std::thread::scope(|scope| {
+			for (sites, ips, has_site) in [(&gs[..], &[][..], true), (&[][..], &gi[..], false)] {
+				let path = &path;
+				let barrier = &barrier;
+				scope.spawn(move || {
+					barrier.wait();
+					let db = GeoData::open_or_build(sites, ips, path).unwrap();
+					assert_eq!(db.geosite_lookup()("google", "google.com"), has_site);
+					assert_eq!(db.geoip_lookup()("US", "8.8.8.8".parse().unwrap()), !has_site);
+				});
+			}
+		});
+		let db = GeoData::open(&path).unwrap();
+		assert_ne!(
+			db.geosite_lookup()("google", "google.com"),
+			db.geoip_lookup()("US", "8.8.8.8".parse().unwrap())
+		);
+	}
+
+	#[test]
 	fn open_rejects_garbage() {
 		let tmp = tempfile::NamedTempFile::new().unwrap();
 		std::fs::write(tmp.path(), b"this is definitely not a geodata cache file").unwrap();
@@ -429,7 +778,7 @@ mod tests {
 	}
 
 	#[test]
-	fn open_rejects_out_of_bounds_offsets() {
+	fn first_access_rejects_out_of_bounds_offsets() {
 		use crate::snapshot::{CategoryInfo, CountryInfo, GeoDataSnapshot, GeoIpIndex, GeoSiteIndex};
 
 		// Structurally valid rkyv archive, but a category claims exact domains
@@ -445,10 +794,12 @@ mod tests {
 					suffix_len: 0,
 					keyword_start: 0,
 					keyword_len: 0,
+					..Default::default()
 				}],
 				exact_domains: Vec::new(),
 				suffix_domains: Vec::new(),
 				keyword_domains: Vec::new(),
+				..Default::default()
 			},
 			geoip: GeoIpIndex {
 				countries: Vec::<CountryInfo>::new(),
@@ -456,30 +807,11 @@ mod tests {
 				v6_ranges: Vec::new(),
 			},
 		};
-		let payload = rkyv::api::high::to_bytes::<rkyv::rancor::Error>(&snapshot).unwrap();
-		let mut buf = Vec::new();
-		buf.extend_from_slice(&MAGIC);
-		buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-		buf.extend_from_slice(&[0u8; 4]);
-		buf.extend_from_slice(&payload[..]);
-
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		std::fs::write(tmp.path(), &buf).unwrap();
-		assert!(matches!(GeoData::open(tmp.path()), Err(GeoDataError::Validate(_))));
-	}
-
-	/// Serialise `snapshot` behind a valid header into a temporary cache file.
-	fn write_cache(snapshot: &crate::snapshot::GeoDataSnapshot) -> tempfile::NamedTempFile {
-		let payload = rkyv::api::high::to_bytes::<rkyv::rancor::Error>(snapshot).unwrap();
-		let mut buf = Vec::new();
-		buf.extend_from_slice(&MAGIC);
-		buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-		buf.extend_from_slice(&[0u8; 4]);
-		buf.extend_from_slice(&payload[..]);
-
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		std::fs::write(tmp.path(), &buf).unwrap();
-		tmp
+		let tmp = write_cache(&snapshot);
+		assert!(matches!(
+			GeoData::open(tmp.path()).unwrap().site("evil"),
+			Err(GeoDataError::Validate(_))
+		));
 	}
 
 	/// A snapshot with no geosite data and one country holding `v4_ranges`.
@@ -492,6 +824,7 @@ mod tests {
 				exact_domains: Vec::new(),
 				suffix_domains: Vec::new(),
 				keyword_domains: Vec::new(),
+				..Default::default()
 			},
 			geoip: GeoIpIndex {
 				countries: vec![CountryInfo {
@@ -508,7 +841,7 @@ mod tests {
 	}
 
 	#[test]
-	fn open_rejects_unsorted_domain_slice() {
+	fn first_access_rejects_unsorted_domain_slice() {
 		use crate::snapshot::{CategoryInfo, CountryInfo, GeoDataSnapshot, GeoIpIndex, GeoSiteIndex};
 
 		// In bounds and structurally sound, but the category's exact-domain
@@ -525,10 +858,12 @@ mod tests {
 					suffix_len: 0,
 					keyword_start: 0,
 					keyword_len: 0,
+					..Default::default()
 				}],
 				exact_domains: vec!["b.example".to_string(), "a.example".to_string()],
 				suffix_domains: Vec::new(),
 				keyword_domains: Vec::new(),
+				..Default::default()
 			},
 			geoip: GeoIpIndex {
 				countries: Vec::<CountryInfo>::new(),
@@ -539,13 +874,13 @@ mod tests {
 
 		let tmp = write_cache(&snapshot);
 		assert!(matches!(
-			GeoData::open(tmp.path()),
+			GeoData::open(tmp.path()).unwrap().site("evil"),
 			Err(GeoDataError::Validate(msg)) if msg.contains("geosite exact domains not sorted")
 		));
 	}
 
 	#[test]
-	fn open_rejects_overlapping_or_inverted_ranges() {
+	fn first_access_rejects_overlapping_or_inverted_ranges() {
 		use crate::snapshot::RangeV4;
 
 		// Binary search relies on each country's intervals being ordered,
@@ -565,7 +900,10 @@ mod tests {
 		for (what, ranges) in cases {
 			let tmp = write_cache(&geoip_snapshot(ranges));
 			assert!(
-				matches!(GeoData::open(tmp.path()), Err(GeoDataError::Validate(_))),
+				matches!(
+					GeoData::open(tmp.path()).unwrap().country("evil"),
+					Err(GeoDataError::Validate(_))
+				),
 				"{what} ranges must be rejected"
 			);
 		}
@@ -595,7 +933,7 @@ mod tests {
 		snapshot.geoip.v6_ranges[2].start = split - 1;
 		let invalid = write_cache(&snapshot);
 		assert!(
-			matches!(GeoData::open(invalid.path()), Err(GeoDataError::Validate(msg)) if msg.contains("geoip v6 ranges not sorted/disjoint"))
+			matches!(GeoData::open(invalid.path()).unwrap().country("evil"), Err(GeoDataError::Validate(msg)) if msg.contains("geoip v6 ranges not sorted/disjoint"))
 		);
 	}
 
@@ -616,10 +954,12 @@ mod tests {
 					suffix_len: 1,
 					keyword_start: 0,
 					keyword_len: 1,
+					..Default::default()
 				}],
 				exact_domains: vec!["a.example".to_string(), "b.example".to_string()],
 				suffix_domains: vec!["c.example".to_string()],
 				keyword_domains: vec!["d".to_string()],
+				..Default::default()
 			},
 			geoip: GeoIpIndex {
 				countries: vec![CountryInfo {
@@ -696,5 +1036,184 @@ mod tests {
 		let reopened = GeoData::open(&cache).unwrap();
 		assert!(reopened.geosite_lookup()("google", "youtube.com"));
 		assert!(reopened.geoip_lookup()("CN", "2400:3200::1".parse::<IpAddr>().unwrap()));
+	}
+
+	#[test]
+	fn single_file_indexes_survive_reopen_damage_and_replacement() {
+		use std::{fs, sync::Arc};
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("geo");
+		let (_, ips) = fixture();
+		let sites = encode_geosite(GeoSiteList {
+			entry: vec![
+				GeoSite {
+					country_code: "A".into(),
+					domain: vec![
+						domain(1, r"^cdn\d+\.test$"),
+						domain(1, r"^img\.test$"),
+						domain(2, "example.test"),
+					],
+				},
+				GeoSite {
+					country_code: "B".into(),
+					domain: vec![domain(1, r"\bfoo\b"), domain(3, "x.example.test")],
+				},
+			],
+		});
+		let build_maps = |db: &Arc<GeoData>, priority: usize| {
+			let a = db.bind_geosite("a").unwrap();
+			let b = db.bind_geosite("b").unwrap();
+			let site = GeoSiteMap::new([(priority, &a), (2, &b)]).unwrap();
+			let ip = GeoIpMap::new([
+				(priority, &db.bind_geoip("US").unwrap()),
+				(2, &db.bind_geoip("CLOUDFLARE").unwrap()),
+			])
+			.unwrap();
+			assert_eq!(
+				site.first_before(&GeoSiteDomain::new("x.example.test"), 5),
+				Some(priority.min(2))
+			);
+			assert_eq!(site.first_before(&GeoSiteDomain::new("CDN12.test."), 5), Some(priority));
+			assert_eq!(site.first_before(&GeoSiteDomain::new("img.test"), priority), None);
+			assert_eq!(site.first_before(&GeoSiteDomain::new("foo.test"), 5), Some(2));
+			assert_eq!(ip.first("104.16.0.1".parse().unwrap()), Some(priority.min(2)));
+			assert_eq!(ip.first("::ffff:8.8.8.8".parse().unwrap()), Some(priority));
+		};
+
+		let db = Arc::new(GeoData::build_and_open(&sites, &ips, &path).unwrap());
+		let base = fs::read(&path).unwrap();
+		let regex_start = base.len();
+		assert_eq!(db.blocks.loaded(), (0, 0));
+		let a = db.try_bind_geosite("a").unwrap().unwrap();
+		let first = fs::read(&path).unwrap();
+		assert_eq!(db.blocks.loaded(), (1, 0));
+		assert_eq!(&first[regex_start + 56..regex_start + 64], b"REGEX001");
+		assert_eq!(
+			u64::from_le_bytes(first[regex_start + 48..regex_start + 56].try_into().unwrap()),
+			(regex_start + 96) as u64
+		);
+		assert!(a.contains(&GeoSiteDomain::new("img.test")));
+		assert!(db.try_geosite_lookup("a", "cdn12.test").unwrap());
+		assert_eq!(fs::read(&path).unwrap(), first);
+		assert!(db.try_bind_geosite("b").unwrap().is_some());
+		let second = fs::read(&path).unwrap();
+		assert!(second.starts_with(&first) && second.len() > first.len());
+		assert_eq!(db.blocks.loaded(), (2, 0));
+		build_maps(&db, 1);
+		let full = fs::read(&path).unwrap();
+		assert_eq!(&full[regex_start..regex_start + 8], b"WINDIDX1");
+		assert!(full.starts_with(&base) && full.len() > base.len());
+		build_maps(&db, 1);
+		build_maps(&Arc::new(GeoData::open_or_build(&sites, &ips, &path).unwrap()), 1);
+		build_maps(&Arc::new(GeoData::from_snapshot_bytes(&full).unwrap()), 3);
+		assert_eq!(fs::read(&path).unwrap(), full);
+		build_maps(&db, 3);
+		assert!(fs::read(&path).unwrap().len() > full.len());
+		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+		// Replace the file while the original is still in use.
+		let mut damaged = full[..full.len() - 3].to_vec();
+		damaged[regex_start + 96] ^= 1;
+		let tmp = dir.path().join("replacement");
+		fs::write(&tmp, &damaged).unwrap();
+		fs::rename(tmp, &path).unwrap();
+		let repaired = Arc::new(GeoData::open(&path).unwrap());
+		build_maps(&repaired, 1);
+		let bytes = fs::read(&path).unwrap();
+		assert!(bytes.starts_with(&damaged) && bytes.len() > damaged.len());
+		build_maps(&Arc::new(GeoData::open(&path).unwrap()), 1);
+		assert_eq!(fs::read(&path).unwrap(), bytes);
+
+		let latest = GeoData::build_and_open(&[], &ips, &path).unwrap();
+		let replaced = fs::read(&path).unwrap();
+		build_maps(&db, 4);
+		assert_eq!(fs::read(&path).unwrap(), replaced);
+		assert!(!latest.geosite_lookup()("a", "img.test"));
+	}
+
+	#[test]
+	fn unused_corrupt_block_is_isolated_and_failed_validation_is_cached() {
+		use std::{fs, sync::Arc};
+		let (gs, gi) = fixture();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("geo");
+		drop(GeoData::build_and_open(&gs, &gi, &path).unwrap());
+		let mut bytes = fs::read(&path).unwrap();
+		let pos = bytes.windows(10).position(|w| w == b"google.com").unwrap();
+		bytes[pos] = b'f';
+		fs::write(&path, &bytes).unwrap();
+		for geo in [
+			GeoData::open(&path).unwrap(),
+			GeoData::from_snapshot_bytes(&bytes).unwrap(),
+			GeoData::open_or_build(&gs, &gi, &path).unwrap(),
+		] {
+			let db = Arc::new(geo);
+			assert_eq!(db.blocks.loaded(), (0, 0));
+			assert!(db.try_bind_geosite("unknown").unwrap().is_none());
+			assert_eq!(db.blocks.loaded(), (0, 0));
+			assert!(
+				db.try_bind_geosite("category-ads")
+					.unwrap()
+					.unwrap()
+					.contains(&GeoSiteDomain::new("doubleclick.test"))
+			);
+			assert!(db.try_bind_geoip("US").unwrap().unwrap().contains("8.8.8.8".parse().unwrap()));
+			assert_eq!(db.blocks.loaded(), (1, 1));
+			let error = db.try_bind_geosite("google").unwrap_err().to_string();
+			assert!(error.contains("GOOGLE") && error.contains("checksum mismatch"));
+			assert_eq!(error, db.try_geosite_lookup("google", "google.com").unwrap_err().to_string());
+			assert_eq!(db.blocks.loaded(), (2, 1));
+			assert!(db.try_geoip_lookup("US", "8.8.8.8".parse().unwrap()).unwrap());
+		}
+		assert_eq!(fs::read(&path).unwrap(), bytes);
+		let repaired = GeoData::build_and_open(&gs, &gi, &path).unwrap();
+		assert!(repaired.try_geosite_lookup("google", "google.com").unwrap());
+	}
+
+	#[test]
+	fn concurrent_first_use_shares_verified_blocks() {
+		let (_path, db) = open_fixture();
+		assert_eq!(db.blocks.loaded(), (0, 0));
+		let barrier = std::sync::Barrier::new(8);
+		std::thread::scope(|scope| {
+			let readers: Vec<_> = (0..8)
+				.map(|_| {
+					scope.spawn(|| {
+						barrier.wait();
+						(db.site("GOOGLE").unwrap().unwrap().1, db.country("us").unwrap().unwrap().1)
+					})
+				})
+				.collect();
+			for reader in readers {
+				let (site, ip) = reader.join().unwrap();
+				assert!(std::sync::Arc::ptr_eq(site, db.site("google").unwrap().unwrap().1));
+				assert!(std::sync::Arc::ptr_eq(ip, db.country("US").unwrap().unwrap().1));
+			}
+		});
+		assert_eq!(db.blocks.loaded(), (1, 1));
+	}
+
+	#[test]
+	fn concurrent_index_writers_share_one_record() {
+		let (path, initial) = open_fixture();
+		let original = std::fs::read(&path).unwrap();
+		let barrier = std::sync::Barrier::new(4);
+		std::thread::scope(|scope| {
+			for _ in 0..4 {
+				scope.spawn(|| {
+					let db = std::sync::Arc::new(GeoData::open(&path).unwrap());
+					let country = db.bind_geoip("US").unwrap();
+					barrier.wait();
+					let index = GeoIpMap::new([(7, &country)]).unwrap();
+					assert_eq!(index.first("8.8.8.8".parse().unwrap()), Some(7));
+				});
+			}
+		});
+		assert!(initial.geoip_lookup()("US", "8.8.8.8".parse().unwrap()));
+		let bytes = std::fs::read(&path).unwrap();
+		let start = original.len().next_multiple_of(16);
+		assert_eq!(&bytes[start..start + 8], b"WINDIDX1");
+		let len = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap()) as usize;
+		assert_eq!(bytes.len(), start + 96 + len + 16);
 	}
 }

@@ -81,7 +81,7 @@ pub enum AclAddress {
 	GeoSite {
 		/// Base category name.
 		name: String,
-		/// Zero or more `@attr` filters (not representable in the wind IR).
+		/// All requested attribute keys must occur on the same domain rule.
 		attrs: Vec<String>,
 	},
 	/// `suffix:<domain>` — domain suffix (matches the apex and subdomains).
@@ -419,13 +419,12 @@ fn address_to_rule_types(addr: &AclAddress) -> Vec<wrule::RuleType> {
 		},
 		AclAddress::GeoIp(cc) => vec![wrule::RuleType::GeoIp(cc.clone())],
 		AclAddress::GeoSite { name, attrs } => {
-			if !attrs.is_empty() {
-				tracing::warn!(
-					"apernet geosite attribute(s) {attrs:?} on {name:?} are not representable in the wind IR; matching the \
-					 base category only"
-				);
+			let mut selector = name.clone();
+			for key in attrs {
+				selector.push('@');
+				selector.push_str(key);
 			}
-			vec![wrule::RuleType::GeoSite(name.clone())]
+			vec![wrule::RuleType::GeoSite(selector)]
 		}
 		AclAddress::Suffix(d) => vec![wrule::RuleType::DomainSuffix(d.clone())],
 		AclAddress::Wildcard(p) => match wildcard_rule_type(p) {
@@ -952,9 +951,8 @@ mod tests {
 		assert!(matches!(geoip[0].rule_type, wrule::RuleType::GeoIp(ref c) if c == "cn"));
 		assert_eq!(geoip[0].target, "reject");
 
-		// Attributes are dropped; base category retained.
 		let geosite = lowered("reject(geosite:google@ads)");
-		assert!(matches!(geosite[0].rule_type, wrule::RuleType::GeoSite(ref n) if n == "google"));
+		assert!(matches!(geosite[0].rule_type, wrule::RuleType::GeoSite(ref n) if n == "google@ads"));
 	}
 
 	#[test]
@@ -1081,12 +1079,12 @@ mod tests {
 	}
 
 	#[test]
-	fn lower_geosite_drops_multiple_attrs() {
+	fn lower_geosite_keeps_multiple_attrs() {
 		let rules = lowered("reject(geosite:google@ads@cn)");
 		assert_eq!(rules.len(), 1);
 		assert!(
-			matches!(rules[0].rule_type, wrule::RuleType::GeoSite(ref n) if n == "google"),
-			"multi-attr geosite must lower to the bare base category",
+			matches!(rules[0].rule_type, wrule::RuleType::GeoSite(ref n) if n == "google@ads@cn"),
+			"multi-attr geosite must preserve every filter",
 		);
 	}
 

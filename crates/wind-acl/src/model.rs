@@ -2,17 +2,14 @@
 //! and the top-level [`Ruleset`].
 //!
 //! This mirrors the types in <https://rust-proxy.github.io/wind/en/design/acl-ir/>. Where the spec lists a typed
-//! leaf for every Mihomo rule kind, this first implementation gives bespoke
-//! typed variants to the *optimizer-relevant* subset (domain / ip / port /
-//! proto) and routes everything else through [`Match::Predicate`], which wraps
-//! a `wind_rule::Rule` and delegates evaluation to it. That keeps the
-//! degenerate embedding (see [`crate::embed`]) byte-for-byte equivalent to the
-//! legacy engine while still exposing the structure the optimizer needs on the
-//! hot path.
+//! leaf for every Mihomo rule kind, the IR uses typed leaves for domain,
+//! IP, port, protocol and snapshot-bound geodata. [`Match::Predicate`]
+//! delegates other matches and caller-supplied lookups to `wind_rule::Rule`.
 
 use std::{ops::RangeInclusive, sync::Arc};
 
 use ipnet::IpNet;
+use wind_geodata::{GeoIp, GeoSite};
 use wind_rule::{NetworkType, Rule};
 
 /// Which side of the connection a leaf reads.
@@ -36,6 +33,12 @@ pub enum Match {
 	Not(Box<Match>),
 	/// Matches every connection (`MATCH`).
 	Always,
+	/// A selector absent from the engine's immutable snapshot.
+	Never,
+	/// A GeoSite category with its attribute filters resolved at build time.
+	GeoSite(Arc<GeoSite>),
+	/// A country bound to a snapshot and the endpoint it should test.
+	GeoIp { side: Side, country: Arc<GeoIp> },
 
 	/// Destination/source IP in a CIDR.
 	Ip { side: Side, net: IpNet },

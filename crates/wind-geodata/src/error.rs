@@ -14,7 +14,7 @@ pub enum GeoDataError {
 	Truncated,
 	#[error("not a wind-geodata cache file (bad magic)")]
 	BadMagic,
-	#[error("unsupported cache format version: {0}")]
+	#[error("unsupported cache format version {0}; rebuild the cache from the original .dat files")]
 	UnsupportedVersion(u32),
 	#[error("failed to validate rkyv snapshot: {0}")]
 	Validate(String),

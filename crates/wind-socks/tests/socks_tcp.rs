@@ -29,8 +29,8 @@ struct ForwardRouter;
 
 impl Router for ForwardRouter {
 	#[allow(clippy::manual_async_fn)]
-	fn route(&self, _ctx: &FlowContext) -> impl std::future::Future<Output = eyre::Result<RouteAction>> + Send {
-		async { Ok(RouteAction::Forward("default".to_string())) }
+	fn route(&self, _ctx: &FlowContext) -> impl std::future::Future<Output = eyre::Result<RouteAction<'_>>> + Send {
+		async { Ok(RouteAction::Forward("default".into())) }
 	}
 }
 

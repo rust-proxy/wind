@@ -39,9 +39,9 @@ fn socks_ctx(target: &TargetAddr) -> FlowContext {
 	}
 }
 
-fn forwarded(action: &RouteAction) -> Option<&str> {
+fn forwarded<'a>(action: &'a RouteAction<'_>) -> Option<&'a str> {
 	match action {
-		RouteAction::Forward(name) => Some(name.as_str()),
+		RouteAction::Forward(name) => Some(name.as_ref()),
 		RouteAction::Reject(_) => None,
 	}
 }

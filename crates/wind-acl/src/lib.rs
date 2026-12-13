@@ -33,15 +33,16 @@
 //!
 //! # Scope of this first implementation
 //!
-//! * Typed leaves cover the optimizer-relevant subset (domain exact/suffix/
-//!   keyword, IP CIDR, port, protocol). Every other legacy rule kind — geoip,
-//!   asn, geosite, process, uid, dscp, inbound, domain wildcard/regex, and the
-//!   `AND`/`OR`/`NOT`/`SUB-RULE` compounds — is carried as [`Match::Predicate`]
-//!   and still evaluates correctly.
+//! * [`Ruleset::from_rules`] keeps external lookups and compound rules in
+//!   [`Match::Predicate`] so callers control their callbacks. [`AclEngine`]
+//!   binds GeoSite and GeoIP leaves directly to its snapshot and lowers
+//!   compound rules to ordered boolean expressions. Within each DNS phase, it
+//!   indexes consecutive GeoSite and GeoIP rules by original position. Keywords
+//!   and regular expressions retain their ordered tests.
 //! * The optimizer implements Pass 1 (contiguous typed leaves sharing a
 //!   terminal verdict) and Pass 2 (port verdict maps over disjoint keys).
-//!   IP/domain verdict maps and the optional non-adjacent hoisting (spec §7.6)
-//!   are future work.
+//!   General IP/domain verdict maps and non-adjacent hoisting (spec §7.6) are
+//!   future work.
 
 mod bucket;
 mod embed;

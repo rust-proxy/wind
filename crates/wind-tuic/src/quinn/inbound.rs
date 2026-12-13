@@ -595,8 +595,8 @@ mod tests {
 	}
 
 	impl Router for TestRouter {
-		async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction> {
-			Ok(RouteAction::Forward("default".to_string()))
+		async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
+			Ok(RouteAction::Forward("default".into()))
 		}
 	}
 

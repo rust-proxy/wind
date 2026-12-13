@@ -11,6 +11,18 @@ verus! {
 pub(crate) type Test = spec_fn(Match, int) -> (bool, int);
 pub(crate) type Apply = spec_fn(Verdict, int) -> (Resolution, int);
 
+// Relate the interpreter's borrowed strings to the value-based model.
+pub(crate) open spec fn owned(r: Resolution<&String>) -> Resolution {
+	match r {
+		Resolution::Forward(s) => Resolution::Forward(*s),
+		Resolution::Reject(s) => Resolution::Reject(*s),
+		Resolution::Drop => Resolution::Drop,
+		Resolution::Fallthrough => Resolution::Fallthrough,
+		Resolution::Returned => Resolution::Returned,
+		Resolution::InvalidMap => Resolution::InvalidMap,
+	}
+}
+
 pub(crate) open spec fn same_resolution(a: Resolution, b: Resolution) -> bool {
 	match (a, b) {
 		(Resolution::Forward(x), Resolution::Forward(y))

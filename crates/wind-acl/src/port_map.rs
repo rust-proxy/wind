@@ -26,6 +26,12 @@ mod opaque {
 		#[verifier::external_type_specification]
 		#[verifier::external_body]
 		pub struct OpaqueRule(wind_rule::Rule);
+		#[verifier::external_type_specification]
+		#[verifier::external_body]
+		pub struct OpaqueGeoSite(wind_geodata::GeoSite);
+		#[verifier::external_type_specification]
+		#[verifier::external_body]
+		pub struct OpaqueGeoIp(wind_geodata::GeoIp);
 	}
 }
 

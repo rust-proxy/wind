@@ -80,6 +80,9 @@ pub(crate) open spec fn truth(m: Match, sets: Seq<NamedSet>, p: Test) -> bool
 {
 	match m {
 		Match::Always => true,
+		Match::Never => false,
+		Match::GeoSite(site) => p(Leaf::GeoSite(&site)),
+		Match::GeoIp {side, country} => p(Leaf::GeoIp(side, &country)),
 		Match::Any(xs) => exists|i: int| 0 <= i < xs.len() && truth(#[trigger] xs@[i], sets, p),
 		Match::All(xs) => forall|i: int| 0 <= i < xs.len() ==> truth(#[trigger] xs@[i], sets, p),
 		Match::Not(x) => !truth(*x, sets, p),
@@ -95,9 +98,9 @@ pub(crate) open spec fn truth(m: Match, sets: Seq<NamedSet>, p: Test) -> bool
 impl<F> TypedFields<F> {
 	pub(crate) open spec fn available(&self, l: Leaf) -> bool {
 		match l {
-			Leaf::Exact(_) | Leaf::Suffix(_) | Leaf::Keyword(_) => self.domain,
-			Leaf::Ip(Side::Src, _) => self.src_ip,
-			Leaf::Ip(Side::Dst, _) => self.dst_ip,
+			Leaf::Exact(_) | Leaf::Suffix(_) | Leaf::Keyword(_) | Leaf::GeoSite(_) => self.domain,
+			Leaf::Ip(Side::Src, _) | Leaf::GeoIp(Side::Src, _) => self.src_ip,
+			Leaf::Ip(Side::Dst, _) | Leaf::GeoIp(Side::Dst, _) => self.dst_ip,
 			Leaf::Port(Side::Src, _) => self.src_port,
 			Leaf::Port(Side::Dst, _) => self.dst_port,
 			_ => true,

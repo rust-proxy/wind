@@ -70,6 +70,58 @@ fn selects_ports_sources_domains_and_dns_mappings() {
 }
 
 #[test]
+fn geodata_selectors_bind_alternatives_and_preserve_missing_tags() {
+	use geosite_rs::{Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain::Attribute, encode_geoip, encode_geosite};
+
+	let sites = encode_geosite(GeoSiteList {
+		entry: vec![GeoSite {
+			country_code: "MEDIA".into(),
+			domain: vec![Domain {
+				r#type: 2,
+				value: "media.test".into(),
+				attribute: vec![Attribute {
+					key: "ads".into(),
+					typed_value: None,
+				}],
+			}],
+		}],
+	});
+	let ips = encode_geoip(GeoIpList {
+		entry: vec![GeoIp {
+			country_code: "LAN".into(),
+			cidr: vec![Cidr {
+				ip: vec![192, 0, 2, 0],
+				prefix: 24,
+			}],
+			..Default::default()
+		}],
+	});
+	let db = wind_geodata::GeoData::from_bytes(&sites, &ips).unwrap();
+	let cfg = TlsSnifferConfig {
+		enabled: true,
+		force_domain: vec!["geosite:missing,media@ads".into()],
+		skip_domain: vec!["geosite:media@unknown".into()],
+		ech_public_names: vec!["geosite:media".into()],
+		skip_src_address: vec!["geoip:missing,lan".into()],
+		..Default::default()
+	};
+	let sniffer = cfg.build_with_geodata(Some(Arc::new(db))).unwrap().unwrap();
+	let dst = Destination::Domain("Sub.Media.Test.");
+	assert!(sniffer.should_inspect("test", None, dst, 443));
+	assert!(!sniffer.should_inspect("test", source(), dst, 443));
+	assert!(!sniffer.should_inspect("test", None, Destination::Domain("other.test"), 443));
+	for ech in [false, true] {
+		assert_eq!(
+			sniffer.accepts(&ClientHello {
+				domain: "sub.media.test".into(),
+				ech
+			}),
+			!ech
+		);
+	}
+}
+
+#[test]
 fn validates_configuration_and_outer_ech_names() {
 	for value in [
 		json!({"ports":"443-abc"}),

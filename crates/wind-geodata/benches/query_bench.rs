@@ -1,167 +1,159 @@
+//! Fixed inputs keep both the index sizes and the matching paths stable across
+//! runs.
+
 use std::{
-	io::Read,
-	net::IpAddr,
-	path::{Path, PathBuf},
+	hint::black_box,
+	net::{IpAddr, Ipv6Addr},
+	sync::Arc,
 };
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
+use geosite_rs::{
+	Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList,
+	domain::{Attribute, Type},
+	encode_geoip, encode_geosite,
+};
+use wind_geodata::{GeoData, GeoSiteDomain};
 
-fn testdata_dir() -> PathBuf {
-	Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
-}
-
-fn ensure_testdata() {
-	let dir = testdata_dir();
-	let geoip = dir.join("geoip.dat");
-	let geosite = dir.join("geosite.dat");
-
-	if !geoip.exists() {
-		eprintln!("downloading geoip.dat …");
-		download(
-			"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
-			&geoip,
-		);
-	}
-	if !geosite.exists() {
-		eprintln!("downloading geosite.dat …");
-		download(
-			"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
-			&geosite,
-		);
+fn domain(kind: Type, value: &str, keys: &[&str]) -> Domain {
+	Domain {
+		r#type: kind as i32,
+		value: value.into(),
+		attribute: keys
+			.iter()
+			.map(|key| Attribute {
+				key: key.to_string(),
+				..Default::default()
+			})
+			.collect(),
 	}
 }
 
-fn download(url: &str, dest: &Path) {
-	// Honor HTTP_PROXY / HTTPS_PROXY / ALL_PROXY (and NO_PROXY) from the
-	// environment.
-	let agent: ureq::Agent = ureq::Agent::config_builder()
-		.proxy(ureq::Proxy::try_from_env())
-		.build()
-		.into();
-	let resp = agent.get(url).call().expect("download failed");
-	let mut body = Vec::new();
-	resp.into_body().as_reader().read_to_end(&mut body).expect("read failed");
-	std::fs::write(dest, &body).expect("write failed");
-}
-
-fn load_geo() -> wind_geodata::GeoData {
-	let dir = testdata_dir();
-	let cache = dir.join("geodata.rkyv");
-	if cache.exists() {
-		eprintln!("loading rkyv cache …");
-		wind_geodata::GeoData::open(&cache).expect("open cache")
-	} else {
-		eprintln!("building from .dat …");
-		let geosite = std::fs::read(dir.join("geosite.dat")).expect("read geosite.dat");
-		let geoip = std::fs::read(dir.join("geoip.dat")).expect("read geoip.dat");
-		wind_geodata::GeoData::build_and_open(&geosite, &geoip, &cache).expect("build")
+fn sites() -> Vec<u8> {
+	// Give each matcher its own category so a hit can't come from a different
+	// index.
+	let indexed = |kind| (0..4096).map(|i| domain(kind, &format!("site{i:04}.test"), &[])).collect();
+	let mut entry = Vec::new();
+	for (name, rules) in [
+		("exact", indexed(Type::Full)),
+		("suffix", indexed(Type::Domain)),
+		("keyword", vec![domain(Type::Plain, "needle", &[])]),
+		("regex", vec![domain(Type::Regex, r"^cdn[0-9]+\.test$", &[])]),
+		(
+			"media",
+			vec![
+				domain(Type::Full, "video.test", &["cn", "ads"]),
+				domain(Type::Full, "music.test", &["cn"]),
+			],
+		),
+	] {
+		entry.push(GeoSite {
+			country_code: name.into(),
+			domain: rules,
+		});
 	}
+	// Keep selector lookup nontrivial even for the small keyword and regex
+	// groups.
+	entry.extend((0..1024).map(|i| GeoSite {
+		country_code: format!("group{i:04}"),
+		domain: vec![domain(Type::Domain, &format!("group{i:04}.test"), &[])],
+	}));
+	encode_geosite(GeoSiteList { entry })
 }
 
-fn bench_build_from_dat(c: &mut Criterion) {
-	ensure_testdata();
-	let dir = testdata_dir();
-	let geosite = std::fs::read(dir.join("geosite.dat")).unwrap();
-	let geoip = std::fs::read(dir.join("geoip.dat")).unwrap();
-
-	c.bench_function("build/from_dat", |b| {
-		b.iter(|| wind_geodata::builder::build_snapshot(black_box(&geosite), black_box(&geoip)).unwrap())
-	});
+fn countries() -> Vec<u8> {
+	// Leave a gap after each range so merging cannot turn a search into
+	// a single comparison. Odd subnets miss in the same country.
+	let entry = (0..=255u8)
+		.map(|country| GeoIp {
+			country_code: format!("region{country}"),
+			reverse_match: country == 0,
+			cidr: (0..=254u8)
+				.step_by(2)
+				.flat_map(|subnet| {
+					[
+						Cidr {
+							ip: vec![10, country, subnet, 0],
+							prefix: 24,
+						},
+						Cidr {
+							ip: Ipv6Addr::new(0x2001, 0xdb8, country.into(), subnet.into(), 0, 0, 0, 0)
+								.octets()
+								.to_vec(),
+							prefix: 64,
+						},
+					]
+				})
+				.collect(),
+		})
+		.collect();
+	encode_geoip(GeoIpList { entry })
 }
 
-fn bench_mmap_open(c: &mut Criterion) {
-	ensure_testdata();
-	let dir = testdata_dir();
-	let cache = dir.join("geodata.rkyv");
-	if !cache.exists() {
-		let geosite = std::fs::read(dir.join("geosite.dat")).unwrap();
-		let geoip = std::fs::read(dir.join("geoip.dat")).unwrap();
-		wind_geodata::GeoData::build_and_open(&geosite, &geoip, &cache).unwrap();
-	}
-
-	c.bench_function("mmap/open", |b| {
-		b.iter(|| wind_geodata::GeoData::open(black_box(&cache)).unwrap())
-	});
-}
-
-fn bench_geosite_exact(c: &mut Criterion) {
-	ensure_testdata();
-	let geo = load_geo();
+fn bench_geosite(c: &mut Criterion, geo: &Arc<GeoData>) {
 	let lookup = geo.geosite_lookup();
+	assert!(lookup("media", "music.test"));
+	for (kind, selector, hit, miss) in [
+		("exact", "exact", "site1731.test", "site173x.test"),
+		("suffix", "suffix", "www.site1731.test", "www.site173x.test"),
+		("keyword", "keyword", "myneedlecdn.test", "mybeetlecdn.test"),
+		("regex", "regex", "cdn123.test", "cdnabc.test"),
+		("attribute", "media@cn@ads", "video.test", "music.test"),
+	] {
+		let bound = geo.bind_geosite(selector).unwrap();
+		for (case, host, expected) in [("hit", hit, true), ("miss", miss, false)] {
+			assert_eq!(lookup(selector, host), expected, "{selector}: {host}");
+			assert_eq!(bound.contains(&GeoSiteDomain::new(host)), expected, "{selector}: {host}");
+			c.bench_function(&format!("geosite/lookup/{kind}/{case}"), |b| {
+				b.iter(|| lookup(black_box(selector), black_box(host)))
+			});
+			c.bench_function(&format!("geosite/bound/{kind}/{case}"), |b| {
+				b.iter(|| bound.contains(&GeoSiteDomain::new(black_box(host))))
+			});
+		}
+	}
 
-	// Guard against silently benchmarking a miss when the data doesn't contain
-	// the expected entry.
-	assert!(lookup("cn", "www.baidu.com"), "expected geosite exact hit");
-	assert!(!lookup("cn", "this-domain-does-not-exist.xyz"), "expected geosite exact miss");
-
-	c.bench_function("geosite/exact/hit", |b| {
-		b.iter(|| lookup(black_box("cn"), black_box("www.baidu.com")))
-	});
-	c.bench_function("geosite/exact/miss", |b| {
-		b.iter(|| lookup(black_box("cn"), black_box("this-domain-does-not-exist.xyz")))
-	});
-}
-
-fn bench_geosite_suffix(c: &mut Criterion) {
-	ensure_testdata();
-	let geo = load_geo();
-	let lookup = geo.geosite_lookup();
-
-	assert!(lookup("google", "mail.google.com"), "expected geosite suffix hit");
-
-	c.bench_function("geosite/suffix/hit", |b| {
-		b.iter(|| lookup(black_box("google"), black_box("mail.google.com")))
-	});
-}
-
-fn bench_geosite_keyword(c: &mut Criterion) {
-	ensure_testdata();
-	let geo = load_geo();
-	let lookup = geo.geosite_lookup();
-
-	// "onedrive" is a Plain/keyword entry in the ONEDRIVE category; the domain
-	// matches only as a substring (no exact/suffix entry), so this exercises
-	// the keyword path.
-	assert!(lookup("onedrive", "myonedrivelogin.invalid"), "expected geosite keyword hit");
-
-	c.bench_function("geosite/keyword/hit", |b| {
-		b.iter(|| lookup(black_box("onedrive"), black_box("myonedrivelogin.invalid")))
+	assert!(geo.bind_geosite("unknown").is_none());
+	assert!(!lookup("unknown", "site1731.test"));
+	c.bench_function("geosite/lookup/unknown_category", |b| {
+		b.iter(|| lookup(black_box("unknown"), black_box("site1731.test")))
 	});
 }
 
-fn bench_geoip_v4(c: &mut Criterion) {
-	ensure_testdata();
-	let geo = load_geo();
+fn bench_geoip(c: &mut Criterion, geo: &Arc<GeoData>) {
 	let lookup = geo.geoip_lookup();
-	let _ip_cn: IpAddr = "223.5.5.5".parse().unwrap();
-	let ip_us: IpAddr = "8.8.8.8".parse().unwrap();
+	for (kind, country, hit, miss) in [
+		("v4", "region123", "10.123.86.1", "10.123.87.1"),
+		("v6", "region123", "2001:db8:7b:56::1", "2001:db8:7b:57::1"),
+		("reverse", "region0", "10.0.87.1", "10.0.86.1"),
+	] {
+		let bound = geo.bind_geoip(country).unwrap();
+		for (case, addr, expected) in [("hit", hit, true), ("miss", miss, false)] {
+			let ip: IpAddr = addr.parse().unwrap();
+			assert_eq!(lookup(country, ip), expected, "{country}: {ip}");
+			assert_eq!(bound.contains(ip), expected, "{country}: {ip}");
+			c.bench_function(&format!("geoip/lookup/{kind}/{case}"), |b| {
+				b.iter(|| lookup(black_box(country), black_box(ip)))
+			});
+			c.bench_function(&format!("geoip/bound/{kind}/{case}"), |b| {
+				b.iter(|| bound.contains(black_box(ip)))
+			});
+		}
+	}
 
-	assert!(lookup("US", ip_us), "expected geoip v4 hit");
-	assert!(!lookup("XX", ip_us), "expected geoip v4 miss");
-
-	c.bench_function("geoip/v4/hit", |b| b.iter(|| lookup(black_box("US"), black_box(ip_us))));
-	c.bench_function("geoip/v4/miss", |b| b.iter(|| lookup(black_box("XX"), black_box(ip_us))));
+	let ip: IpAddr = "10.123.86.1".parse().unwrap();
+	assert!(geo.bind_geoip("unknown").is_none());
+	assert!(!lookup("unknown", ip));
+	c.bench_function("geoip/lookup/unknown_country", |b| {
+		b.iter(|| lookup(black_box("unknown"), black_box(ip)))
+	});
 }
 
-fn bench_geoip_v6(c: &mut Criterion) {
-	ensure_testdata();
-	let geo = load_geo();
-	let lookup = geo.geoip_lookup();
-	let ip: IpAddr = "2001:4860:4860::8888".parse().unwrap();
-
-	assert!(lookup("US", ip), "expected geoip v6 hit");
-
-	c.bench_function("geoip/v6/hit", |b| b.iter(|| lookup(black_box("US"), black_box(ip))));
+fn bench_queries(c: &mut Criterion) {
+	let geo = Arc::new(GeoData::from_bytes(&sites(), &countries()).unwrap());
+	bench_geosite(c, &geo);
+	bench_geoip(c, &geo);
 }
 
-criterion_group!(
-	benches,
-	bench_build_from_dat,
-	bench_mmap_open,
-	bench_geosite_exact,
-	bench_geosite_suffix,
-	bench_geosite_keyword,
-	bench_geoip_v4,
-	bench_geoip_v6,
-);
+criterion_group!(benches, bench_queries);
 criterion_main!(benches);

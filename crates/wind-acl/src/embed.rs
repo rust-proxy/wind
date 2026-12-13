@@ -25,14 +25,19 @@ impl Ruleset {
 	/// Consumes `rules` (legacy `Rule` is not `Clone`); rules without a bespoke
 	/// typed match are moved into [`Match::Predicate`].
 	pub fn from_rules(rules: Vec<Rule>, default_outbound: impl Into<String>) -> Self {
-		let ir_rules = rules.into_iter().map(rule_to_ir).collect();
+		let mut lower = |rule| Match::Predicate(Arc::new(rule));
+		let rules = rules.into_iter().map(|rule| rule_to_ir(rule, &mut lower)).collect();
+		Self::from_ir(rules, Verdict::Forward(default_outbound.into()))
+	}
+
+	pub(crate) fn from_ir(rules: Vec<IrRule>, policy: Verdict) -> Self {
 		Ruleset {
 			sets: Vec::new(),
 			maps: Vec::new(),
 			chains: vec![Chain {
 				name: "main".to_string(),
-				policy: Verdict::Forward(default_outbound.into()),
-				rules: ir_rules,
+				policy,
+				rules,
 			}],
 			entry: 0,
 		}
@@ -48,10 +53,10 @@ pub(crate) fn verdict_of(target: &str) -> Verdict {
 	}
 }
 
-fn rule_to_ir(rule: Rule) -> IrRule {
+pub(crate) fn rule_to_ir(rule: Rule, predicate: &mut impl FnMut(Rule) -> Match) -> IrRule {
 	let verdict = verdict_of(&rule.target);
 	// Decide the typed match by *reading* the rule type; small values are
-	// cloned. If no typed variant fits, the whole rule moves into a Predicate.
+	// cloned. The caller lowers any remaining rule, including compounds.
 	let typed: Option<Match> = match &rule.rule_type {
 		RuleType::Domain(s) => Some(Match::Domain(DomainTest::Exact(s.clone()))),
 		RuleType::DomainSuffix(s) => Some(Match::Domain(DomainTest::Suffix(s.clone()))),
@@ -98,13 +103,10 @@ fn rule_to_ir(rule: Rule) -> IrRule {
 		RuleType::Network(n) => Some(Match::Proto(*n)),
 		RuleType::Match => Some(Match::Always),
 
-		// Everything else (geoip/asn/geosite, src-geo/src-asn, process/uid,
-		// dscp, inbound, domain wildcard/regex, AND/OR/NOT/SUB-RULE, rule-set)
-		// delegates to the legacy matcher.
 		_ => None,
 	};
 
-	let matches = typed.unwrap_or_else(|| Match::Predicate(Arc::new(rule)));
+	let matches = typed.unwrap_or_else(|| predicate(rule));
 	IrRule {
 		matches,
 		stmts: Vec::new(),

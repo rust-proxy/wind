@@ -16,6 +16,7 @@
 use std::{net::IpAddr, sync::Arc};
 
 use wind_core::RouteAction;
+use wind_geodata::GeoSiteDomain;
 use wind_rule::{MatchContext, Rule, net_contains_ip, policy_domain};
 
 use crate::{
@@ -34,13 +35,14 @@ impl PredicateOracle for LegacyPredicate<'_, '_> {
 
 impl Ruleset {
 	/// Classify a connection using the shared, depth-limited chain interpreter.
-	pub fn route(&self, ctx: &MatchContext) -> RouteAction {
-		self.route_optional(ctx)
+	pub fn route(&self, ctx: &MatchContext) -> RouteAction<'_> {
+		let host = ctx.domain.map(GeoSiteDomain::new);
+		self.route_optional(ctx, host.as_ref())
 			.unwrap_or_else(|| RouteAction::Reject("no matching rule and non-terminal policy".into()))
 	}
 
 	/// A prefix compiled with a Return policy can defer to the post-DNS rules.
-	pub(crate) fn route_optional(&self, ctx: &MatchContext) -> Option<RouteAction> {
+	pub(crate) fn route_optional(&self, ctx: &MatchContext, host: Option<&GeoSiteDomain<'_>>) -> Option<RouteAction<'_>> {
 		let domain = ctx.domain.map(policy_domain);
 		let ports = (ctx.src_port, ctx.dst_port);
 		let test = |leaf: Leaf<'_>| match leaf {
@@ -50,6 +52,8 @@ impl Ruleset {
 			Leaf::Ip(side, net) => side_ip(ctx, side).is_some_and(|ip| net_contains_ip(net, ip)),
 			Leaf::Port(side, range) => crate::port_map::port_hit(range, routing::key(ports, side)),
 			Leaf::Proto(n) => ctx.network.is_some_and(|nn| nn == n),
+			Leaf::GeoSite(site) => host.is_some_and(|host| site.contains(host)),
+			Leaf::GeoIp(side, country) => side_ip(ctx, side).is_some_and(|ip| country.contains(ip)),
 		};
 		let typed = TypedFields {
 			domain: ctx.domain.is_some(),
@@ -60,8 +64,8 @@ impl Ruleset {
 			test,
 		};
 		Some(match routing::route(self, ports, &typed, &mut LegacyPredicate(ctx)) {
-			Resolution::Forward(o) => RouteAction::Forward(o),
-			Resolution::Reject(r) => RouteAction::Reject(r),
+			Resolution::Forward(o) => RouteAction::Forward(o.as_str().into()),
+			Resolution::Reject(r) => RouteAction::Reject(r.as_str().into()),
 			Resolution::Drop => RouteAction::Reject("dropped".into()),
 			Resolution::InvalidMap => RouteAction::Reject("invalid verdict map reference or cycle".into()),
 			Resolution::Fallthrough | Resolution::Returned => return None,

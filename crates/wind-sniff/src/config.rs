@@ -3,7 +3,7 @@ use std::{collections::HashMap, net::IpAddr, ops::RangeInclusive, path::PathBuf,
 use eyre::{Context, Result, bail, eyre};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use wind_geodata::GeoData;
+use wind_geodata::{GeoData, GeoIp, GeoSite, GeoSiteDomain};
 use wind_rule::net_contains_ip;
 
 /// Address provenance supplied by a proxy inbound. DNS mappings carry both
@@ -110,29 +110,34 @@ impl Ports {
 	}
 }
 
-fn categories(tags: &str) -> Result<Vec<String>> {
-	tags.split(',')
-		.map(|tag| {
-			if tag.is_empty() {
-				bail!("empty sniffer geodata category");
-			}
-			Ok(tag.to_owned())
-		})
-		.collect()
+fn categories<T>(tags: &str, bind: impl Fn(&str) -> Result<Option<T>, wind_geodata::GeoDataError>) -> Result<Vec<T>> {
+	let mut bound = Vec::new();
+	for tag in tags.split(',') {
+		if tag.is_empty() {
+			bail!("empty sniffer geodata category");
+		}
+		// Unknown categories never match. Keep any bound alternatives.
+		if let Some(entry) = bind(tag)? {
+			bound.push(entry);
+		}
+	}
+	Ok(bound)
 }
 
 enum DomainSelector {
 	Pattern(String),
-	GeoSite(Vec<String>),
+	GeoSite(Vec<GeoSite>),
 }
 
 impl DomainSelector {
-	fn parse(s: &str, geo: bool) -> Result<Self> {
+	fn parse(s: &str, configured: bool, db: Option<&Arc<GeoData>>) -> Result<Self> {
 		if let Some(tag) = s.strip_prefix("geosite:") {
-			if !geo || tag.is_empty() {
+			if !configured || tag.is_empty() {
 				bail!("geosite selector requires a geodata snapshot and category");
 			}
-			return Ok(Self::GeoSite(categories(tag)?));
+			return Ok(Self::GeoSite(categories(tag, |tag| {
+				db.map_or(Ok(None), |db| db.try_bind_geosite(tag))
+			})?));
 		}
 		let pattern = s.strip_prefix("+.").or_else(|| s.strip_prefix('.')).unwrap_or(s);
 		if s != "+"
@@ -145,11 +150,11 @@ impl DomainSelector {
 		Ok(Self::Pattern(s.to_owned()))
 	}
 
-	fn matches(&self, host: &str, geo: Option<&GeoData>) -> bool {
+	fn matches(&self, host: &GeoSiteDomain<'_>) -> bool {
 		match self {
-			Self::GeoSite(tag) => geo.is_some_and(|db| tag.iter().any(|category| db.geosite_lookup()(category, host))),
+			Self::GeoSite(sites) => sites.iter().any(|site| site.contains(host)),
 			Self::Pattern(pattern) => {
-				let mut labels = host.split('.').rev();
+				let mut labels = host.original().split('.').rev();
 				for part in pattern.split('.').rev() {
 					match part {
 						"+" => return true,
@@ -166,16 +171,18 @@ impl DomainSelector {
 
 enum AddressSelector {
 	Net(IpNet),
-	GeoIp(Vec<String>),
+	GeoIp(Vec<GeoIp>),
 }
 
 impl AddressSelector {
-	fn parse(s: &str, geo: bool) -> Result<Self> {
+	fn parse(s: &str, configured: bool, db: Option<&Arc<GeoData>>) -> Result<Self> {
 		if let Some(tag) = s.strip_prefix("geoip:") {
-			if !geo || tag.is_empty() {
+			if !configured || tag.is_empty() {
 				bail!("geoip selector requires a geodata snapshot and country");
 			}
-			return Ok(Self::GeoIp(categories(tag)?));
+			return Ok(Self::GeoIp(categories(tag, |tag| {
+				db.map_or(Ok(None), |db| db.try_bind_geoip(tag))
+			})?));
 		}
 		let net = s
 			.parse::<IpNet>()
@@ -184,10 +191,10 @@ impl AddressSelector {
 		Ok(Self::Net(net))
 	}
 
-	fn matches(&self, ip: IpAddr, geo: Option<&GeoData>) -> bool {
+	fn matches(&self, ip: IpAddr) -> bool {
 		match self {
 			Self::Net(net) => net_contains_ip(net, ip),
-			Self::GeoIp(tag) => geo.is_some_and(|db| tag.iter().any(|category| db.geoip_lookup()(category, ip))),
+			Self::GeoIp(countries) => countries.iter().any(|country| country.contains(ip)),
 		}
 	}
 }
@@ -200,14 +207,21 @@ impl TlsSnifferConfig {
 
 	/// Use the router's snapshot unless the policy names a different one.
 	pub fn build_with_geodata(self, existing: Option<Arc<GeoData>>) -> Result<Option<Arc<TlsSniffer>>> {
-		let geo = self.geodata.is_some() || existing.is_some();
+		let configured = self.geodata.is_some() || existing.is_some();
 		for domain in self.dns_mapping.values() {
 			if rustls_pki_types::DnsName::try_from(domain.as_str()).is_err() || domain.parse::<IpAddr>().is_ok() {
 				bail!("invalid domain in sniffer.dns_mapping");
 			}
 		}
-		let domains = |v: &[String]| self.selectors(v, |s| DomainSelector::parse(s, geo));
-		let addresses = |v: &[String]| self.selectors(v, |s| AddressSelector::parse(s, geo));
+		// Disabled configurations still validate selector syntax without
+		// opening the configured snapshot.
+		let geodata = match &self.geodata {
+			_ if !self.enabled => None,
+			Some(path) => Some(Arc::new(GeoData::open(path).wrap_err("open sniffer geodata")?)),
+			None => existing,
+		};
+		let domains = |v: &[String]| self.selectors(v, |s| DomainSelector::parse(s, configured, geodata.as_ref()));
+		let addresses = |v: &[String]| self.selectors(v, |s| AddressSelector::parse(s, configured, geodata.as_ref()));
 		let ports = self.ports.ranges().wrap_err("sniffer.ports")?;
 		let force_domain = domains(&self.force_domain).wrap_err("sniffer.force_domain")?;
 		let skip_domain = domains(&self.skip_domain).wrap_err("sniffer.skip_domain")?;
@@ -217,10 +231,6 @@ impl TlsSnifferConfig {
 		if !self.enabled {
 			return Ok(None);
 		}
-		let geodata = match &self.geodata {
-			Some(path) => Some(Arc::new(GeoData::open(path).wrap_err("open sniffer geodata")?)),
-			None => existing,
-		};
 		Ok(Some(Arc::new(TlsSniffer {
 			ports,
 			force_domain,
@@ -228,7 +238,6 @@ impl TlsSnifferConfig {
 			ech_public_names,
 			skip_src,
 			skip_dst,
-			geodata,
 			config: self,
 		})))
 	}
@@ -262,7 +271,6 @@ pub struct TlsSniffer {
 	ech_public_names: Vec<DomainSelector>,
 	skip_src: Vec<AddressSelector>,
 	skip_dst: Vec<AddressSelector>,
-	geodata: Option<Arc<GeoData>>,
 }
 
 impl TlsSniffer {
@@ -275,12 +283,12 @@ impl TlsSniffer {
 	}
 
 	pub(crate) fn accepts(&self, hello: &super::ClientHello) -> bool {
-		let matches = |m: &DomainSelector| m.matches(&hello.domain, self.geodata.as_deref());
+		let host = GeoSiteDomain::new(&hello.domain);
+		let matches = |m: &DomainSelector| m.matches(&host);
 		!(self.skip_domain.iter().any(matches) || hello.ech && self.ech_public_names.iter().any(matches))
 	}
 
 	pub fn should_inspect(&self, inbound: &str, source: Option<IpAddr>, target: Destination<'_>, port: u16) -> bool {
-		let geo = self.geodata.as_deref();
 		if !self.config.inbounds.is_empty() && !self.config.inbounds.iter().any(|tag| tag == inbound) {
 			return false;
 		}
@@ -296,8 +304,8 @@ impl TlsSniffer {
 			Destination::Domain(_) => None,
 		};
 		if !self.ports.iter().any(|range| range.contains(&port))
-			|| source.is_some_and(|src| self.skip_src.iter().any(|m| m.matches(src, geo)))
-			|| dst_ip.is_some_and(|dst| self.skip_dst.iter().any(|m| m.matches(dst, geo)))
+			|| source.is_some_and(|src| self.skip_src.iter().any(|m| m.matches(src)))
+			|| dst_ip.is_some_and(|dst| self.skip_dst.iter().any(|m| m.matches(dst)))
 		{
 			return false;
 		}
@@ -305,7 +313,8 @@ impl TlsSniffer {
 			Destination::Ip(_) => self.config.parse_pure_ip,
 			Destination::DnsMapping { .. } if self.config.force_dns_mapping => true,
 			Destination::Domain(name) | Destination::DnsMapping { domain: name, .. } => {
-				self.config.rewrite_domain || self.force_domain.iter().any(|m| m.matches(name, geo))
+				let host = GeoSiteDomain::new(name);
+				self.config.rewrite_domain || self.force_domain.iter().any(|m| m.matches(&host))
 			}
 		}
 	}

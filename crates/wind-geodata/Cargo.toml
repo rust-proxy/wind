@@ -13,10 +13,15 @@ verify = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [dependencies]
+arrayvec = "0.7"
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 geosite-rs = "0.1.6"
+regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "syntax", "std", "unicode"] }
+self_cell = "1"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 memmap2 = "0.9"
+sha2 = "0.11"
 
 thiserror = "2"
 
@@ -27,4 +32,8 @@ tempfile = "3"
 
 [[bench]]
 name = "query_bench"
+harness = false
+
+[[bench]]
+name = "load_bench"
 harness = false

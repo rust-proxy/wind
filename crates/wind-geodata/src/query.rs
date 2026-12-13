@@ -1,13 +1,15 @@
-use std::ops::Range;
+use std::{cell::OnceCell, net::IpAddr, ops::Range, sync::Arc};
 
+use arrayvec::ArrayString;
 use rkyv::{Archived, vec::ArchivedVec};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use crate::{ranges, snapshot::*};
+use crate::{GeoData, GeoDataError, ranges, snapshot::*};
 
 #[cfg(verus_only)]
 mod lookup_order;
+pub(crate) mod ordered;
 mod search;
 
 impl ArchivedRangeV4 {
@@ -32,7 +34,14 @@ impl ArchivedGeoDataSnapshot {
 	/// every query (DoS) or, for an unordered slice, silently answer with wrong
 	/// match results.
 	pub fn validate_offsets(&self) -> Result<(), String> {
-		let gs = &self.geosite;
+		self.geosite.validate_offsets()?;
+		self.geoip.validate_offsets()
+	}
+}
+
+impl ArchivedGeoSiteIndex {
+	pub(crate) fn validate_offsets(&self) -> Result<(), String> {
+		let gs = self;
 		let (ex, sf, kw) = (gs.exact_domains.len(), gs.suffix_domains.len(), gs.keyword_domains.len());
 		let mut prev: Option<&str> = None;
 		for c in gs.categories.iter() {
@@ -54,6 +63,13 @@ impl ArchivedGeoDataSnapshot {
 			 * Origin Rust: check_ascending(&gs.keyword_domains, keyword, "geosite keyword domains")?;
 			 */
 			check_domain_order(&gs.keyword_domains, keyword, "geosite keyword domains")?;
+			let regex = check_slice(
+				c.regex_start.to_native(),
+				c.regex_len.to_native(),
+				gs.regex_domains.len(),
+				"geosite regex",
+			)?;
+			check_domain_order(&gs.regex_domains, regex, "geosite regex domains")?;
 			let name = c.name.as_str();
 			if let Some(p) = prev
 				&& p > name
@@ -63,7 +79,13 @@ impl ArchivedGeoDataSnapshot {
 			prev = Some(name);
 		}
 
-		let gi = &self.geoip;
+		Ok(())
+	}
+}
+
+impl ArchivedGeoIpIndex {
+	pub(crate) fn validate_offsets(&self) -> Result<(), String> {
+		let gi = self;
 		let (v4, v6) = (gi.v4_ranges.len(), gi.v6_ranges.len());
 		let mut prev: Option<&str> = None;
 		for c in gi.countries.iter() {
@@ -165,42 +187,252 @@ fn check_ascending<T, F: Fn(&T, &T) -> bool>(names: &[T], slice: Range<usize>, l
 
 }
 
+/// One host shared across GeoSite rules. Normalization is lazy so other
+/// matchers and DNS resolution can still use the original spelling.
+pub struct GeoSiteDomain<'a> {
+	original: &'a str,
+	// Keep the borrowed fast path independent of the large folding buffer.
+	lowercase: OnceCell<&'a str>,
+	folded: OnceCell<Folded>,
+}
+
+// A DNS name without its final root dot fits in 253 bytes. Preserve the
+// existing behavior for longer inputs accepted by the standalone matcher.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "boxing the inline buffer would allocate on every mixed-case query"
+)]
+enum Folded {
+	Inline(ArrayString<253>),
+	Long(String),
+}
+
+impl<'a> GeoSiteDomain<'a> {
+	pub fn new(original: &'a str) -> Self {
+		Self {
+			original,
+			lowercase: OnceCell::new(),
+			folded: OnceCell::new(),
+		}
+	}
+
+	pub fn original(&self) -> &'a str {
+		self.original
+	}
+
+	#[inline]
+	fn normalized(&self) -> Option<&str> {
+		if let Some(host) = self.lowercase.get() {
+			return Some(host);
+		}
+		if let Some(folded) = self.folded.get() {
+			return Some(folded.as_str());
+		}
+		let host = self.original.strip_suffix('.').unwrap_or(self.original);
+		if host.is_empty() || host.ends_with('.') {
+			return None;
+		}
+		if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+			return Some(self.lowercase.get_or_init(|| host));
+		}
+		Some(self.folded.get_or_init(|| Folded::new(host)).as_str())
+	}
+}
+
+impl Folded {
+	fn new(host: &str) -> Self {
+		if let Ok(mut buf) = ArrayString::from(host) {
+			buf.make_ascii_lowercase();
+			Self::Inline(buf)
+		} else {
+			Self::Long(host.to_ascii_lowercase())
+		}
+	}
+
+	fn as_str(&self) -> &str {
+		match self {
+			Self::Inline(host) => host.as_str(),
+			Self::Long(host) => host,
+		}
+	}
+}
+
+/// A category and its attribute filters resolved against one immutable
+/// snapshot.
+pub struct GeoSite {
+	db: Arc<GeoData>,
+	block: Arc<crate::blocks::SiteBlock>,
+	index: usize,
+	groups: Box<[usize]>,
+}
+
+/// A country index kept together with the snapshot that owns it.
+pub struct GeoIp {
+	block: Arc<crate::blocks::IpBlock>,
+	db: Arc<GeoData>,
+	index: usize,
+}
+
+// Compiled ACLs can print their bindings without dumping the backing database.
+impl std::fmt::Debug for GeoSite {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("GeoSite")
+			.field("index", &self.index)
+			.field("groups", &self.groups)
+			.finish_non_exhaustive()
+	}
+}
+
+impl std::fmt::Debug for GeoIp {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("GeoIp").field("index", &self.index).finish_non_exhaustive()
+	}
+}
+
+impl GeoData {
+	/// A missing tag is distinct from an invalid block. Policies must
+	/// propagate errors before compiling rules (especially negations).
+	pub fn try_bind_geosite(self: &Arc<Self>, selector: &str) -> Result<Option<GeoSite>, GeoDataError> {
+		let Some((index, block)) = self.site(selector)? else {
+			return Ok(None);
+		};
+		let Some(groups) = block.index().groups(selector) else {
+			return Ok(None);
+		};
+		let groups: Box<[_]> = groups.collect();
+		Ok((!groups.is_empty()).then(|| GeoSite {
+			db: self.clone(),
+			index,
+			block: block.clone(),
+			groups,
+		}))
+	}
+
+	pub fn try_bind_geoip(self: &Arc<Self>, tag: &str) -> Result<Option<GeoIp>, GeoDataError> {
+		Ok(self.country(tag)?.map(|(index, block)| GeoIp {
+			db: self.clone(),
+			index,
+			block: block.clone(),
+		}))
+	}
+
+	/// Returns None for missing or invalid data. Policy compilers should use
+	/// try_bind_geosite.
+	pub fn bind_geosite(self: &Arc<Self>, selector: &str) -> Option<GeoSite> {
+		self.try_bind_geosite(selector).ok().flatten()
+	}
+
+	/// Returns None for missing or invalid data. Policy compilers should use
+	/// try_bind_geoip.
+	pub fn bind_geoip(self: &Arc<Self>, country: &str) -> Option<GeoIp> {
+		self.try_bind_geoip(country).ok().flatten()
+	}
+}
+
+impl GeoSite {
+	pub fn contains(&self, domain: &GeoSiteDomain<'_>) -> bool {
+		let Some(host) = domain.normalized() else { return false };
+		let site = self.block.index();
+		self.groups
+			.iter()
+			.any(|&i| site.group_matches(&site.categories[i], host, &|n, d| self.block.regex_matches(n, d)))
+	}
+}
+
+impl GeoIp {
+	pub fn contains(&self, ip: IpAddr) -> bool {
+		self.block.index().contains_at(0, ip)
+	}
+}
+
 impl ArchivedGeoSiteIndex {
+	/// For repeated queries use GeoData::geosite_lookup, which keeps the
+	/// compiled expressions for the lifetime of the mapping.
 	pub fn contains(&self, category: &str, domain: &str) -> bool {
-		let Some(idx) = binary_search_cat(&self.categories, category) else {
+		self.contains_with(category, domain, |i, host| {
+			self.regex_domains[i]
+				.iter()
+				.any(|p| crate::compile_regex(p.as_str()).is_ok_and(|re| re.is_match(host)))
+		})
+	}
+
+	pub(crate) fn contains_with(&self, selector: &str, domain: &str, regex_match: impl Fn(Range<usize>, &str) -> bool) -> bool {
+		let Some(mut groups) = self.groups(selector) else {
 			return false;
 		};
-		let cat = &self.categories[idx];
+		let domain = GeoSiteDomain::new(domain);
+		let Some(host) = domain.normalized() else { return false };
+		groups.any(|i| self.group_matches(&self.categories[i], host, &regex_match))
+	}
 
-		// Domains are stored lowercase; normalise the query once and reuse it.
-		let domain = domain.strip_suffix('.').unwrap_or(domain);
-		if domain.is_empty() || domain.ends_with('.') {
-			return false;
+	// Shared with one-off lookups so attribute filtering has a single
+	// definition.
+	fn groups<'a>(&'a self, selector: &'a str) -> Option<impl Iterator<Item = usize> + 'a> {
+		let mut parts = selector.split('@').map(str::trim);
+		let category = parts.next().filter(|key| !key.is_empty())?;
+		let attrs = parts.filter(|key| !key.is_empty());
+		let mut idx = binary_search_cat(&self.categories, category)?;
+		// Binary search may return any group with this name.
+		let name = self.categories[idx].name.as_str();
+		while idx > 0 && self.categories[idx - 1].name.as_str() == name {
+			idx -= 1;
 		}
-		let domain = domain.to_ascii_lowercase();
+		Some(
+			(idx..self.categories.len())
+				.take_while(move |&i| self.categories[i].name.as_str() == name)
+				.filter(move |&i| {
+					let keys = &self.categories[i].attributes;
+					attrs
+						.clone()
+						.all(|key| keys.iter().any(|a| a.as_str().eq_ignore_ascii_case(key)))
+				}),
+		)
+	}
 
+	fn group_matches(
+		&self,
+		cat: &ArchivedCategoryInfo,
+		domain: &str,
+		regex_match: &impl Fn(Range<usize>, &str) -> bool,
+	) -> bool {
 		let exact_start = cat.exact_start.to_native() as usize;
 		let exact_len = cat.exact_len.to_native() as usize;
-		if binary_search_str(&self.exact_domains, exact_start, exact_len, &domain).is_some() {
+		if binary_search_str(&self.exact_domains, exact_start, exact_len, domain).is_some() {
 			return true;
 		}
 
 		let suffix_start = cat.suffix_start.to_native() as usize;
 		let suffix_len = cat.suffix_len.to_native() as usize;
-		if suffix_match(&self.suffix_domains, suffix_start, suffix_len, &domain) {
+		if suffix_match(&self.suffix_domains, suffix_start, suffix_len, domain) {
 			return true;
 		}
 
+		self.pattern_matches(cat, domain, regex_match)
+	}
+
+	fn pattern_matches(
+		&self,
+		cat: &ArchivedCategoryInfo,
+		domain: &str,
+		regex_match: &impl Fn(Range<usize>, &str) -> bool,
+	) -> bool {
 		let keyword_start = cat.keyword_start.to_native() as usize;
 		let keyword_len = cat.keyword_len.to_native() as usize;
-		keyword_match(&self.keyword_domains, keyword_start, keyword_len, &domain)
+		let start = cat.regex_start.to_native() as usize;
+		let len = cat.regex_len.to_native() as usize;
+		keyword_match(&self.keyword_domains, keyword_start, keyword_len, domain)
+			|| (len != 0 && regex_match(start..start + len, domain))
 	}
 }
 
 /// Case-insensitive binary search over the uppercase-stored category names.
 fn binary_search_cat(cats: &ArchivedVec<ArchivedCategoryInfo>, name: &str) -> Option<usize> {
-	let upper = name.to_ascii_uppercase();
-	search::find(0, cats.len(), |i| cats[i].name.as_str().cmp(upper.as_str()))
+	search::find(0, cats.len(), |i| cmp_tag(cats[i].name.as_str(), name))
+}
+
+// Snapshot tags are uppercase. Fold only the query bytes we actually compare.
+pub(crate) fn cmp_tag(stored: &str, query: &str) -> std::cmp::Ordering {
+	stored.bytes().cmp(query.bytes().map(|b| b.to_ascii_uppercase()))
 }
 
 fn binary_search_str(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, needle: &str) -> Option<usize> {
@@ -233,6 +465,10 @@ impl ArchivedGeoIpIndex {
 		let Some(idx) = binary_search_country(&self.countries, country) else {
 			return false;
 		};
+		self.contains_at(idx, ip)
+	}
+
+	pub(crate) fn contains_at(&self, idx: usize, ip: IpAddr) -> bool {
 		let c = &self.countries[idx];
 		// Dispatch by endpoint identity so an IPv4-mapped IPv6 spelling cannot
 		// bypass the IPv4 ranges used by GeoIP policy.
@@ -256,8 +492,7 @@ impl ArchivedGeoIpIndex {
 
 /// Case-insensitive binary search over the uppercase-stored country names.
 fn binary_search_country(cs: &ArchivedVec<ArchivedCountryInfo>, name: &str) -> Option<usize> {
-	let upper = name.to_ascii_uppercase();
-	search::find(0, cs.len(), |i| cs[i].name.as_str().cmp(upper.as_str()))
+	search::find(0, cs.len(), |i| cmp_tag(cs[i].name.as_str(), name))
 }
 
 /// Snapshot validation checked these slice bounds and the order of its decoded
@@ -275,6 +510,34 @@ mod tests {
 	use rkyv::rancor;
 
 	use super::*;
+
+	#[test]
+	fn host_normalization_is_lazy_and_reused() {
+		let lower = GeoSiteDomain::new("mail.example.");
+		assert!(lower.lowercase.get().is_none());
+		assert_eq!(lower.normalized(), Some("mail.example"));
+		assert!(lower.folded.get().is_none());
+		assert_eq!(lower.normalized().unwrap().as_ptr(), lower.original().as_ptr());
+		let mixed = GeoSiteDomain::new("Mail.Example.");
+		let first = mixed.normalized().unwrap();
+		assert_eq!(first, "mail.example");
+		assert!(matches!(mixed.folded.get(), Some(Folded::Inline(_))));
+		assert_eq!(first.as_ptr(), mixed.normalized().unwrap().as_ptr());
+		assert_eq!(mixed.original(), "Mail.Example.");
+		for bad in ["", ".", "mail.example.."] {
+			assert!(GeoSiteDomain::new(bad).normalized().is_none());
+		}
+	}
+
+	#[test]
+	fn inline_folding_respects_byte_capacity_and_preserves_non_ascii() {
+		for n in [253, 254] {
+			let host = format!("É{}.", "A".repeat(n - 2));
+			let key = GeoSiteDomain::new(&host);
+			assert_eq!(key.normalized().unwrap(), host[..n].to_ascii_lowercase());
+			assert_eq!(matches!(key.folded.get(), Some(Folded::Inline(_))), n == 253);
+		}
+	}
 
 	/// Serialise a name list into the archived representation the queries
 	/// binary-search, so the tests exercise the archived bytes rather than the

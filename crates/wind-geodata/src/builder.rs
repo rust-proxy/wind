@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite};
+use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite, domain::Type};
 
 use crate::{error::GeoDataError, snapshot::*};
 
@@ -9,6 +9,11 @@ pub fn build_snapshot(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<GeoDat
 	let geoip_list = decode_geoip(geoip_bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
 
 	let geosite = build_geosite(&geosite_list)?;
+	// Reject invalid inputs before publication. DFA construction is deferred
+	// until the corresponding category is bound.
+	for pattern in &geosite.regex_domains {
+		crate::compile_regex(pattern)?;
+	}
 	let geoip = build_geoip(&geoip_list)?;
 
 	Ok(GeoDataSnapshot { geosite, geoip })
@@ -37,126 +42,135 @@ struct SiteDomains {
 	exact: Vec<String>,
 	suffix: Vec<String>,
 	keyword: Vec<String>,
+	regex: Vec<String>,
+}
+
+fn append_domains(mut domains: Vec<String>, dst: &mut Vec<String>, what: &str) -> Result<(u32, u32), GeoDataError> {
+	domains.sort_unstable();
+	domains.dedup();
+	let start = checked_index(dst.len(), what)?;
+	let len = checked_index(domains.len(), what)?;
+	dst.extend(domains);
+	Ok((start, len))
 }
 
 fn build_geosite(list: &GeoSiteList) -> Result<GeoSiteIndex, GeoDataError> {
-	// Accumulate domains per category (uppercased). A BTreeMap keeps the
-	// categories sorted for the binary search and merges entries that share a
-	// tag, so every domain of a duplicated tag stays reachable.
-	let mut by_name: BTreeMap<String, SiteDomains> = BTreeMap::new();
-
+	// Deduplicate only within one attribute set. Combining the keys of two
+	// otherwise identical rules would create a spurious multi-key match.
+	let mut by_name: BTreeMap<String, BTreeMap<Vec<String>, SiteDomains>> = BTreeMap::new();
 	for site in &list.entry {
-		let entry = by_name.entry(site.country_code.to_ascii_uppercase()).or_default();
-
+		let groups = by_name.entry(site.country_code.to_ascii_uppercase()).or_default();
+		if site.domain.is_empty() {
+			groups.entry(Vec::new()).or_default();
+		}
 		for domain in &site.domain {
-			let mut value = domain.value.to_ascii_lowercase();
-			// Only exact and suffix values are names. Keep keyword punctuation.
-			if matches!(domain.r#type, 2 | 3) && value.ends_with('.') {
-				value.pop();
-			}
-			match domain.r#type {
-				0 => entry.keyword.push(value), // Plain → keyword (substring) match
-				1 => {}                         // Regex → skip (not in flat arrays)
-				2 => entry.suffix.push(value),  // Domain → suffix match
-				3 => entry.exact.push(value),   // Full → exact match
-				_ => {}
+			let mut keys: Vec<_> = domain.attribute.iter().map(|a| a.key.to_ascii_lowercase()).collect();
+			keys.sort_unstable();
+			keys.dedup();
+			let group = groups.entry(keys).or_default();
+			let value = domain.value.as_str();
+			let name = || value.strip_suffix('.').unwrap_or(value).to_ascii_lowercase();
+			match Type::try_from(domain.r#type) {
+				Ok(Type::Plain) => group.keyword.push(value.to_ascii_lowercase()),
+				Ok(Type::Regex) => group.regex.push(value.to_owned()),
+				Ok(Type::Domain) => group.suffix.push(name()),
+				Ok(Type::Full) => group.exact.push(name()),
+				Err(_) => continue,
 			}
 		}
 	}
 
-	let mut categories: Vec<CategoryInfo> = Vec::with_capacity(by_name.len());
-	let mut exact_domains: Vec<String> = Vec::new();
-	let mut suffix_domains: Vec<String> = Vec::new();
-	let mut keyword_domains: Vec<String> = Vec::new();
-
-	// BTreeMap iteration is sorted by key, so `categories` ends up sorted by
-	// name for the binary search.
-	for (name, domains) in by_name {
-		let SiteDomains {
-			mut exact,
-			mut suffix,
-			mut keyword,
-		} = domains;
-		exact.sort();
-		exact.dedup();
-		suffix.sort();
-		suffix.dedup();
-		keyword.sort();
-		keyword.dedup();
-
-		let exact_start = checked_index(exact_domains.len(), "geosite exact domains")?;
-		let exact_len = checked_index(exact.len(), "geosite exact domains")?;
-		let suffix_start = checked_index(suffix_domains.len(), "geosite suffix domains")?;
-		let suffix_len = checked_index(suffix.len(), "geosite suffix domains")?;
-		let keyword_start = checked_index(keyword_domains.len(), "geosite keyword domains")?;
-		let keyword_len = checked_index(keyword.len(), "geosite keyword domains")?;
-
-		exact_domains.extend(exact);
-		suffix_domains.extend(suffix);
-		keyword_domains.extend(keyword);
-
-		categories.push(CategoryInfo {
-			// Stored uppercase so lookups can be case-insensitive (geosite.dat
-			// tags are uppercase).
-			name,
-			exact_start,
-			exact_len,
-			suffix_start,
-			suffix_len,
-			keyword_start,
-			keyword_len,
-		});
+	let mut index = GeoSiteIndex::default();
+	for (name, groups) in by_name {
+		for (attributes, domains) in groups {
+			let (exact_start, exact_len) = append_domains(domains.exact, &mut index.exact_domains, "geosite exact domains")?;
+			let (suffix_start, suffix_len) =
+				append_domains(domains.suffix, &mut index.suffix_domains, "geosite suffix domains")?;
+			let (keyword_start, keyword_len) =
+				append_domains(domains.keyword, &mut index.keyword_domains, "geosite keyword domains")?;
+			let (regex_start, regex_len) = append_domains(domains.regex, &mut index.regex_domains, "geosite regex domains")?;
+			index.categories.push(CategoryInfo {
+				name: name.clone(),
+				attributes,
+				exact_start,
+				exact_len,
+				suffix_start,
+				suffix_len,
+				keyword_start,
+				keyword_len,
+				regex_start,
+				regex_len,
+			});
+		}
 	}
+	Ok(index)
+}
 
-	Ok(GeoSiteIndex {
-		categories,
-		exact_domains,
-		suffix_domains,
-		keyword_domains,
-	})
+#[derive(Default)]
+struct IpRanges {
+	v4: Vec<(u32, u32)>,
+	v6: Vec<(u128, u128)>,
+}
+
+/// Emit the gaps of sorted disjoint closed intervals, including both ends
+/// of the address space. An empty family therefore matches every address.
+fn complement<T>(merged: Vec<(T, T)>, max: T) -> Vec<(T, T)>
+where
+	T: Copy + Ord + From<u8> + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
+{
+	let mut gaps = Vec::new();
+	let mut next = T::from(0);
+	for (lo, hi) in merged {
+		if next < lo {
+			gaps.push((next, lo - T::from(1)));
+		}
+		if hi == max {
+			return gaps;
+		}
+		next = hi + T::from(1);
+	}
+	gaps.push((next, max));
+	gaps
 }
 
 fn build_geoip(list: &GeoIpList) -> Result<GeoIpIndex, GeoDataError> {
-	// Accumulate ranges per country (uppercased). A BTreeMap keeps names sorted
-	// and merges duplicate country entries deterministically.
-	let mut v4_by_country: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
-	let mut v6_by_country: BTreeMap<String, Vec<(u128, u128)>> = BTreeMap::new();
-
+	let mut by_country: BTreeMap<String, IpRanges> = BTreeMap::new();
 	for geoip in &list.entry {
-		let name = geoip.country_code.to_ascii_uppercase();
-		// Ensure the country shows up even if it only has one address family.
-		v4_by_country.entry(name.clone()).or_default();
-		v6_by_country.entry(name.clone()).or_default();
-
+		let country = by_country.entry(geoip.country_code.to_ascii_uppercase()).or_default();
+		// Invert each reverse entry before unioning duplicate country tags.
+		let mut excluded = IpRanges::default();
+		let ranges = if geoip.reverse_match { &mut excluded } else { &mut *country };
 		for cidr in &geoip.cidr {
-			match cidr.ip.len() {
-				4 => {
-					let addr = u32::from_be_bytes(cidr.ip[..4].try_into().unwrap());
-					v4_by_country
-						.get_mut(&name)
-						.unwrap()
-						.push(crate::ranges::v4::cidr_range(addr, cidr.prefix));
-				}
-				16 => {
-					let addr = u128::from_be_bytes(cidr.ip[..16].try_into().unwrap());
-					v6_by_country
-						.get_mut(&name)
-						.unwrap()
-						.push(crate::ranges::v6::cidr_range(addr, cidr.prefix));
-				}
-				_ => {}
+			if let Ok(bytes) = <[u8; 4]>::try_from(cidr.ip.as_slice()) {
+				ranges
+					.v4
+					.push(crate::ranges::v4::cidr_range(u32::from_be_bytes(bytes), cidr.prefix));
+			} else if let Ok(bytes) = <[u8; 16]>::try_from(cidr.ip.as_slice()) {
+				ranges
+					.v6
+					.push(crate::ranges::v6::cidr_range(u128::from_be_bytes(bytes), cidr.prefix));
+			} else if geoip.reverse_match {
+				return Err(GeoDataError::Decode(format!(
+					"invalid reverse GeoIP address length {}",
+					cidr.ip.len()
+				)));
 			}
+		}
+		if geoip.reverse_match {
+			country.v4.extend(complement(crate::ranges::v4::merge(excluded.v4), u32::MAX));
+			country
+				.v6
+				.extend(complement(crate::ranges::v6::merge(excluded.v6), u128::MAX));
 		}
 	}
 
-	let mut countries: Vec<CountryInfo> = Vec::with_capacity(v4_by_country.len());
+	let mut countries: Vec<CountryInfo> = Vec::with_capacity(by_country.len());
 	let mut v4_ranges: Vec<RangeV4> = Vec::new();
 	let mut v6_ranges: Vec<RangeV6> = Vec::new();
 
 	// BTreeMap iteration is sorted by key, so `countries` ends up sorted by
 	// name.
-	for (name, v4) in v4_by_country {
-		let v6 = v6_by_country.remove(&name).unwrap_or_default();
+	for (name, IpRanges { v4, v6 }) in by_country {
 		let v4 = crate::ranges::v4::merge(v4);
 		let v6 = crate::ranges::v6::merge(v6);
 
