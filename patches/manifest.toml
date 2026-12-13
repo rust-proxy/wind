@@ -20,3 +20,13 @@ crates = ["quinn-udp", "quinn-proto", "quinn"]
 patches = []
 patch = 1
 version = "0.1.0"
+
+[rustls]
+repository = "https://github.com/rustls/rustls"
+rev = "caa8b108a545eebbb9e7425a501660f464389a82"
+crates = ["rustls"]
+patches = ["0001-early-exporter.patch"]
+patch-directory = "rustls"
+patch = 1
+# Not in the published dependency graph. Test with publish.py rustls.
+unpublished = true

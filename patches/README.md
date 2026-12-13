@@ -9,6 +9,7 @@ Normal Wind builds use crates.io. Only maintainers rebuilding a fork need Git, [
 | `quiche` | TLS hooks, BBR tuning, musl and 32-bit portability, and the libc version range | Each crate's upstream version followed by `-N` |
 | `vest` | 32-bit support in `vest_lib`. The generator uses the upstream `vest` release. | Upstream version followed by `-N` |
 | `quinn` | The pinned Tipuch/quinn commit already includes BBRv3. | `0.1.0-<short SHA>.N` |
+| `rustls` | Experimental QUIC early exporter. Verify locally with `uv run patches/publish.py rustls`. The early-auth overlay applies this same patch under the original crate name for type compatibility. | `0.23.48-1` (unpublished) |
 
 ## Check a change
 

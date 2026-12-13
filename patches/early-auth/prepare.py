@@ -26,7 +26,7 @@ DEST = ROOT / "target/early-auth"
 def prepare(package):
     name = package["name"]
     ident = f"{name}-{package['version']}"
-    patch = HERE / f"{name}.patch"
+    patch = HERE.parent / "rustls/0001-early-exporter.patch" if name == "rustls" else HERE / f"{name}.patch"
     dest = DEST / ident
     digest = hashlib.sha256(patch.read_bytes()).hexdigest()
     if dest.exists():

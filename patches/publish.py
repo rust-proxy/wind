@@ -34,7 +34,7 @@ def checkout(group, spec, dest):
     subprocess.run([*git, "remote", "add", "origin", spec["repository"]], check=True)
     subprocess.run([*git, "fetch", "-q", "--depth=1", "--filter=blob:none", "origin", rev], check=True)
 
-    files = ["Cargo.toml", "COPYING", "LICENSE-APACHE", "LICENSE-MIT", "README.md"]
+    files = ["Cargo.toml", "COPYING", "LICENSE-APACHE", "LICENSE-ISC", "LICENSE-MIT", "README.md"]
     targets = ["Cargo.toml", "build.rs", "LICENSE", "README.md", "include/quiche.h", "quiche.svg"]
     tree = subprocess.check_output([*git, "ls-tree", "-r", rev, "--", *files, *spec["crates"]], text=True)
     selected = []
@@ -52,7 +52,8 @@ def checkout(group, spec, dest):
 
     for patch in spec["patches"]:
         print(f"Applying {group}/{patch}", flush=True)
-        subprocess.run(["git", "apply", "--whitespace=error", str(ROOT / group / patch)], cwd=dest, check=True)
+        directory = ["--directory", spec["patch-directory"]] if "patch-directory" in spec else []
+        subprocess.run(["git", "apply", "--whitespace=error", *directory, str(ROOT / group / patch)], cwd=dest, check=True)
 
 
 def release_version(spec, upstream):
@@ -119,11 +120,11 @@ def prepare(group, spec, dest):
             manifest.pop(key, None)
 
         rewrite_dependencies(manifest, upstream, inherited, versions)
-        for license_file in ("COPYING", "LICENSE-APACHE", "LICENSE-MIT"):
+        for license_file in ("COPYING", "LICENSE-APACHE", "LICENSE-ISC", "LICENSE-MIT"):
             if (dest / license_file).exists():
                 shutil.copyfile(dest / license_file, crate / license_file)
         readme = crate / "README.md"
-        original_readme = dest / "README.md" if name == "quinn" else readme
+        original_readme = dest / "README.md" if name in ("quinn", "rustls") else readme
         text = f"# wind-{name}\n\n{package['description']}\n\n[Upstream]({url}) · "
         text += "[Wind patches](https://github.com/rust-proxy/wind/tree/main/patches)\n\n"
         text += f'~~~toml\n[dependencies]\n{name} = {{ package = "wind-{name}", version = "={version}" }}\n~~~\n'
@@ -151,6 +152,8 @@ def main():
         if unknown:
             parser.error(f"unknown package(s): {sorted(unknown)}")
     for group in [args.group] if args.group else specs:
+        if not args.group and args.locked and specs[group].get("unpublished"):
+            continue  # --locked only checks dependencies consumed from crates.io.
         with tempfile.TemporaryDirectory(prefix="wind-") as tmp:
             dest = Path(tmp) / "source"
             dest.mkdir()
