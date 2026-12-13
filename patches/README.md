@@ -43,12 +43,17 @@ both encryption levels have ack-eliciting packets in flight, Quinn splits
 its two PTO probes between Initial and Handshake. See
 [RFC 9002 sections 6.2.3 and 6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.3).
 
-The experimental Wind TUIC server also supports an optional proactive copy.
-With the overlay, Quinn, 0-RTT and early authentication enabled, set
-`WIND_TUIC_HANDSHAKE_COPY_MS=10` in the server environment to schedule it
-10 ms after sending the first handshake flight. The value is an unsigned
-16-bit millisecond count. Zero schedules an immediate copy. Unset the variable
-to disable the timer. Ordinary packet loss recovery remains active.
+The overlay enables bounded buffering and fast handshake recovery by default.
+Set `handshake_buffer` or `fast_handshake_recovery` to false in the Quinn
+transport options to disable either independently. Normal loss recovery
+continues even when both are off.
+
+With Quinn, 0-RTT and early authentication enabled, the Wind TUIC server
+can send one proactive copy. Set `handshake_copy` to true and use
+`handshake_copy_delay` to schedule it after the first handshake flight
+(default 10 ms, zero for an immediate copy). Explicit false disables the
+timer. If unspecified, `WIND_TUIC_HANDSHAKE_COPY_MS` supplies an optional
+unsigned 16-bit delay in milliseconds. Without either setting the timer is off.
 
 The timer and the early loss signal share a single attempt per endpoint
 per connection, limited to eight CRYPTO frames and 2,400 bytes of CRYPTO

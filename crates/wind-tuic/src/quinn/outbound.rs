@@ -134,6 +134,10 @@ pub struct QuinnTransportOptions {
 	/// silence.
 	#[cfg(wind_quinn_early_auth)]
 	pub idle_padding_threshold: Option<Duration>,
+	#[cfg(wind_quinn_early_auth)]
+	pub handshake_buffer: Option<bool>,
+	#[cfg(wind_quinn_early_auth)]
+	pub fast_handshake_recovery: Option<bool>,
 }
 impl QuinnTransportOptions {
 	fn apply(&self, transport: &mut quinn::TransportConfig) -> eyre::Result<()> {
@@ -141,7 +145,15 @@ impl QuinnTransportOptions {
 			return Err(eyre::eyre!("QUIC MTU must be at least 1200"));
 		}
 		#[cfg(wind_quinn_early_auth)]
-		transport.idle_padding_interval(self.idle_padding_threshold);
+		{
+			transport.idle_padding_interval(self.idle_padding_threshold);
+			if let Some(enabled) = self.handshake_buffer {
+				transport.handshake_buffer(enabled);
+			}
+			if let Some(enabled) = self.fast_handshake_recovery {
+				transport.fast_handshake_recovery(enabled);
+			}
+		}
 		if let Some(v) = self.initial_mtu {
 			transport.initial_mtu(v);
 		}
@@ -1082,10 +1094,19 @@ mod transport_option_tests {
 			pmtu: Some(false),
 			#[cfg(wind_quinn_early_auth)]
 			idle_padding_threshold: None,
+			#[cfg(wind_quinn_early_auth)]
+			handshake_buffer: Some(false),
+			#[cfg(wind_quinn_early_auth)]
+			fast_handshake_recovery: Some(true),
 		};
 		let mut transport = quinn::TransportConfig::default();
 		opts.apply(&mut transport).unwrap();
 		let debug = format!("{transport:?}");
+		#[cfg(wind_quinn_early_auth)]
+		{
+			assert!(debug.contains("handshake_buffer: false"), "{debug}");
+			assert!(debug.contains("fast_handshake_recovery: true"), "{debug}");
+		}
 		assert!(debug.contains("initial_mtu: 1400"), "{debug}");
 		assert!(debug.contains("min_mtu: 1280"), "{debug}");
 		assert!(debug.contains("enable_segmentation_offload: false"), "{debug}");

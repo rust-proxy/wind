@@ -67,16 +67,18 @@ index 84f797e..8357e63 100644
 diff --git a/src/config/transport.rs b/src/config/transport.rs
 --- a/src/config/transport.rs
 +++ b/src/config/transport.rs
-@@ -45,6 +45,8 @@
+@@ -45,6 +45,10 @@
 
      pub(crate) persistent_congestion_threshold: u32,
      pub(crate) keep_alive_interval: Option<Duration>,
 +    pub(crate) idle_padding_interval: Option<Duration>,
++    pub(crate) handshake_buffer: bool,
++    pub(crate) fast_handshake_recovery: bool,
 +    pub(crate) handshake_copy_delay: Option<Duration>,
      pub(crate) crypto_buffer_size: usize,
      pub(crate) allow_spin: bool,
      pub(crate) datagram_receive_buffer_size: Option<usize>,
-@@ -274,6 +276,21 @@
+@@ -274,6 +278,35 @@
      /// peers to be effective.
      pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
          self.keep_alive_interval = value;
@@ -90,6 +92,20 @@ diff --git a/src/config/transport.rs b/src/config/transport.rs
 +        self
 +    }
 +
++    /// Buffer a bounded number of reordered packets until their keys arrive.
++    /// Enabled by default in the 0-RTT overlay.
++    pub fn handshake_buffer(&mut self, enabled: bool) -> &mut Self {
++        self.handshake_buffer = enabled;
++        self
++    }
++
++    /// Enable reactive CRYPTO retransmission and split PTO probes during
++    /// resumption. Independent of the optional proactive server copy.
++    pub fn fast_handshake_recovery(&mut self, enabled: bool) -> &mut Self {
++        self.fast_handshake_recovery = enabled;
++        self
++    }
++
 +    /// On 0-RTT resumption the server can repeat up to 2400 bytes of
 +    /// unacknowledged Initial and Handshake CRYPTO once after this delay.
 +    /// Disabled by default. Zero schedules a separate immediate transmission.
@@ -98,29 +114,35 @@ diff --git a/src/config/transport.rs b/src/config/transport.rs
          self
      }
 
-@@ -400,6 +417,8 @@
+@@ -400,6 +433,10 @@
 
              persistent_congestion_threshold: 3,
              keep_alive_interval: None,
 +            idle_padding_interval: None,
++            handshake_buffer: true,
++            fast_handshake_recovery: true,
 +            handshake_copy_delay: None,
              crypto_buffer_size: 16 * 1024,
              allow_spin: true,
              datagram_receive_buffer_size: Some(STREAM_RWND as usize),
-@@ -437,6 +456,8 @@
+@@ -437,6 +474,10 @@
              max_outgoing_bytes_per_second,
              persistent_congestion_threshold,
              keep_alive_interval,
 +            idle_padding_interval,
++            handshake_buffer,
++            fast_handshake_recovery,
 +            handshake_copy_delay,
              crypto_buffer_size,
              allow_spin,
              datagram_receive_buffer_size,
-@@ -473,6 +494,8 @@
+@@ -473,6 +514,10 @@
                  persistent_congestion_threshold,
              )
              .field("keep_alive_interval", keep_alive_interval)
 +            .field("idle_padding_interval", idle_padding_interval)
++            .field("handshake_buffer", handshake_buffer)
++            .field("fast_handshake_recovery", fast_handshake_recovery)
 +            .field("handshake_copy_delay", handshake_copy_delay)
              .field("crypto_buffer_size", crypto_buffer_size)
              .field("allow_spin", allow_spin)
@@ -308,14 +330,19 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
      fn on_loss_detection_timeout(&mut self, now: Instant) {
          if let Some((_, pn_space)) = self.loss_time_and_space() {
              // Time threshold loss Detection
-@@ -1807,6 +1910,26 @@
+@@ -1807,6 +1910,31 @@
              // Conventional loss probe
              _ => 2,
          };
 +        // RFC 9002 §6.2.4: share the two probes between encryption levels
 +        // when both carry outstanding handshake data.
 +        let mut count = count;
-+        if count == 2 && self.has_0rtt() && self.is_handshaking() && space != SpaceId::Data {
++        if self.config.fast_handshake_recovery
++            && count == 2
++            && self.has_0rtt()
++            && self.is_handshaking()
++            && space != SpaceId::Data
++        {
 +            let other = if space == SpaceId::Initial {
 +                SpaceId::Handshake
 +            } else {
@@ -335,7 +362,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
          self.pto_count = self.pto_count.saturating_add(1);
          self.set_loss_detection_timer(now);
-@@ -2087,6 +2210,7 @@
+@@ -2087,6 +2215,7 @@
          is_1rtt: bool,
      ) {
          self.total_authed_packets += 1;
@@ -343,7 +370,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          self.reset_keep_alive(now);
          self.reset_idle_timeout(now, space_id);
          self.permit_idle_reset = true;
-@@ -2361,6 +2485,11 @@
+@@ -2361,6 +2490,11 @@
      fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
          debug_assert!(space_id != SpaceId::Data);
          trace!("discarding {:?} keys", space_id);
@@ -355,7 +382,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          if space_id == SpaceId::Initial {
              // No longer needed
              if let ConnectionSide::Client { token, .. } = &mut self.side {
-@@ -2412,6 +2541,117 @@
+@@ -2412,6 +2546,124 @@
      }
 
      fn handle_decode(
@@ -372,6 +399,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
 +            if self.side.is_server()
 +                && self.highest_space == SpaceId::Initial
 +                && partial_decode.is_0rtt()
++                && self.config.handshake_buffer
 +            {
 +                self.defer_packet(now, ecn, partial_decode, 4, Duration::from_millis(5));
 +                return;
@@ -382,6 +410,15 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
 +                && let Some(space) = partial_decode.space()
 +                && space > self.highest_space
 +            {
++                if self.config.fast_handshake_recovery
++                    && self.highest_space == SpaceId::Initial
++                    && partial_decode.len() <= 1500
++                {
++                    self.repeat_handshake_crypto();
++                }
++                if !self.config.handshake_buffer {
++                    return;
++                }
 +                // Reserve four slots for Handshake packets even if short
 +                // headers arrive first. These limits cover ciphertext only.
 +                if space != SpaceId::Data
@@ -421,9 +458,6 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
 +        }
 +        if self.pending_keys.is_empty() {
 +            self.timers.set(Timer::KeyWait, now + timeout);
-+            if self.side.is_client() && self.highest_space == SpaceId::Initial {
-+                self.repeat_handshake_crypto();
-+            }
 +        }
 +        self.pending_keys.push((packet.into_compact(), ecn));
 +    }
@@ -473,7 +507,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          &mut self,
          now: Instant,
          remote: SocketAddr,
-@@ -2723,6 +2963,8 @@
+@@ -2723,6 +2975,8 @@
                  }
 
                  trace!("retrying with CID {}", rem_cid);
@@ -482,7 +516,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
                  let client_hello = state.client_hello.take().unwrap();
                  self.retry_src_cid = Some(rem_cid);
                  self.rem_cids.update_initial_cid(rem_cid);
-@@ -2930,6 +3172,7 @@
+@@ -2930,6 +3184,7 @@
          debug_assert_ne!(packet.header.space(), SpaceId::Data);
          let payload_len = packet.payload.len();
          let mut ack_eliciting = false;
@@ -490,7 +524,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          for result in frame::Iter::new(packet.payload.freeze())? {
              let frame = result?;
              let span = match frame {
-@@ -2946,6 +3189,11 @@
+@@ -2946,6 +3201,11 @@
              match frame {
                  Frame::Padding | Frame::Ping => {}
                  Frame::Crypto(frame) => {
@@ -502,18 +536,18 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
                      self.read_crypto(packet.header.space(), &frame, payload_len)?;
                  }
                  Frame::Ack(ack) => {
-@@ -2975,6 +3223,10 @@
+@@ -2975,6 +3235,10 @@
                  .set_immediate_ack_required();
          }
 
 +        // Apply all ACK frames first, even when they follow CRYPTO.
-+        if duplicate_initial {
++        if self.config.fast_handshake_recovery && duplicate_initial {
 +            self.repeat_handshake_crypto();
 +        }
          self.write_crypto();
          Ok(())
      }
-@@ -3608,6 +3860,7 @@
+@@ -3608,6 +3872,7 @@
                  false => break,
              }
          }
@@ -521,7 +555,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          if self.datagrams.send_blocked && sent_datagrams {
              self.events.push_back(Event::DatagramsUnblocked);
              self.datagrams.send_blocked = false;
-@@ -3735,6 +3988,7 @@
+@@ -3735,6 +4000,7 @@
 
      fn close_common(&mut self) {
          trace!("connection closed");
@@ -529,7 +563,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          for &timer in &Timer::VALUES {
              self.timers.stop(timer);
          }
-@@ -4376,6 +4630,7 @@
+@@ -4376,6 +4642,7 @@
      /// Whether the packet contains non-retransmittable frames (like datagrams)
      non_retransmits: bool,
      requires_padding: bool,
@@ -592,7 +626,7 @@ diff --git a/src/packet.rs b/src/packet.rs
 diff --git a/src/tests/mod.rs b/src/tests/mod.rs
 --- a/src/tests/mod.rs
 +++ b/src/tests/mod.rs
-@@ -839,6 +839,467 @@
+@@ -839,6 +839,505 @@
      assert_eq!(pair.server_conn_mut(server_ch).bytes_in_flight(), 0);
      assert!(pair.client_conn_mut(client_ch).using_ecn());
      assert!(pair.server_conn_mut(server_ch).using_ecn());
@@ -792,16 +826,28 @@ diff --git a/src/tests/mod.rs b/src/tests/mod.rs
 +}
 +
 +fn resumed_flight(delay: Option<Duration>) -> (Pair, ConnectionHandle, ConnectionHandle) {
++    resumed_flight_with_options(delay, true, true)
++}
++
++fn resumed_flight_with_options(
++    delay: Option<Duration>,
++    buffer: bool,
++    recovery: bool,
++) -> (Pair, ConnectionHandle, ConnectionHandle) {
 +    let mut transport = TransportConfig::default();
 +    transport
 +        .initial_rtt(Duration::from_millis(15))
-+        .handshake_copy_delay(delay);
++        .handshake_copy_delay(delay)
++        .handshake_buffer(buffer)
++        .fast_handshake_recovery(recovery);
 +    let mut server = server_config();
 +    server.transport_config(Arc::new(transport));
 +    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server);
 +    let mut config = client_config();
 +    let mut ct = TransportConfig::default();
-+    ct.initial_rtt(Duration::from_millis(15));
++    ct.initial_rtt(Duration::from_millis(15))
++        .handshake_buffer(buffer)
++        .fast_handshake_recovery(recovery);
 +    config.transport_config(Arc::new(ct));
 +    let (first, _) = pair.connect_with(config.clone());
 +    let now = pair.time;
@@ -867,6 +913,32 @@ diff --git a/src/tests/mod.rs b/src/tests/mod.rs
 +        pair.drive_server();
 +        assert_eq!(pair.server_conn_mut(server).stats().frame_tx.crypto, before);
 +    }
++}
++
++#[test]
++fn resumed_handshake_options_are_independent() {
++    for (buffer, recovery) in [(false, false), (false, true), (true, false)] {
++        let (mut pair, client, server) = resumed_flight_with_options(None, buffer, recovery);
++        pair.client.inbound.clear();
++        let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
++        pair.server_send(server, stream).write(b"reply").unwrap();
++        pair.time += Duration::from_millis(5);
++        pair.drive_server();
++        assert!(!pair.client.inbound.is_empty());
++        let before = pair.client_conn_mut(client).stats().frame_tx.crypto;
++        pair.drive_client();
++        let conn = pair.client_conn_mut(client);
++        assert_eq!(conn.pending_key_count() > 0, buffer);
++        assert_eq!(conn.stats().frame_tx.crypto > before, recovery);
++    }
++
++    let (mut pair, client, _) =
++        resumed_flight_with_options(Some(Duration::from_millis(10)), false, false);
++    pair.client.inbound.clear();
++    pair.time += Duration::from_millis(10);
++    pair.drive_server();
++    pair.drive_client();
++    assert!(pair.client_conn_mut(client).accepted_0rtt());
 +}
 +
 +#[test]

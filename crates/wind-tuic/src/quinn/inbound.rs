@@ -114,6 +114,16 @@ pub struct TuicInboundOpts {
 	/// validation.
 	#[cfg(wind_quinn_early_auth)]
 	pub early_auth: bool,
+	/// None inherits the Quinn overlay's default.
+	#[cfg(wind_quinn_early_auth)]
+	pub handshake_buffer: Option<bool>,
+	#[cfg(wind_quinn_early_auth)]
+	pub fast_handshake_recovery: Option<bool>,
+	/// None allows the legacy environment override. Explicit false disables it.
+	#[cfg(wind_quinn_early_auth)]
+	pub handshake_copy: Option<bool>,
+	#[cfg(wind_quinn_early_auth)]
+	pub handshake_copy_delay: Duration,
 
 	pub initial_mtu: u16,
 
@@ -176,6 +186,14 @@ impl Default for TuicInboundOpts {
 			zero_rtt: false,
 			#[cfg(wind_quinn_early_auth)]
 			early_auth: false,
+			#[cfg(wind_quinn_early_auth)]
+			handshake_buffer: None,
+			#[cfg(wind_quinn_early_auth)]
+			fast_handshake_recovery: None,
+			#[cfg(wind_quinn_early_auth)]
+			handshake_copy: None,
+			#[cfg(wind_quinn_early_auth)]
+			handshake_copy_delay: Duration::from_millis(10),
 			initial_mtu: 1200,
 			min_mtu: 1200,
 			gso: true,
@@ -289,15 +307,29 @@ impl TuicInbound {
 
 		let mut transport = TransportConfig::default();
 		#[cfg(wind_quinn_early_auth)]
-		if self.opts.early_auth
-			&& self.opts.zero_rtt
-			&& let Some(delay) = std::env::var_os("WIND_TUIC_HANDSHAKE_COPY_MS")
 		{
-			let delay = delay
-				.to_str()
-				.and_then(|s| s.parse::<u16>().ok())
-				.ok_or_else(|| eyre::eyre!("WIND_TUIC_HANDSHAKE_COPY_MS must be an unsigned 16-bit integer"))?;
-			transport.handshake_copy_delay(Some(Duration::from_millis(u64::from(delay))));
+			if let Some(enabled) = self.opts.handshake_buffer {
+				transport.handshake_buffer(enabled);
+			}
+			if let Some(enabled) = self.opts.fast_handshake_recovery {
+				transport.fast_handshake_recovery(enabled);
+			}
+			if self.opts.early_auth && self.opts.zero_rtt {
+				let delay = match self.opts.handshake_copy {
+					Some(true) => Some(self.opts.handshake_copy_delay),
+					Some(false) => None,
+					None => std::env::var_os("WIND_TUIC_HANDSHAKE_COPY_MS")
+						.map(|delay| {
+							let ms = delay
+								.to_str()
+								.and_then(|s| s.parse::<u16>().ok())
+								.ok_or_else(|| eyre::eyre!("WIND_TUIC_HANDSHAKE_COPY_MS must be an unsigned 16-bit integer"))?;
+							Ok::<_, eyre::Report>(Duration::from_millis(u64::from(ms)))
+						})
+						.transpose()?,
+				};
+				transport.handshake_copy_delay(delay);
+			}
 		}
 		transport
 			.max_concurrent_bidi_streams(VarInt::from(self.opts.max_concurrent_bi_streams))
