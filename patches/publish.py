@@ -62,7 +62,7 @@ def release_version(spec, upstream):
     return f"{upstream}-{spec['patch']}"
 
 
-def rewrite_dependencies(manifest, upstream, inherited, versions):
+def rewrite_dependencies(manifest, upstream, inherited, versions, registry):
     """Keep Rust import names and bind each sibling to its exact Wind release."""
     for section in [manifest, *manifest.get("target", {}).values()]:
         section.pop("dev-dependencies", None)
@@ -73,10 +73,15 @@ def rewrite_dependencies(manifest, upstream, inherited, versions):
                 shared = dep.get("workspace")
                 if shared:
                     dep = inherited[alias] = upstream["dependencies"][alias]
+                    if isinstance(dep, str) and alias in registry:
+                        dep = inherited[alias] = {"version": dep}
                     if not isinstance(dep, dict):
                         continue
                 original = dep.get("package", alias)
-                if original in versions:
+                if original in registry:
+                    dep.pop("path", None)
+                    dep.update(package=f"wind-{original}", version=f"={registry[original]}")
+                elif original in versions:
                     dep.update(
                         package=f"wind-{original}",
                         version=f"={versions[original]}",
@@ -119,7 +124,7 @@ def prepare(group, spec, dest):
         for key in ("test", "example", "bench"):
             manifest.pop(key, None)
 
-        rewrite_dependencies(manifest, upstream, inherited, versions)
+        rewrite_dependencies(manifest, upstream, inherited, versions, spec.get("registry", {}))
         for license_file in ("COPYING", "LICENSE-APACHE", "LICENSE-ISC", "LICENSE-MIT"):
             if (dest / license_file).exists():
                 shutil.copyfile(dest / license_file, crate / license_file)
@@ -152,8 +157,6 @@ def main():
         if unknown:
             parser.error(f"unknown package(s): {sorted(unknown)}")
     for group in [args.group] if args.group else specs:
-        if not args.group and args.locked and specs[group].get("unpublished"):
-            continue  # --locked only checks dependencies consumed from crates.io.
         with tempfile.TemporaryDirectory(prefix="wind-") as tmp:
             dest = Path(tmp) / "source"
             dest.mkdir()

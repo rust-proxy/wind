@@ -112,17 +112,12 @@ pub struct TuicInboundOpts {
 	pub zero_rtt: bool,
 	/// Allow replayable TCP/UDP relay before Finished after early token
 	/// validation.
-	#[cfg(wind_quinn_early_auth)]
 	pub early_auth: bool,
-	/// None inherits the Quinn overlay's default.
-	#[cfg(wind_quinn_early_auth)]
+	/// None inherits the Quinn's default.
 	pub handshake_buffer: Option<bool>,
-	#[cfg(wind_quinn_early_auth)]
 	pub fast_handshake_recovery: Option<bool>,
 	/// None allows the legacy environment override. Explicit false disables it.
-	#[cfg(wind_quinn_early_auth)]
 	pub handshake_copy: Option<bool>,
-	#[cfg(wind_quinn_early_auth)]
 	pub handshake_copy_delay: Duration,
 
 	pub initial_mtu: u16,
@@ -184,15 +179,10 @@ impl Default for TuicInboundOpts {
 			max_stream_receive_window: None,
 			max_conn_receive_window: None,
 			zero_rtt: false,
-			#[cfg(wind_quinn_early_auth)]
 			early_auth: false,
-			#[cfg(wind_quinn_early_auth)]
 			handshake_buffer: None,
-			#[cfg(wind_quinn_early_auth)]
 			fast_handshake_recovery: None,
-			#[cfg(wind_quinn_early_auth)]
 			handshake_copy: None,
-			#[cfg(wind_quinn_early_auth)]
 			handshake_copy_delay: Duration::from_millis(10),
 			initial_mtu: 1200,
 			min_mtu: 1200,
@@ -306,7 +296,6 @@ impl TuicInbound {
 		let stream_window = VarInt::from_u64(stream_window).map_err(|_| eyre::eyre!("stream receive window out of range"))?;
 
 		let mut transport = TransportConfig::default();
-		#[cfg(wind_quinn_early_auth)]
 		{
 			if let Some(enabled) = self.opts.handshake_buffer {
 				transport.handshake_buffer(enabled);
@@ -452,7 +441,6 @@ impl<R: Router> AbstractInbound<R> for TuicInbound {
 						users,
 						auth_timeout,
 						zero_rtt,
-						#[cfg(wind_quinn_early_auth)]
 						opts.early_auth,
 						masquerade,
 						cb,
@@ -524,7 +512,7 @@ async fn handle_connection<C: InboundCallback + Clone>(
 	users: Arc<HashMap<Uuid, String>>,
 	auth_timeout: Duration,
 	zero_rtt: bool,
-	#[cfg(wind_quinn_early_auth)] early_auth: bool,
+	early_auth: bool,
 	masquerade: Option<crate::server::MasqueradeConfig>,
 	callback: C,
 	cancel: CancellationToken,
@@ -572,7 +560,6 @@ async fn handle_connection<C: InboundCallback + Clone>(
 	};
 
 	let conn = QuinnConnection::new(conn);
-	#[cfg(wind_quinn_early_auth)]
 	let conn = conn.with_early_exporter(early_auth);
 	crate::server::serve_connection_with_gc(
 		conn,
@@ -602,7 +589,7 @@ mod tests {
 	/// callbacks and never asks this stub to route anything.
 	struct TestRouter;
 
-	#[cfg(all(wind_quinn_early_auth, feature = "client"))]
+	#[cfg(feature = "client")]
 	mod early_auth {
 		include!("early_auth_tests.rs");
 	}

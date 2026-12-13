@@ -104,7 +104,6 @@ impl QuicRecvStream for QuinnRecv {
 pub struct QuinnConnection {
 	conn: quinn::Connection,
 	_endpoint: Option<Arc<Endpoint>>,
-	#[cfg(wind_quinn_early_auth)]
 	early_exporter: bool,
 }
 
@@ -115,13 +114,11 @@ impl QuinnConnection {
 		Self {
 			conn,
 			_endpoint: None,
-			#[cfg(wind_quinn_early_auth)]
 			early_exporter: true,
 		}
 	}
 
 	/// Let a protocol opt out of early tokens while keeping TLS resumption.
-	#[cfg(wind_quinn_early_auth)]
 	pub fn with_early_exporter(mut self, enabled: bool) -> Self {
 		self.early_exporter = enabled;
 		self
@@ -177,7 +174,6 @@ impl QuicConnection for QuinnConnection {
 		self.conn.max_datagram_size()
 	}
 
-	#[cfg(wind_quinn_early_auth)]
 	fn early_keying_material<const N: usize>(&self, label: &[u8], context: &[u8]) -> Result<Option<[u8; N]>, QuicError> {
 		use quinn::crypto::ExportEarlyKeyingMaterialError;
 

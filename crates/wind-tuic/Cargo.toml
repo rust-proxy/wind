@@ -10,7 +10,7 @@ license.workspace = true
 verify = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(wind_quinn_early_auth)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [features]
 default = ["server", "client", "quinn", "quiche", "masquerade"]
@@ -81,7 +81,7 @@ quinn-congestions = { workspace = true, optional = true }
 
 # TLS for quinn
 rustls = { workspace = true, optional = true }
-rustls-platform-verifier = { version = "0.7", default-features = false, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 
 # HTTP/3 masquerade: the transport-agnostic h3 server engine plus a `reqwest`
 # reverse-proxy client to the upstream site (reqwest owns TLS/roots/pooling, so

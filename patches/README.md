@@ -8,16 +8,18 @@ Normal Wind builds use crates.io. Only maintainers rebuilding a fork need Git, [
 | --- | --- | --- |
 | `quiche` | TLS hooks, BBR tuning, musl and 32-bit portability, and the libc version range | Each crate's upstream version followed by `-N` |
 | `vest` | 32-bit support in `vest_lib`. The generator uses the upstream `vest` release. | Upstream version followed by `-N` |
-| `quinn` | The pinned Tipuch/quinn commit already includes BBRv3. | `0.1.0-<short SHA>.N` |
-| `rustls` | Experimental QUIC early exporter. Verify locally with `uv run patches/publish.py rustls`. The early-auth overlay applies this same patch under the original crate name for type compatibility. | `0.23.48-1` (unpublished) |
+| `rustls` | TLS 1.3 early exporter for QUIC | `0.23.48-1` |
+| `verifier` | System certificate verification against `wind-rustls` | `0.7.0-1` |
+| `quinn` | BBRv3, early exporter, idle padding and resumed handshake recovery | `0.1.0-<short SHA>.N` |
 
-## Experimental Quinn early authentication
+## Quinn early authentication
 
-Run `uv run patches/early-auth/prepare.py` from the Wind root and pass
-`--config patches/early-auth.toml` to Cargo. If the patch changed, move the
-stale generated crate named by the script aside before preparing it again.
+These crates are normal registry dependencies. No Cargo path override or
+custom compiler flag is needed. Code that passes a TLS config or certificate
+resolver into Wind's Quinn APIs must use `wind-rustls`. The upstream rustls
+used by HTTP and DNS has distinct types and its own provider state.
 
-In this overlay a server waiting for a fragmented ClientHello can hold up to
+A server waiting for a fragmented ClientHello can hold up to
 four encrypted 0-RTT packets of at most 1,500 bytes each from the original
 peer. The first buffered packet starts a 5 ms timer. As soon as keys are
 available, Quinn processes the packets through its normal decryption and
@@ -43,7 +45,7 @@ both encryption levels have ack-eliciting packets in flight, Quinn splits
 its two PTO probes between Initial and Handshake. See
 [RFC 9002 sections 6.2.3 and 6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.3).
 
-The overlay enables bounded buffering and fast handshake recovery by default.
+Quinn enables bounded buffering and fast handshake recovery by default.
 Set `handshake_buffer` or `fast_handshake_recovery` to false in the Quinn
 transport options to disable either independently. Normal loss recovery
 continues even when both are off.
@@ -70,5 +72,5 @@ From the Wind root, run `uv run patches/publish.py` to check all groups or `uv r
 
 1. Update the full revision and the patches in the group's directory as needed. Keep package renaming in the script. Increment `patch` in the manifest and verify the group locally.
 2. With Cargo credentials configured, run `uv run patches/publish.py quiche --publish` for the Quiche group. To resume a partial release, select the remaining packages with repeated `-p` arguments, for example `-p wind-tokio-quiche`.
-3. For a Quinn upgrade, release [quinn-congestions](https://github.com/rust-proxy/quinn-congestions) separately against the new `wind-quinn` and `wind-quinn-proto` versions.
+3. Release `rustls` before `verifier` and both before `quinn`. Keep the exact registry pins in the patch manifest in sync. For a Quinn upgrade, release [quinn-congestions](https://github.com/rust-proxy/quinn-congestions) separately against the new `wind-quinn` and `wind-quinn-proto` versions.
 4. Update the workspace dependencies in Wind's root `Cargo.toml`, run `cargo test --workspace`, review the lockfile diff and rerun the group check with `--locked`.

@@ -132,11 +132,8 @@ pub struct QuinnTransportOptions {
 	pub pmtu: Option<bool>,
 	/// Pad only the first 1-RTT application datagram after this period of
 	/// silence.
-	#[cfg(wind_quinn_early_auth)]
 	pub idle_padding_threshold: Option<Duration>,
-	#[cfg(wind_quinn_early_auth)]
 	pub handshake_buffer: Option<bool>,
-	#[cfg(wind_quinn_early_auth)]
 	pub fast_handshake_recovery: Option<bool>,
 }
 impl QuinnTransportOptions {
@@ -144,7 +141,6 @@ impl QuinnTransportOptions {
 		if self.initial_mtu.is_some_and(|v| v < 1200) || self.min_mtu.is_some_and(|v| v < 1200) {
 			return Err(eyre::eyre!("QUIC MTU must be at least 1200"));
 		}
-		#[cfg(wind_quinn_early_auth)]
 		{
 			transport.idle_padding_interval(self.idle_padding_threshold);
 			if let Some(enabled) = self.handshake_buffer {
@@ -238,7 +234,6 @@ impl TuicOutbound {
 
 	/// Choose early Authenticate independently of 0-RTT CONNECT. Apply the
 	/// choice even to an initial dial with a pre-warmed TLS configuration.
-	#[cfg(wind_quinn_early_auth)]
 	pub async fn new_with_transport_and_auth(
 		ctx: Arc<AppContext>,
 		opts: TuicOutboundOpts,
@@ -686,10 +681,7 @@ pub(super) async fn authenticate_resuming(
 		info!(target: "tuic_out", "0-RTT resumption accepted locally by Quinn, awaiting peer decision");
 	}
 	let connection = QuinnConnection::new(conn);
-	#[cfg(wind_quinn_early_auth)]
 	let sent_early = resumption.early_auth && send_early_auth(&connection, auth).await?;
-	#[cfg(not(wind_quinn_early_auth))]
-	let sent_early = false;
 	// Never offer payload access without a queued early Authenticate.
 	let _offer = if !resumption.early_auth || sent_early {
 		resumption.offer(&connection)
@@ -697,7 +689,6 @@ pub(super) async fn authenticate_resuming(
 		None
 	};
 	connection.inner().authenticated().await?;
-	#[cfg(wind_quinn_early_auth)]
 	if sent_early && connection.inner().accepted_0rtt() {
 		info!(target: "tuic_out", "0-RTT resumption accepted, sent early Authenticate");
 		return Ok(connection);
@@ -707,7 +698,6 @@ pub(super) async fn authenticate_resuming(
 }
 
 /// Queue Authenticate independently of the optional early CONNECT header.
-#[cfg(wind_quinn_early_auth)]
 async fn send_early_auth(connection: &QuinnConnection, auth: &(Uuid, Arc<[u8]>)) -> Result<bool, Error> {
 	use wind_quic::QuicConnection as _;
 
@@ -1092,17 +1082,13 @@ mod transport_option_tests {
 			min_mtu: Some(1280),
 			gso: Some(false),
 			pmtu: Some(false),
-			#[cfg(wind_quinn_early_auth)]
 			idle_padding_threshold: None,
-			#[cfg(wind_quinn_early_auth)]
 			handshake_buffer: Some(false),
-			#[cfg(wind_quinn_early_auth)]
 			fast_handshake_recovery: Some(true),
 		};
 		let mut transport = quinn::TransportConfig::default();
 		opts.apply(&mut transport).unwrap();
 		let debug = format!("{transport:?}");
-		#[cfg(wind_quinn_early_auth)]
 		{
 			assert!(debug.contains("handshake_buffer: false"), "{debug}");
 			assert!(debug.contains("fast_handshake_recovery: true"), "{debug}");

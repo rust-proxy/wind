@@ -13,14 +13,6 @@ crates = ["vest_lib"]
 patches = ["0001-support-32bit.patch"]
 patch = 1
 
-[quinn]
-repository = "https://github.com/Tipuch/quinn"
-rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
-crates = ["quinn-udp", "quinn-proto", "quinn"]
-patches = []
-patch = 1
-version = "0.1.0"
-
 [rustls]
 repository = "https://github.com/rustls/rustls"
 rev = "caa8b108a545eebbb9e7425a501660f464389a82"
@@ -28,5 +20,20 @@ crates = ["rustls"]
 patches = ["0001-early-exporter.patch"]
 patch-directory = "rustls"
 patch = 1
-# Not in the published dependency graph. Test with publish.py rustls.
-unpublished = true
+
+[verifier]
+repository = "https://github.com/rustls/rustls-platform-verifier"
+rev = "996b1c903491641b17b3c9afb65d1352f6fc6b76"
+crates = ["rustls-platform-verifier"]
+patches = []
+patch = 1
+registry = {rustls = "0.23.48-1"}
+
+[quinn]
+repository = "https://github.com/Tipuch/quinn"
+rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
+crates = ["quinn-udp", "quinn-proto", "quinn"]
+patches = ["0001-early-auth.patch"]
+patch = 2
+registry = {rustls = "0.23.48-1", rustls-platform-verifier = "0.7.0-1"}
+version = "0.1.0"

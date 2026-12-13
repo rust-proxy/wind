@@ -680,7 +680,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 								let Some(prefix) = read_prefix(&mut recv).await else { return };
 								let recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
 								if is_tuic_prefix(prefix) {
-									#[cfg(all(test, wind_quinn_early_auth, feature = "quinn", feature = "client"))]
+									#[cfg(all(test, feature = "quinn", feature = "client"))]
 									if prefix[1] == CommandTag::Connect as u8
 										&& let Some(peer) = conn.conn.peer_addr()
 									{
@@ -836,7 +836,7 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 
 // Observe the two-byte CONNECT prefix before the admission wait in the
 // loopback latency and ordering tests. Never read the address ahead of auth.
-#[cfg(all(test, wind_quinn_early_auth, feature = "quinn", feature = "client"))]
+#[cfg(all(test, feature = "quinn", feature = "client"))]
 pub(crate) static CONNECT_PREFIX: std::sync::LazyLock<tokio::sync::broadcast::Sender<(SocketAddr, std::time::Instant)>> =
 	std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
 
@@ -966,7 +966,6 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 	// A queued early stream may be read after the handshake. Stream arrival
 	// time alone cannot select the exporter. Older clients can also resume
 	// with 0-RTT enabled and send ordinary Authenticate after the handshake.
-	#[cfg(wind_quinn_early_auth)]
 	let early_match = match connection.conn.early_keying_material(uuid.as_bytes(), &password_bytes) {
 		Ok(Some(expected)) => tokens_match(&token, &expected),
 		Ok(None) => false,
@@ -975,8 +974,6 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 			return Err(eyre::eyre!("Invalid authentication"));
 		}
 	};
-	#[cfg(not(wind_quinn_early_auth))]
-	let early_match = false;
 
 	// Only an opted-in Quinn listener can supply a replayable early token.
 	// Never admit an unknown user with the dummy credential. Ordinary and

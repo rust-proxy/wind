@@ -1,7 +1,7 @@
-diff --git a/src/crypto.rs b/src/crypto.rs
+diff --git a/quinn-proto/src/crypto.rs b/quinn-proto/src/crypto.rs
 index 2ac40fc..2fc5d1f 100644
---- a/src/crypto.rs
-+++ b/src/crypto.rs
+--- a/quinn-proto/src/crypto.rs
++++ b/quinn-proto/src/crypto.rs
 @@ -79,6 +79,16 @@ pub trait Session: Send + Sync + 'static {
      /// Verify the integrity of a retry packet
      fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool;
@@ -37,10 +37,10 @@ index 2ac40fc..2fc5d1f 100644
  /// Error returned by [Session::export_keying_material].
  ///
  /// This error occurs if the requested output length is too large.
-diff --git a/src/crypto/rustls.rs b/src/crypto/rustls.rs
+diff --git a/quinn-proto/src/crypto/rustls.rs b/quinn-proto/src/crypto/rustls.rs
 index 84f797e..8357e63 100644
---- a/src/crypto/rustls.rs
-+++ b/src/crypto/rustls.rs
+--- a/quinn-proto/src/crypto/rustls.rs
++++ b/quinn-proto/src/crypto/rustls.rs
 @@ -215,6 +215,22 @@ impl crypto::Session for TlsSession {
          key.open_in_place(nonce, aead::Aad::from(aad), tag).is_ok()
      }
@@ -64,9 +64,9 @@ index 84f797e..8357e63 100644
      fn export_keying_material(
          &self,
          output: &mut [u8],
-diff --git a/src/config/transport.rs b/src/config/transport.rs
---- a/src/config/transport.rs
-+++ b/src/config/transport.rs
+diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transport.rs
+--- a/quinn-proto/src/config/transport.rs
++++ b/quinn-proto/src/config/transport.rs
 @@ -45,6 +45,10 @@
 
      pub(crate) persistent_congestion_threshold: u32,
@@ -147,9 +147,9 @@ diff --git a/src/config/transport.rs b/src/config/transport.rs
              .field("crypto_buffer_size", crypto_buffer_size)
              .field("allow_spin", allow_spin)
              .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
-diff --git a/src/connection/sent_packets.rs b/src/connection/sent_packets.rs
---- a/src/connection/sent_packets.rs
-+++ b/src/connection/sent_packets.rs
+diff --git a/quinn-proto/src/connection/sent_packets.rs b/quinn-proto/src/connection/sent_packets.rs
+--- a/quinn-proto/src/connection/sent_packets.rs
++++ b/quinn-proto/src/connection/sent_packets.rs
 @@ -53,6 +53,10 @@
          range: impl RangeBounds<u64>,
      ) -> impl Iterator<Item = (u64, &SentPacket)> + '_ {
@@ -161,9 +161,9 @@ diff --git a/src/connection/sent_packets.rs b/src/connection/sent_packets.rs
      }
 
      /// Mutably iterate present entries in increasing packet-number order.
-diff --git a/src/connection/mod.rs b/src/connection/mod.rs
---- a/src/connection/mod.rs
-+++ b/src/connection/mod.rs
+diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.rs
+--- a/quinn-proto/src/connection/mod.rs
++++ b/quinn-proto/src/connection/mod.rs
 @@ -157,6 +157,13 @@
      zero_rtt_enabled: bool,
      /// Set if 0-RTT is supported, then cleared when no longer needed.
@@ -571,9 +571,9 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
  }
 
  impl SentFrames {
-diff --git a/src/connection/timer.rs b/src/connection/timer.rs
---- a/src/connection/timer.rs
-+++ b/src/connection/timer.rs
+diff --git a/quinn-proto/src/connection/timer.rs b/quinn-proto/src/connection/timer.rs
+--- a/quinn-proto/src/connection/timer.rs
++++ b/quinn-proto/src/connection/timer.rs
 @@ -20,10 +20,14 @@
      PushNewCid = 7,
      /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
@@ -607,9 +607,9 @@ diff --git a/src/connection/timer.rs b/src/connection/timer.rs
  }
 
  impl TimerTable {
-diff --git a/src/packet.rs b/src/packet.rs
---- a/src/packet.rs
-+++ b/src/packet.rs
+diff --git a/quinn-proto/src/packet.rs b/quinn-proto/src/packet.rs
+--- a/quinn-proto/src/packet.rs
++++ b/quinn-proto/src/packet.rs
 @@ -60,6 +60,12 @@
      /// The underlying partially-decoded packet data
      pub(crate) fn data(&self) -> &[u8] {
@@ -623,9 +623,9 @@ diff --git a/src/packet.rs b/src/packet.rs
      }
 
      pub(crate) fn initial_header(&self) -> Option<&ProtectedInitialHeader> {
-diff --git a/src/tests/mod.rs b/src/tests/mod.rs
---- a/src/tests/mod.rs
-+++ b/src/tests/mod.rs
+diff --git a/quinn-proto/src/tests/mod.rs b/quinn-proto/src/tests/mod.rs
+--- a/quinn-proto/src/tests/mod.rs
++++ b/quinn-proto/src/tests/mod.rs
 @@ -839,6 +839,505 @@
      assert_eq!(pair.server_conn_mut(server_ch).bytes_in_flight(), 0);
      assert!(pair.client_conn_mut(client_ch).using_ecn());
@@ -1132,3 +1132,43 @@ diff --git a/src/tests/mod.rs b/src/tests/mod.rs
  }
 
  #[test]
+diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
+index 628ef3e..0ade3c3 100644
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -755,6 +755,35 @@ impl Connection {
+             .force_key_update()
+     }
+
++    /// Whether the server accepted this client's early data.
++    ///
++    /// Only meaningful on outgoing connections after [`Self::authenticated`] succeeds.
++    pub fn accepted_0rtt(&self) -> bool {
++        self.0.state.lock("accepted_0rtt").inner.accepted_0rtt()
++    }
++
++    /// Derive keying material for 0-RTT data (RFC 8446, section 7.5).
++    ///
++    /// Available to the client when offering 0-RTT and to the server on acceptance.
++    /// On the server, wait for the full ClientHello (e.g. via [`Connecting::handshake_data`])
++    /// before calling this method, as the initial packet may contain only a fragment.
++    /// A successful client export does not guarantee acceptance. Discard the result
++    /// on rejection. These values are replayable and do not authenticate the peer.
++    /// Use [`Self::export_keying_material`] for ordinary post-handshake exports.
++    pub fn export_early_keying_material(
++        &self,
++        output: &mut [u8],
++        label: &[u8],
++        context: &[u8],
++    ) -> Result<(), proto::crypto::ExportEarlyKeyingMaterialError> {
++        self.0
++            .state
++            .lock("export_early_keying_material")
++            .inner
++            .crypto_session()
++            .export_early_keying_material(output, label, context)
++    }
++
+     /// Derive keying material from this connection's TLS session secrets.
+     ///
+     /// When both peers call this method with the same `label` and `context`

@@ -3767,9 +3767,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-congestions"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "912628c5a97b965e634a4dab600d8b94601224f67bb9c459555f7297ab5cb0a1"
+checksum = "0e4e9a7bf79e4513354403bd9e112dd4c706d93505ed10289de4e5381005080b"
 dependencies = [
  "rand 0.10.4",
  "rand_pcg",
@@ -4255,13 +4255,19 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-native-certs",
- "rustls-platform-verifier-android",
+ "rustls-platform-verifier-android 0.2.0",
  "rustls-webpki",
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "rustls-platform-verifier-android"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-platform-verifier-android"
@@ -5862,7 +5868,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "wind"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -5888,7 +5894,7 @@ dependencies = [
 
 [[package]]
 name = "wind-acl"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "eyre",
  "geosite-rs",
@@ -5908,7 +5914,7 @@ dependencies = [
 
 [[package]]
 name = "wind-acme"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aster_acme",
  "aster_acme_cli_storage",
@@ -5921,7 +5927,6 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustix 1.1.6",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5932,12 +5937,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "wind-rustls",
  "x509-parser",
 ]
 
 [[package]]
 name = "wind-base"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5953,7 +5959,7 @@ dependencies = [
 
 [[package]]
 name = "wind-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5963,7 +5969,6 @@ dependencies = [
  "pin-project-lite",
  "portable-atomic",
  "rand 0.10.4",
- "rustls",
  "serde",
  "serde_json",
  "socket2",
@@ -5976,6 +5981,7 @@ dependencies = [
  "wind-quinn",
  "wind-quinn-udp",
  "wind-rule",
+ "wind-rustls",
  "wind-sniff",
 ]
 
@@ -5994,7 +6000,7 @@ dependencies = [
 
 [[package]]
 name = "wind-dns"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "educe",
  "eyre",
@@ -6008,7 +6014,7 @@ dependencies = [
 
 [[package]]
 name = "wind-geodata"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "codspeed-criterion-compat",
  "geosite-rs",
@@ -6022,7 +6028,7 @@ dependencies = [
 
 [[package]]
 name = "wind-hysteria2"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6041,7 +6047,7 @@ dependencies = [
 
 [[package]]
 name = "wind-naive"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bollard",
@@ -6068,7 +6074,7 @@ dependencies = [
 
 [[package]]
 name = "wind-quic"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -6083,9 +6089,7 @@ dependencies = [
  "portable-atomic",
  "quinn-congestions",
  "rcgen",
- "rustls",
  "rustls-pemfile",
- "rustls-platform-verifier",
  "serde",
  "tempfile",
  "test-log",
@@ -6095,6 +6099,8 @@ dependencies = [
  "tracing",
  "wind-core",
  "wind-quinn",
+ "wind-rustls",
+ "wind-rustls-platform-verifier",
  "wind-tokio-quiche",
 ]
 
@@ -6127,15 +6133,14 @@ dependencies = [
 
 [[package]]
 name = "wind-quinn"
-version = "0.1.0-0ebaf7e.1"
+version = "0.1.0-0ebaf7e.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "449f9dee081976459b2e4daddaf404614829abd62f5297b9b4bb1263876338cd"
+checksum = "49af983ce78ba588be065bb411b7759586df15f1fb420795d49298b877c20d13"
 dependencies = [
  "bytes",
  "cfg_aliases",
  "pin-project-lite",
  "rustc-hash",
- "rustls",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -6143,13 +6148,14 @@ dependencies = [
  "web-time",
  "wind-quinn-proto",
  "wind-quinn-udp",
+ "wind-rustls",
 ]
 
 [[package]]
 name = "wind-quinn-proto"
-version = "0.1.0-0ebaf7e.1"
+version = "0.1.0-0ebaf7e.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fd0770e5d9559d01c811b99188d76761c2af518a685b46b02e3d7f400f7c041"
+checksum = "5a71aaa3e47e3dc206889188a1e4f9f62f360ff364af4f5e3a5a8032a3b342f4"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -6158,20 +6164,20 @@ dependencies = [
  "rand 0.10.4",
  "rand_pcg",
  "rustc-hash",
- "rustls",
  "rustls-pki-types",
  "slab",
  "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "web-time",
+ "wind-rustls",
 ]
 
 [[package]]
 name = "wind-quinn-udp"
-version = "0.1.0-0ebaf7e.1"
+version = "0.1.0-0ebaf7e.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b956d5bf999db22295d191e6ad6ff56f722c3e28e958854eed2d47acb802a08"
+checksum = "0006af2391f99a4620c15cc475aad29d95d1c23b745a36abf07a669f3bbaae54"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -6182,15 +6188,51 @@ dependencies = [
 
 [[package]]
 name = "wind-rule"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ipnet",
  "regex",
 ]
 
 [[package]]
+name = "wind-rustls"
+version = "0.23.48-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "688d1f4dbfa30ac66a265bc6295410cd89e6c013aa747207c342561aa9bf38d1"
+dependencies = [
+ "aws-lc-rs",
+ "log",
+ "once_cell",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "wind-rustls-platform-verifier"
+version = "0.7.0-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7ff984f1f6d924dff68295934fccca9549f1cca668a805d2ea2b2c71a019966"
+dependencies = [
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "jni",
+ "log",
+ "once_cell",
+ "rustls-native-certs",
+ "rustls-platform-verifier-android 0.1.1",
+ "rustls-webpki",
+ "security-framework",
+ "security-framework-sys",
+ "webpki-root-certs",
+ "wind-rustls",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "wind-sniff"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "eyre",
@@ -6206,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "wind-socks"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6229,7 +6271,7 @@ dependencies = [
 
 [[package]]
 name = "wind-test"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -6238,13 +6280,13 @@ dependencies = [
  "ctor",
  "eyre",
  "rcgen",
- "rustls",
  "tokio",
  "tracing",
  "tracing-test",
  "uuid",
  "wind-acl",
  "wind-core",
+ "wind-rustls",
  "wind-socks",
  "wind-tuic",
 ]
@@ -6288,7 +6330,7 @@ dependencies = [
 
 [[package]]
 name = "wind-tuic"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6302,8 +6344,6 @@ dependencies = [
  "quinn-congestions",
  "rcgen",
  "reqwest",
- "rustls",
- "rustls-platform-verifier",
  "serde",
  "socket2",
  "tempfile",
@@ -6319,6 +6359,8 @@ dependencies = [
  "wind-core",
  "wind-quic",
  "wind-quinn",
+ "wind-rustls",
+ "wind-rustls-platform-verifier",
  "wind-vest_lib",
 ]
 
