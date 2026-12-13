@@ -152,6 +152,8 @@ fn client_crypto(tls: &TlsProvider) -> Arc<rustls::ClientConfig> {
 
 #[tokio::test]
 async fn idle_padding_once_per_quiet_period() {
+	const QUIET: Duration = Duration::from_millis(400);
+	const PAYLOAD: &[u8] = &[0x42; 256];
 	timeout(Duration::from_secs(10), async {
 		ensure_crypto_provider();
 		let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -172,7 +174,7 @@ async fn idle_padding_once_per_quiet_period() {
 		let mut nat = mapping(server.local_addr().unwrap(), tx);
 		let opts = options(nat.front, Uuid::new_v4(), crypto);
 		let transport = crate::quinn::outbound::QuinnTransportOptions {
-			idle_padding_threshold: Some(Duration::from_millis(400)),
+			idle_padding_threshold: Some(QUIET),
 			pmtu: Some(false),
 			..Default::default()
 		};
@@ -184,14 +186,31 @@ async fn idle_padding_once_per_quiet_period() {
 		peer.accept_uni().await.unwrap().read_to_end(50).await.unwrap();
 		let conn = client.connection.load_full();
 		conn.inner().handshake_confirmed().await.unwrap();
-		for (delay, padded) in [(900, true), (0, false), (800, true)] {
-			tokio::time::sleep(Duration::from_millis(delay)).await;
+		for padded in [true, false, true] {
+			if padded {
+				// Handshake confirmation can precede the last ACK or session ticket.
+				// An authenticated packet restarts Quinn's idle padding timer.
+				loop {
+					let before = conn.inner().stats().udp_rx.datagrams;
+					tokio::time::sleep(QUIET + Duration::from_millis(50)).await;
+					if conn.inner().stats().udp_rx.datagrams == before {
+						break;
+					}
+				}
+			}
 			while nat.packets.try_recv().is_ok() {}
-			conn.inner().send_datagram(bytes::Bytes::from_static(b"test")).unwrap();
-			assert_eq!(&peer.read_datagram().await.unwrap()[..], b"test");
-			let (_, up, size) = nat.packets.try_recv().unwrap();
-			assert!(up);
-			assert_eq!(size == 1200, padded);
+			conn.inner().send_datagram(bytes::Bytes::from_static(PAYLOAD)).unwrap();
+			assert_eq!(&peer.read_datagram().await.unwrap()[..], PAYLOAD);
+			// The proxy records the datagram before forwarding it. Ignore smaller
+			// ACK-only packets that may have raced the application write.
+			let (_, _, size) = std::iter::from_fn(|| nat.packets.try_recv().ok())
+				.find(|&(_, up, size)| up && size >= PAYLOAD.len())
+				.expect("missing client datagram");
+			if padded {
+				assert_eq!(size, 1200);
+			} else {
+				assert!(size < 1200, "unexpected repeated padding: {size} bytes");
+			}
 		}
 		ctx.token.cancel();
 		ctx.tasks.close();
