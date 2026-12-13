@@ -1,0 +1,66 @@
+diff --git a/src/crypto.rs b/src/crypto.rs
+index 2ac40fc..2fc5d1f 100644
+--- a/src/crypto.rs
++++ b/src/crypto.rs
+@@ -79,6 +79,16 @@ pub trait Session: Send + Sync + 'static {
+     /// Verify the integrity of a retry packet
+     fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool;
+
++    /// Derive replayable keying material for 0-RTT. Never falls back to the ordinary exporter.
++    fn export_early_keying_material(
++        &self,
++        _output: &mut [u8],
++        _label: &[u8],
++        _context: &[u8],
++    ) -> Result<(), ExportEarlyKeyingMaterialError> {
++        Err(ExportEarlyKeyingMaterialError::Unavailable)
++    }
++
+     /// Fill `output` with `output.len()` bytes of keying material derived
+     /// from the [Session]'s secrets, using `label` and `context` for domain
+     /// separation.
+@@ -181,6 +191,17 @@ pub trait HmacKey: Send + Sync {
+     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError>;
+ }
+
++/// Error returned by [Session::export_early_keying_material].
++#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
++pub enum ExportEarlyKeyingMaterialError {
++    /// No 0-RTT keys are available or the crypto backend lacks early export support.
++    #[error("early exporter unavailable")]
++    Unavailable,
++    /// The backend rejected the exporter parameters.
++    #[error("early keying material derivation failed")]
++    DerivationFailed,
++}
++
+ /// Error returned by [Session::export_keying_material].
+ ///
+ /// This error occurs if the requested output length is too large.
+diff --git a/src/crypto/rustls.rs b/src/crypto/rustls.rs
+index 84f797e..8357e63 100644
+--- a/src/crypto/rustls.rs
++++ b/src/crypto/rustls.rs
+@@ -215,6 +215,22 @@ impl crypto::Session for TlsSession {
+         key.open_in_place(nonce, aead::Aad::from(aad), tag).is_ok()
+     }
+
++    fn export_early_keying_material(
++        &self,
++        output: &mut [u8],
++        label: &[u8],
++        context: &[u8],
++    ) -> Result<(), crypto::ExportEarlyKeyingMaterialError> {
++        use crypto::ExportEarlyKeyingMaterialError as ExportError;
++
++        self.inner
++            .early_exporter()
++            .ok_or(ExportError::Unavailable)?
++            .derive(label, Some(context), output)
++            .map_err(|_| ExportError::DerivationFailed)?;
++        Ok(())
++    }
++
+     fn export_keying_material(
+         &self,
+         output: &mut [u8],

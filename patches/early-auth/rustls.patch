@@ -1,0 +1,209 @@
+diff --git a/src/client/hs.rs b/src/client/hs.rs
+index 5e90b6a..96f310a 100644
+--- a/src/client/hs.rs
++++ b/src/client/hs.rs
+@@ -1018,6 +1018,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
+         // Early data is not allowed after HelloRetryrequest
+         if cx.data.early_data.is_enabled() {
+             cx.data.early_data.rejected();
++            cx.common.quic.early_exporter = None;
+         }
+
+         let key_share = match hrr.key_share {
+diff --git a/src/client/tls13.rs b/src/client/tls13.rs
+index 0fd9cec..b7317b9 100644
+--- a/src/client/tls13.rs
++++ b/src/client/tls13.rs
+@@ -162,6 +162,7 @@ pub(super) fn handle_server_hello(
+             debug!("Not resuming");
+             // Discard the early data key schedule.
+             cx.data.early_data.rejected();
++            cx.common.quic.early_exporter = None;
+             cx.common.early_traffic = false;
+             resuming_session.take();
+             KeySchedulePreHandshake::new(suite)
+@@ -559,6 +560,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
+                         Some(()) => cx.data.early_data.accepted(),
+                         None => {
+                             cx.data.early_data.rejected();
++                            cx.common.quic.early_exporter = None;
+                             cx.common.early_traffic = false;
+                         }
+                     }
+diff --git a/src/quic.rs b/src/quic.rs
+index efa7a8d..9b8ada6 100644
+--- a/src/quic.rs
++++ b/src/quic.rs
+@@ -11,6 +11,7 @@ use crate::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock};
+ use crate::enums::AlertDescription;
+ use crate::error::Error;
+ use crate::tls13::Tls13CipherSuite;
++pub use crate::tls13::key_schedule::EarlyExporter;
+ use crate::tls13::key_schedule::{
+     hkdf_expand_label, hkdf_expand_label_aead_key, hkdf_expand_label_block,
+ };
+@@ -59,6 +60,14 @@ mod connection {
+             }
+         }
+
++        /// Borrow the early exporter. See [`ConnectionCommon::early_exporter`].
++        pub fn early_exporter(&self) -> Option<&super::EarlyExporter> {
++            match self {
++                Self::Client(conn) => conn.early_exporter(),
++                Self::Server(conn) => conn.early_exporter(),
++            }
++        }
++
+         /// Compute the keys for encrypting/decrypting 0-RTT packets, if available
+         pub fn zero_rtt_keys(&self) -> Option<DirectionalKeys> {
+             match self {
+@@ -369,6 +378,20 @@ mod connection {
+                 .map(|v| v.as_ref())
+         }
+
++        /// Borrow the early exporter for a 0-RTT attempt.
++        ///
++        /// Available to the client when offering early data and to the server
++        /// only on acceptance. A client may still learn that 0-RTT was rejected,
++        /// at which point this returns `None`. Outputs are replayable.
++        pub fn early_exporter(&self) -> Option<&super::EarlyExporter> {
++            self.core.state.as_ref().ok()?;
++            self.core
++                .common_state
++                .quic
++                .early_exporter
++                .as_deref()
++        }
++
+         /// Compute the keys for encrypting/decrypting 0-RTT packets, if available
+         pub fn zero_rtt_keys(&self) -> Option<DirectionalKeys> {
+             let suite = self
+@@ -500,6 +523,7 @@ pub(crate) struct Quic {
+     pub(crate) alert: Option<AlertDescription>,
+     pub(crate) hs_queue: VecDeque<(bool, Vec<u8>)>,
+     pub(crate) early_secret: Option<OkmBlock>,
++    pub(crate) early_exporter: Option<Box<EarlyExporter>>,
+     pub(crate) hs_secrets: Option<Secrets>,
+     pub(crate) traffic_secrets: Option<Secrets>,
+     /// Whether keys derived from traffic_secrets have been passed to the QUIC implementation
+diff --git a/src/server/tls13.rs b/src/server/tls13.rs
+index 2677998..0d52efc 100644
+--- a/src/server/tls13.rs
++++ b/src/server/tls13.rs
+@@ -703,6 +703,7 @@ mod client_hello {
+             if cx.common.is_quic() {
+                 // Clobber value set in tls13::emit_server_hello
+                 cx.common.quic.early_secret = None;
++                cx.common.quic.early_exporter = None;
+             }
+
+             rejected_or_disabled
+diff --git a/src/tls13/key_schedule.rs b/src/tls13/key_schedule.rs
+index 7914ae2..9734c68 100644
+--- a/src/tls13/key_schedule.rs
++++ b/src/tls13/key_schedule.rs
+@@ -73,6 +73,12 @@ impl KeyScheduleEarly {
+             // If 0-RTT should be rejected, this will be clobbered by ExtensionProcessing
+             // before the application can see.
+             common.quic.early_secret = Some(client_early_traffic_secret);
++            common.quic.early_exporter = Some(Box::new(EarlyExporter {
++                suite: self.ks.inner,
++                secret: self
++                    .ks
++                    .derive(SecretKind::EarlyExporterMasterSecret, hs_hash.as_ref()),
++            }));
+         }
+     }
+
+@@ -743,6 +749,33 @@ impl Deref for KeySchedule {
+     }
+ }
+
++/// TLS 1.3 early exporter for a QUIC connection offering or accepting 0-RTT.
++///
++/// Outputs can be replayed. They do not establish handshake completion or
++/// peer authentication. See RFC 8446 sections 7.5 and E.5.1.
++pub struct EarlyExporter {
++    suite: KeyScheduleSuite,
++    secret: OkmBlock,
++}
++
++impl EarlyExporter {
++    /// Derive early keying material using an application-defined label and context.
++    /// The label must fit in the TLS HKDF label after the six-byte prefix.
++    pub fn derive<T: AsMut<[u8]>>(
++        &self,
++        label: &[u8],
++        context: Option<&[u8]>,
++        mut output: T,
++    ) -> Result<T, Error> {
++        if output.as_mut().is_empty() || label.len() > 249 {
++            return Err(Error::General("invalid early exporter length".into()));
++        }
++        self.suite
++            .export_keying_material(&self.secret, output.as_mut(), label, context)?;
++        Ok(output)
++    }
++}
++
+ /// This is a component part of `KeySchedule`, and groups operations
+ /// that do not depend on the root key schedule secret.
+ #[derive(Clone, Copy)]
+@@ -991,6 +1024,7 @@ where
+ enum SecretKind {
+     ResumptionPskBinderKey,
+     ClientEarlyTrafficSecret,
++    EarlyExporterMasterSecret,
+     ClientHandshakeTrafficSecret,
+     ServerHandshakeTrafficSecret,
+     ClientApplicationTrafficSecret,
+@@ -1008,6 +1042,7 @@ impl SecretKind {
+         match self {
+             ResumptionPskBinderKey => b"res binder",
+             ClientEarlyTrafficSecret => b"c e traffic",
++            EarlyExporterMasterSecret => b"e exp master",
+             ClientHandshakeTrafficSecret => b"c hs traffic",
+             ServerHandshakeTrafficSecret => b"s hs traffic",
+             ClientApplicationTrafficSecret => b"c ap traffic",
+@@ -1089,6 +1124,41 @@ mod tests {
+         );
+     }
+
++    #[test]
++    fn quic_early_exporter_rfc8448() {
++        use crate::common_state::{CommonState, Protocol, Side};
++        use crate::crypto::hash;
++
++        // RFC 8448 section 4: resumption PSK, ClientHello hash and early exporter master.
++        let psk = hex::decode("4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3")
++            .unwrap();
++        let hash = hex::decode("08ad0fa05d7c7233b1775ba2ff9f4c5b8b59276b7f227f13a976245f5d960913")
++            .unwrap();
++        let mut common = CommonState::new(Side::Client);
++        common.protocol = Protocol::Quic;
++        let ks = super::KeyScheduleEarly::new(TLS13_AES_128_GCM_SHA256_INTERNAL, &psk);
++        ks.client_early_traffic_secret(
++            &hash::Output::new(&hash),
++            &crate::NoKeyLog,
++            &[0; 32],
++            &mut common,
++        );
++        let exporter = common.quic.early_exporter.unwrap();
++        assert_eq!(
++            hex::encode(exporter.secret.as_ref()),
++            "b2026866610937d7423e5be90862ccf24c0e6091186d34f812089ff5be2ef7df"
++        );
++
++        // Independent RFC 8446 section 7.5 calculation using Python hashlib and hmac.
++        let out = exporter
++            .derive(b"test", Some(b"context"), [0u8; 32])
++            .unwrap();
++        assert_eq!(
++            hex::encode(out),
++            "6e59ef77a45278d284e06cb40b7d493e85f52de08ae2f951176e5fa3bb21b49c"
++        );
++    }
++
+     #[test]
+     fn test_vectors() {
+         /* These test vectors generated with OpenSSL. */

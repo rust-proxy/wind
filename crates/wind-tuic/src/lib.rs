@@ -7,6 +7,15 @@
 //! [`wind_quic::QuicConnection`] (see [`server`] and [`client`]); the backend
 //! modules are thin connection providers selected by the `quinn` and `quiche`
 //! features.
+//!
+//! For the local Quinn early-auth experiment, run
+//! `uv run patches/early-auth/prepare.py` and pass
+//! `--config patches/early-auth.toml` to Cargo on both peers. Enable
+//! `zero_rtt_handshake` on the client and `zero_rtt` on the server.
+//! Only Authenticate is sent early. The server waits for TLS Finished
+//! before admitting a user. QUIC rejection triggers ordinary authentication.
+//! A legacy server that accepts 0-RTT but only knows the ordinary exporter
+//! cannot verify early tokens.
 
 #[cfg(not(verus_only))]
 pub mod proto;

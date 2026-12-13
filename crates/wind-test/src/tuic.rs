@@ -1238,12 +1238,9 @@ mod tests {
 		ctx2.token.cancel();
 	}
 
-	/// 0-RTT resumption: once a session ticket is cached, a forced reconnect
-	/// with `zero_rtt_handshake` enabled must take the `into_0rtt()` path and
-	/// still authenticate and relay. rustls only exposes the TUIC exporter
-	/// after the handshake, so the auth command itself stays 1-RTT; the
-	/// `0-RTT resumption accepted` log proves the resumption path actually ran
-	/// (the flag is otherwise dead, which is the regression this guards).
+	/// A forced reconnect with a cached ticket must resume, authenticate
+	/// and relay traffic. The separate wind-tuic early-auth test holds back
+	/// server packets to check when Authenticate is transmitted.
 	#[tracing_test::traced_test]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn test_client_reconnect_uses_zero_rtt_resumption() {

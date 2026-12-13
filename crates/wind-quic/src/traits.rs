@@ -77,6 +77,14 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 	/// if datagrams are not available.
 	fn max_datagram_size(&self) -> Option<usize>;
 
+	/// Derive replayable TLS 1.3 early material, if available. A successful
+	/// export does not prove peer authentication or client-side 0-RTT
+	/// acceptance.
+	#[cfg(wind_quinn_early_auth)]
+	fn early_keying_material<const N: usize>(&self, _label: &[u8], _context: &[u8]) -> Result<Option<[u8; N]>, QuicError> {
+		Ok(None)
+	}
+
 	/// Export keying material (RFC 5705) into `out`.
 	///
 	/// Async to accommodate the quiche backend, where the export is routed

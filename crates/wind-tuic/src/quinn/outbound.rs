@@ -77,6 +77,9 @@ pub struct TuicOutboundOpts {
 	pub peer_resolver: Option<PeerResolver>,
 	pub sni: String,
 	pub auth: (Uuid, Arc<[u8]>),
+	/// Attempt session resumption. With `patches/early-auth.toml`, sends
+	/// Authenticate using the early exporter. Only enable this combination with
+	/// a compatible server.
 	pub zero_rtt_handshake: bool,
 	pub heartbeat: Duration,
 	pub gc_interval: Duration,
@@ -451,7 +454,7 @@ fn peer_family_differs(local: SocketAddr, peer: SocketAddr) -> bool {
 
 /// Open a fresh QUIC connection on `endpoint` and complete the TUIC auth
 /// handshake. Shared by initial connect ([`TuicOutbound::new`]) and reconnect.
-async fn connect_and_auth(
+pub(super) async fn connect_and_auth(
 	endpoint: &quinn::Endpoint,
 	peer_addr: SocketAddr,
 	sni: &str,
@@ -462,32 +465,66 @@ async fn connect_and_auth(
 		.connect(peer_addr, sni)
 		.map_err(|e| eyre::eyre!("Failed to connect to {} ({}): {}", peer_addr, sni, e))?;
 
-	// A resumed session lets quinn send 0-RTT early data. The TUIC auth token
-	// is derived from the TLS keying-material exporter, which rustls only
-	// exposes once the handshake completes, so the auth command itself cannot
-	// be early data: take the 0-RTT connection handle, wait for the handshake,
-	// then authenticate over 1-RTT. A server that rejects 0-RTT still completes
-	// the handshake, so the fallback is transparent.
-	let raw = if zero_rtt {
+	let connecting = if zero_rtt {
 		match connecting.into_0rtt() {
-			Ok(conn) => {
-				conn.authenticated().await?;
-				info!(target: "tuic_out", "0-RTT resumption accepted");
-				conn
-			}
-			// No cached session ticket (e.g. the very first connection) — fall
-			// back to a full 1-RTT handshake.
-			Err(connecting) => connecting.await?,
+			Ok(conn) => return authenticate_resuming(conn, auth).await,
+			Err(connecting) => connecting,
 		}
 	} else {
-		connecting.await?
+		connecting
 	};
-
-	// Wrap in the backend-agnostic handle so the shared client/proto code
-	// (auth, heartbeat, TCP/UDP relay) drives it.
-	let connection = QuinnConnection::new(raw);
+	let connection = QuinnConnection::new(connecting.await?);
 	connection.send_auth(&auth.0, &auth.1).await?;
 	Ok(connection)
+}
+
+pub(super) async fn authenticate_resuming(conn: quinn::Connection, auth: &(Uuid, Arc<[u8]>)) -> Result<QuinnConnection, Error> {
+	let connection = QuinnConnection::new(conn);
+	#[cfg(wind_quinn_early_auth)]
+	let sent_early = send_early_auth(&connection, auth).await?;
+	connection.inner().authenticated().await?;
+	#[cfg(wind_quinn_early_auth)]
+	if sent_early && connection.inner().accepted_0rtt() {
+		info!(target: "tuic_out", "0-RTT resumption accepted, sent early Authenticate");
+		return Ok(connection);
+	}
+	#[cfg(not(wind_quinn_early_auth))]
+	info!(target: "tuic_out", "0-RTT resumption accepted");
+	connection.send_auth(&auth.0, &auth.1).await?;
+	Ok(connection)
+}
+
+/// Queue only Authenticate before the handshake. Do not publish the connection
+/// or send relay traffic until QUIC reports whether early data was accepted.
+#[cfg(wind_quinn_early_auth)]
+async fn send_early_auth(connection: &QuinnConnection, auth: &(Uuid, Arc<[u8]>)) -> Result<bool, Error> {
+	use wind_quic::QuicConnection as _;
+
+	// Opening a stream can wait for credit. Derive the token afterwards so a
+	// rejection while waiting cannot put a stale early token on a 1-RTT stream.
+	let conn = connection.inner();
+	let mut send = conn.open_uni().await?;
+	let Some(token) = connection.early_keying_material(auth.0.as_bytes(), &auth.1)? else {
+		return Ok(false);
+	};
+	let mut scratch = [0; 50];
+	let frame = crate::proto::encode_auth(&auth.0, &token, &mut scratch)?;
+	match send.write_all(frame).await {
+		Ok(()) => {
+			// A rejection can also race FIN. Only ignore that error on
+			// confirmed rejection.
+			if let Err(err) = send.finish() {
+				conn.authenticated().await?;
+				if conn.accepted_0rtt() {
+					return Err(err.into());
+				}
+				return Ok(false);
+			}
+			Ok(true)
+		}
+		Err(quinn::WriteError::ZeroRttRejected) => Ok(false),
+		Err(e) => Err(e.into()),
+	}
 }
 
 /// Reject a [`ReconnectConfig`] whose backoff could never grow.

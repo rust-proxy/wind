@@ -96,6 +96,16 @@ pub async fn open_connect_stream<C: QuicConnection>(conn: &C, addr: &TargetAddr)
 	Ok((send, recv))
 }
 
+pub(crate) fn encode_auth<'a>(uuid: &uuid::Uuid, token: &[u8; 32], scratch: &'a mut [u8; 50]) -> Result<&'a [u8]> {
+	encode(
+		FrameBody::Auth(wire::Auth {
+			uuid: uuid.as_bytes(),
+			token,
+		}),
+		scratch,
+	)
+}
+
 pub trait ClientProtoExt: QuicConnection {
 	fn send_auth(&self, uuid: &uuid::Uuid, secret: &[u8]) -> impl Future<Output = Result<()>> + Send;
 	fn send_heartbeat(&self) -> impl Future<Output = Result<()>> + Send;
@@ -117,13 +127,7 @@ impl<C: QuicConnection> ClientProtoExt for C {
 			.await
 			.map_err(|e| eyre!("export_keying_material failed: {e}"))?;
 		let mut scratch = [0; 50];
-		let prefix = encode(
-			FrameBody::Auth(wire::Auth {
-				uuid: uuid.as_bytes(),
-				token: &token,
-			}),
-			&mut scratch,
-		)?;
+		let prefix = encode_auth(uuid, &token, &mut scratch)?;
 		send_uni(self, prefix, &[]).await
 	}
 

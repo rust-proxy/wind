@@ -10,7 +10,7 @@ license.workspace = true
 verify = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(wind_quinn_early_auth)'] }
 
 [features]
 default = ["server", "client", "quinn", "quiche", "masquerade"]

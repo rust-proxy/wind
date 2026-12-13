@@ -151,6 +151,18 @@ impl QuicConnection for QuinnConnection {
 		self.conn.max_datagram_size()
 	}
 
+	#[cfg(wind_quinn_early_auth)]
+	fn early_keying_material<const N: usize>(&self, label: &[u8], context: &[u8]) -> Result<Option<[u8; N]>, QuicError> {
+		use quinn::crypto::ExportEarlyKeyingMaterialError;
+
+		let mut out = [0; N];
+		match self.conn.export_early_keying_material(&mut out, label, context) {
+			Ok(()) => Ok(Some(out)),
+			Err(ExportEarlyKeyingMaterialError::Unavailable) => Ok(None),
+			Err(e) => Err(QuicError::Tls(e.to_string())),
+		}
+	}
+
 	async fn export_keying_material<'a>(
 		&'a self,
 		out: &'a mut [u8],

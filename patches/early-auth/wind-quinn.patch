@@ -1,0 +1,40 @@
+diff --git a/src/connection.rs b/src/connection.rs
+index 628ef3e..0ade3c3 100644
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -755,6 +755,35 @@ impl Connection {
+             .force_key_update()
+     }
+
++    /// Whether the server accepted this client's early data.
++    ///
++    /// Only meaningful on outgoing connections after [`Self::authenticated`] succeeds.
++    pub fn accepted_0rtt(&self) -> bool {
++        self.0.state.lock("accepted_0rtt").inner.accepted_0rtt()
++    }
++
++    /// Derive keying material for 0-RTT data (RFC 8446, section 7.5).
++    ///
++    /// Available to the client when offering 0-RTT and to the server on acceptance.
++    /// On the server, wait for the full ClientHello (e.g. via [`Connecting::handshake_data`])
++    /// before calling this method, as the initial packet may contain only a fragment.
++    /// A successful client export does not guarantee acceptance. Discard the result
++    /// on rejection. These values are replayable and do not authenticate the peer.
++    /// Use [`Self::export_keying_material`] for ordinary post-handshake exports.
++    pub fn export_early_keying_material(
++        &self,
++        output: &mut [u8],
++        label: &[u8],
++        context: &[u8],
++    ) -> Result<(), proto::crypto::ExportEarlyKeyingMaterialError> {
++        self.0
++            .state
++            .lock("export_early_keying_material")
++            .inner
++            .crypto_session()
++            .export_early_keying_material(output, label, context)
++    }
++
+     /// Derive keying material from this connection's TLS session secrets.
+     ///
+     /// When both peers call this method with the same `label` and `context`

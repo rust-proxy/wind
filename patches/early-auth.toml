@@ -1,0 +1,10 @@
+# Only use this experiment with a compatible server. Run the adjacent
+# early-auth/prepare.py once to apply the patches to verified crate copies.
+paths = [
+    "target/early-auth/rustls-0.23.48",
+    "target/early-auth/wind-quinn-0.1.0-0ebaf7e.1",
+    "target/early-auth/wind-quinn-proto-0.1.0-0ebaf7e.1",
+]
+
+[build]
+rustflags = ["--cfg", "wind_quinn_early_auth"]

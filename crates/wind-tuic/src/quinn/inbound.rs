@@ -547,13 +547,18 @@ mod tests {
 	/// callbacks and never asks this stub to route anything.
 	struct TestRouter;
 
+	#[cfg(all(wind_quinn_early_auth, feature = "client"))]
+	mod early_auth {
+		include!("early_auth_tests.rs");
+	}
+
 	impl Router for TestRouter {
 		async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction> {
 			Ok(RouteAction::Forward("default".to_string()))
 		}
 	}
 
-	/// Self-signed material for a listener that never completes a handshake.
+	/// Self-signed material for local listener tests.
 	fn self_signed_tls() -> TlsProvider {
 		let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
 		TlsProvider::Files {

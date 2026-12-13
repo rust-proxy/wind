@@ -914,6 +914,15 @@ async fn handle_datagram<C: QuicConnection, CB: InboundCallback + Clone>(
 	Ok(())
 }
 
+// Always compare all 32 bytes, including for the dummy password.
+fn tokens_match(token: &[u8; 32], expected: &[u8; 32]) -> bool {
+	let mut diff = 0;
+	for (a, b) in token.iter().zip(expected) {
+		diff |= a ^ b;
+	}
+	diff == 0
+}
+
 /// Validate one `Authenticate` command.
 ///
 /// A connection may retry invalid credentials within its original auth
@@ -942,35 +951,41 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 		None => (None, Arc::from(DUMMY_PASSWORD)),
 	};
 
-	// The exporter is bound to the completed TLS session. A connection the
-	// server accepted at 0.5-RTT (`into_0rtt`) reaches this handler before the
-	// handshake finishes, where backends such as rustls refuse to export. Wait
-	// for the handshake first; for an already-established connection this
-	// resolves immediately. A failed handshake is reported as a generic auth
-	// failure so it does not leak whether the UUID exists.
+	// A queued early stream may be read after the handshake. Stream arrival
+	// time alone cannot select the exporter. Older clients can also resume
+	// with 0-RTT enabled and send ordinary Authenticate after the handshake.
+	#[cfg(wind_quinn_early_auth)]
+	let early_match = match connection.conn.early_keying_material(uuid.as_bytes(), &password_bytes) {
+		Ok(Some(expected)) => tokens_match(&token, &expected),
+		Ok(None) => false,
+		Err(_) => {
+			attempt.abort(b"auth failed");
+			return Err(eyre::eyre!("Invalid authentication"));
+		}
+	};
+	#[cfg(not(wind_quinn_early_auth))]
+	let early_match = false;
+
+	// Early exporters are replayable. Even a matching token must not trigger
+	// admission hooks, publish identity or release traffic before Finished.
 	if connection.conn.authenticated().await.is_err() {
 		attempt.abort(b"auth failed");
 		return Err(eyre::eyre!("Invalid authentication"));
 	}
 
-	let mut expected_token = [0u8; 32];
-	let export_ok = connection
+	// Do the same work even when a caller can predict the dummy password's
+	// early token. A credential match must not suppress the ordinary export.
+	let mut expected = [0u8; 32];
+	if connection
 		.conn
-		.export_keying_material(&mut expected_token, uuid.as_bytes(), password_bytes.as_ref())
+		.export_keying_material(&mut expected, uuid.as_bytes(), &password_bytes)
 		.await
-		.is_ok();
-
-	// Constant-time comparison: never short-circuit on first differing byte.
-	let mut diff: u8 = 0;
-	for (a, b) in token.iter().zip(expected_token.iter()) {
-		diff |= a ^ b;
-	}
-	let token_ok = diff == 0;
-
-	if !export_ok {
+		.is_err()
+	{
 		attempt.abort(b"auth failed");
 		return Err(eyre::eyre!("Invalid authentication"));
 	}
+	let token_ok = early_match | tokens_match(&token, &expected);
 	let Some(user) = user.filter(|_| token_ok) else {
 		attempt.reject_credentials();
 		return Err(eyre::eyre!("Invalid authentication"));
