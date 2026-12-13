@@ -10,6 +10,8 @@ use crate::{
 	program::{Program, Selector, Step, Test},
 };
 
+mod ports;
+
 type Result<T> = std::result::Result<T, GeoDataError>;
 
 #[derive(Default)]
@@ -47,6 +49,7 @@ impl Exits {
 pub(super) fn compile(expr: Expr) -> Result<Program> {
 	let mut c = Compiler::default();
 	c.expr(expr, Exits { hit: 1, miss: 0 }, false)?;
+	c.index_ports()?;
 	let mut selectors: Vec<_> = c.selectors.into_iter().collect();
 	selectors.sort_unstable_by_key(|(_, id)| *id);
 	Ok(Program {

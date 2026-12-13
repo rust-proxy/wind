@@ -21,7 +21,7 @@ pub use error::GeoDataError;
 pub use program::BoundProgram;
 pub use query::{
 	BoundRuleSet, GeoIp, GeoSite, GeoSiteDomain,
-	ordered::{GeoIpMap, GeoSiteMap},
+	ordered::{GeoIpMap, GeoSiteMap, PortMap},
 };
 
 pub struct GeoData {

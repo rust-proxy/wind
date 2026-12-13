@@ -48,6 +48,34 @@ fn request(domain: &str, port: u16) -> FlowContext {
 
 #[cfg(feature = "sing-box-json")]
 #[tokio::test]
+async fn indexed_ports_preserve_shared_exits_negation_and_direction() {
+	let raw = br#"{"version":3,"rules":[
+		{"type":"logical","mode":"and","rules":[
+			{"port":[10,20,30,40,50,60,70,80]},
+			{"port_range":"20:70"},
+			{"source_port":[1,3,5,7,9,11,13],"invert":true}
+		]},
+		{"port":[1,2,3,4,5,6,7,8,9,65535]}
+	]}"#;
+	for engine in engines("ports", Format::SingBoxJson, raw) {
+		for src in [None, Some(1), Some(2), Some(13)] {
+			for dst in [0, 1, 9, 10, 20, 30, 35, 70, 80, 65535] {
+				let mut flow = request("a.test", dst);
+				flow.source = src.map(|port| ([192, 0, 2, 1], port).into());
+				let expected =
+					matches!(dst, 1..=9 | 65535) || ((20..=70).contains(&dst) && dst % 10 == 0 && !matches!(src, Some(1 | 13)));
+				assert_eq!(
+					matches!(engine.route(&flow).await.unwrap(), RouteAction::Reject(_)),
+					expected,
+					"{src:?} {dst}"
+				);
+			}
+		}
+	}
+}
+
+#[cfg(feature = "sing-box-json")]
+#[tokio::test]
 async fn nested_conditions_bind_source_network_ports_and_inversion() {
 	let raw=br#"{"version":3,"rules":[
 		{"type":"logical","mode":"and","rules":[

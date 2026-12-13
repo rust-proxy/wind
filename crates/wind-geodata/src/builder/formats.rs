@@ -40,21 +40,21 @@ impl RuleSetFormat {
 			#[cfg(feature = "mrs")]
 			Self::Mrs => b"mrs:1",
 			#[cfg(feature = "srs")]
-			Self::Srs => b"srs:1",
+			Self::Srs => b"srs:2",
 			#[cfg(feature = "clash-yaml")]
 			Self::ClashYaml(kind) => match kind {
 				ClashBehavior::Domain => b"yaml:domain:1",
 				ClashBehavior::IpCidr => b"yaml:ip:1",
-				ClashBehavior::Classical => b"yaml:classical:2",
+				ClashBehavior::Classical => b"yaml:classical:3",
 			},
 			#[cfg(feature = "clash-text")]
 			Self::ClashText(kind) => match kind {
 				ClashBehavior::Domain => b"text:domain:1",
 				ClashBehavior::IpCidr => b"text:ip:1",
-				ClashBehavior::Classical => b"text:classical:2",
+				ClashBehavior::Classical => b"text:classical:3",
 			},
 			#[cfg(feature = "sing-box-json")]
-			Self::SingBoxJson => b"sing-json:1",
+			Self::SingBoxJson => b"sing-json:2",
 		}
 	}
 

@@ -7,6 +7,53 @@ use geosite_rs::{Cidr, GeoIp, GeoIpList, encode_geoip};
 use wind_geodata::GeoSiteDomain;
 use wind_geodata::{GeoData, GeoDataError, RuleSet};
 
+#[test]
+fn port_index_preserves_priority_gaps_and_mapped_cache_identity() {
+	use wind_geodata::PortMap;
+	let rules = [(4, 100, 500), (1, 200, 300), (0, 250, 250), (6, 0, 0), (2, 501, 65535)];
+	let check = |map: &PortMap| {
+		for port in 0..=u16::MAX {
+			let first = rules
+				.iter()
+				.filter(|&&(_, lo, hi)| lo <= port && port <= hi)
+				.map(|r| r.0)
+				.min();
+			assert_eq!(map.first(port), first, "port {port}");
+		}
+	};
+	check(&PortMap::new(None, rules).unwrap());
+	assert!(PortMap::new(None, [(0, 2, 1)]).is_err());
+	assert!(PortMap::new(None, [(u32::MAX as usize, 0, 1)]).is_err());
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("geo.rkyv");
+	let db = GeoData::builder().build_and_open(&path).unwrap();
+	let size = || std::fs::metadata(&path).unwrap().len();
+	let empty = size();
+	let map = PortMap::new(Some(&db), rules).unwrap();
+	let indexed = size();
+	assert!(indexed > empty);
+	drop(db);
+	check(&map);
+	let reopened = GeoData::open(&path).unwrap();
+	check(&PortMap::new(Some(&reopened), rules.into_iter().rev()).unwrap());
+	assert_eq!(size(), indexed);
+	drop(map);
+	drop(reopened);
+
+	// A damaged record must be rebuilt before any port lookup.
+	let mut bytes = std::fs::read(&path).unwrap();
+	*bytes.last_mut().unwrap() ^= 1;
+	std::fs::write(&path, bytes).unwrap();
+	let reopened = GeoData::open(&path).unwrap();
+	check(&PortMap::new(Some(&reopened), rules).unwrap());
+	let repaired = size();
+	assert!(repaired > indexed);
+	let mut changed = rules;
+	changed[2].1 = 249;
+	assert_eq!(PortMap::new(Some(&reopened), changed).unwrap().first(249), Some(0));
+	assert!(size() > repaired);
+}
+
 #[cfg(feature = "dat")]
 #[test]
 fn mixed_sources_are_unioned_without_aliasing_set_names() {

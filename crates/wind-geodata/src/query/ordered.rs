@@ -418,3 +418,78 @@ impl<T: Ord + Copy> Spans<T> {
 		Self { starts, ranks }
 	}
 }
+
+type PortView<'a> = &'a ArchivedSpans<u16>;
+self_cell::self_cell! {
+	struct PortTable {
+		owner: cache::Archive,
+		#[covariant]
+		dependent: PortView,
+	}
+}
+
+/// Lowest matching rule position for one endpoint's port. Overlapping
+/// ranges use the same priority sweep as ordered GeoIP selectors.
+pub struct PortMap {
+	archive: Arc<PortTable>,
+}
+
+impl PortMap {
+	/// Build from (position, inclusive start, inclusive end) triples. A mapped
+	/// database can store the derived table alongside the other ACL indexes.
+	pub fn new(db: Option<&crate::GeoData>, rules: impl IntoIterator<Item = (usize, u16, u16)>) -> Result<Self, GeoDataError> {
+		let mut rules: Vec<_> = rules.into_iter().collect();
+		rules.sort_unstable();
+		if rules.last().is_some_and(|r| r.0 >= NO_RULE as usize) {
+			return Err(GeoDataError::IndexOverflow(
+				"port rule position exceeds the index limit".into(),
+			));
+		}
+		if rules.iter().any(|&(_, lo, hi)| lo > hi) {
+			return Err(GeoDataError::Validate("reversed port interval".into()));
+		}
+		let key = db.and_then(|db| db.indexes.as_ref()).map(|cache| {
+			cache.key(
+				b"ACLPORT1",
+				rules.iter().map(|&(rank, lo, hi)| (rank, lo as usize, hi as usize)),
+			)
+		});
+		let archive = cache::acl_index(
+			key,
+			|| {
+				let mut events = Vec::with_capacity(rules.len() * 2);
+				for &(rank, lo, hi) in &rules {
+					events.push((lo, true, rank as u32));
+					if let Some(end) = hi.checked_add(1) {
+						events.push((end, false, rank as u32));
+					}
+				}
+				rkyv::to_bytes::<rkyv::rancor::Error>(&Spans::build(events)).map_err(|e| GeoDataError::Serialize(e.to_string()))
+			},
+			|archive| {
+				PortTable::try_new(archive, |archive| {
+					let index = rkyv::access::<ArchivedSpans<u16>, rkyv::rancor::Error>(archive.payload())
+						.map_err(|e| GeoDataError::Validate(e.to_string()))?;
+					if index.starts.len() != index.ranks.len()
+						|| !index.starts.windows(2).all(|w| w[0] < w[1])
+						|| !index.ranks.iter().all(|rank| {
+							let rank = rank.to_native();
+							rank == NO_RULE || rules.binary_search_by_key(&(rank as usize), |r| r.0).is_ok()
+						}) {
+						return Err(GeoDataError::Validate("invalid port rule index".into()));
+					}
+					Ok(index)
+				})
+			},
+		)?;
+		Ok(Self { archive })
+	}
+
+	#[inline]
+	pub fn first(&self, port: u16) -> Option<usize> {
+		let index = self.archive.borrow_dependent();
+		let end = index.starts.partition_point(|start| start.to_native() <= port);
+		let rank = index.ranks[end.checked_sub(1)?].to_native();
+		(rank != NO_RULE).then_some(rank as usize)
+	}
+}

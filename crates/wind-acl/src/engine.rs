@@ -4,8 +4,8 @@
 //! The builder collects Clash/Mihomo rules and real Hysteria 2 (apernet) ACL
 //! rules (the latter converted via [`apernet::acl_to_rules`]), lowers them
 //! into the IR with bound geodata leaves, and runs the order-preserving
-//! optimizer. Each DNS phase indexes contiguous geodata runs and compiles
-//! intervening rules separately, preserving first-match-wins order.
+//! optimizer. Each DNS phase indexes runs of geodata and port rules and
+//! compiles intervening rules separately, preserving first-match-wins order.
 
 use std::{
 	collections::HashMap,
@@ -378,8 +378,8 @@ impl AclEngineBuilder {
 			all.push(ir);
 		}
 		bindings.warn_missing();
-		let before_dns = split.map(|at| Phase::build(all.drain(..at), None));
-		let ruleset = Phase::build(all, Some(self.default_outbound));
+		let before_dns = split.map(|at| Phase::build(all.drain(..at), None, self.geodata.as_deref()));
+		let ruleset = Phase::build(all, Some(self.default_outbound), self.geodata.as_deref());
 
 		Ok(AclEngine {
 			before_dns,

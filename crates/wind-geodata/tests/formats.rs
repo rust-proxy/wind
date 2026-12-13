@@ -93,6 +93,106 @@ fn clash_yaml_preserves_behavior_and_rejects_wrong_schema() {
 	assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 
+#[cfg(any(feature = "clash-text", feature = "clash-yaml", feature = "sing-box-json", feature = "srs"))]
+#[test]
+fn indexed_ports_match_every_value_and_missing_fields() {
+	use std::sync::Arc;
+
+	use wind_rule::MatchContext;
+
+	let ports = [65535u16, 0, 80, 443, 80, 1234, 8080, 53, 9000, 123, 2222];
+	let check = |format, bytes: &[u8]| {
+		let db = Arc::new(import(format, bytes));
+		let program = db.try_bind_rule_program("list").unwrap().unwrap();
+		assert!(!db.rule_set_has_ip("list"));
+		for port in (0..=u16::MAX).map(Some).chain([None]) {
+			let ctx = MatchContext {
+				dst_port: port,
+				src_port: Some(80),
+				..Default::default()
+			};
+			assert_eq!(
+				program.matches(&ctx),
+				port.is_some_and(|p| ports.contains(&p)),
+				"{format:?} {port:?}"
+			);
+		}
+	};
+	#[cfg(feature = "clash-text")]
+	check(
+		Format::ClashText(Behavior::Classical),
+		ports.map(|p| format!("DST-PORT,{p}")).join("\n").as_bytes(),
+	);
+	#[cfg(feature = "clash-yaml")]
+	check(
+		Format::ClashYaml(Behavior::Classical),
+		format!("payload:\n{}", ports.map(|p| format!("  - 'DST-PORT,{p}'")).join("\n")).as_bytes(),
+	);
+	#[cfg(feature = "sing-box-json")]
+	check(
+		Format::SingBoxJson,
+		format!(r#"{{"version":3,"rules":[{{"port":{ports:?}}}]}}"#).as_bytes(),
+	);
+	#[cfg(feature = "srs")]
+	{
+		use std::io::Write;
+		let mut writer = flate2::write::ZlibEncoder::new(b"SRS\x03".to_vec(), flate2::Compression::fast());
+		writer.write_all(&[1, 0, 9, ports.len() as u8]).unwrap();
+		for port in ports {
+			writer.write_all(&port.to_be_bytes()).unwrap();
+		}
+		writer.write_all(&[255, 0]).unwrap();
+		check(Format::Srs, &writer.finish().unwrap());
+	}
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+fn classical_inputs(lines: &[&str]) -> impl IntoIterator<Item = (Format, String)> {
+	[
+		#[cfg(feature = "clash-text")]
+		(Format::ClashText(Behavior::Classical), lines.join("\n")),
+		#[cfg(feature = "clash-yaml")]
+		(
+			Format::ClashYaml(Behavior::Classical),
+			format!("payload:\n  - '{}'\n", lines.join("'\n  - '")),
+		),
+	]
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn classical_port_runs_keep_the_two_endpoints_independent() {
+	use std::sync::Arc;
+
+	use wind_rule::MatchContext;
+
+	let lines = [
+		"DST-PORT,30-40",
+		"SRC-PORT,10-20",
+		"DST-PORT,0",
+		"SRC-PORT,65535",
+		"AND,((DST-PORT,50-70),(SRC-PORT,50-70),(DST-PORT,60-80),(SRC-PORT,40-60))",
+	];
+	for (format, input) in classical_inputs(&lines) {
+		let db = Arc::new(import(format, input.as_bytes()));
+		let program = db.try_bind_rule_program("list").unwrap().unwrap();
+		let ports = [None, Some(0), Some(15), Some(35), Some(50), Some(60), Some(70), Some(65535)];
+		for src_port in ports {
+			for dst_port in ports {
+				let ctx = MatchContext {
+					src_port,
+					dst_port,
+					..Default::default()
+				};
+				let expected = matches!(dst_port, Some(0 | 30..=40))
+					|| matches!(src_port, Some(10..=20 | 65535))
+					|| (matches!(src_port, Some(50..=60)) && matches!(dst_port, Some(60..=70)));
+				assert_eq!(program.matches(&ctx), expected, "{src_port:?} {dst_port:?}");
+			}
+		}
+	}
+}
+
 #[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
 #[test]
 fn mapped_classical_cidr_runs_match_individual_rules() {
@@ -117,15 +217,7 @@ fn mapped_classical_cidr_runs_match_individual_rules() {
 			Rule::parse(&format!("{body},hit")).unwrap()
 		})
 		.collect();
-	for (format, input) in [
-		#[cfg(feature = "clash-text")]
-		(Format::ClashText(Behavior::Classical), lines.join("\n")),
-		#[cfg(feature = "clash-yaml")]
-		(
-			Format::ClashYaml(Behavior::Classical),
-			format!("payload:\n  - '{}'\n", lines.join("'\n  - '")),
-		),
-	] {
+	for (format, input) in classical_inputs(&lines) {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("geo.rkyv");
 		drop(

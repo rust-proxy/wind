@@ -548,6 +548,55 @@ async fn indexed_runs_do_not_move_matches_across_dns() {
 }
 
 #[tokio::test]
+async fn mixed_port_indexes_preserve_first_match_and_dns_boundary() {
+	let (_tmp, db) = build_geodata();
+	let lines = [
+		"DST-PORT,80-443,web",
+		"SRC-PORT,1000-2000,source",
+		"GEOSITE,google,site",
+		"DST-PORT,400-500,overlap",
+		"SRC-PORT,0-1500,low",
+		"DST-PORT,65535,REJECT",
+		"GEOIP,cn,country",
+		"DST-PORT,7000-8000,late",
+		"SRC-PORT,9000,source-late",
+		"DST-PORT,22,ssh",
+	];
+	let engine = AclEngine::builder("other")
+		.geodata(db)
+		.clash_rules(lines)
+		.unwrap()
+		.build()
+		.unwrap();
+	for (host, dst, src, target) in [
+		("google.com", 443, Some(1234), "web"),
+		("google.com", 444, Some(1234), "source"),
+		("google.com", 444, None, "site"),
+		("a.test", 444, Some(17), "overlap"),
+		("a.test", 0, Some(0), "low"),
+	] {
+		let mut flow = fc(&TargetAddr::Domain(host.into(), dst));
+		flow.source = src.map(|p| ([192, 0, 2, 1], p).into());
+		assert_eq!(engine.route(&flow).await.unwrap(), RouteAction::Forward(target.into()));
+	}
+	assert!(matches!(
+		engine.route(&fc(&TargetAddr::Domain("a.test".into(), 65535))).await.unwrap(),
+		RouteAction::Reject(_)
+	));
+	assert!(engine.route(&fc(&TargetAddr::Domain("a.test".into(), 22))).await.is_err());
+	for (ip, dst, target) in [
+		([1, 2, 3, 4], 22, "country"),
+		([192, 0, 2, 1], 22, "ssh"),
+		([192, 0, 2, 1], 9, "other"),
+	] {
+		assert_eq!(
+			engine.route(&fc(&TargetAddr::IPv4(ip.into(), dst))).await.unwrap(),
+			RouteAction::Forward(target.into())
+		);
+	}
+}
+
+#[tokio::test]
 async fn bound_chains_agree_with_ordered_callback_rules() {
 	let (_tmp, db) = build_geodata();
 	let lines = [
