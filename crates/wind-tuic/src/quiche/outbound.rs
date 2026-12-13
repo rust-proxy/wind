@@ -36,7 +36,7 @@ use crate::{
 	Error,
 	client::{
 		association::{self, AssociationOptions},
-		session::{SessionTransition, redial, run_session},
+		session::{Demand, SessionTransition, reconnect as on_reconnect, redial, run_session},
 	},
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream, open_connect_stream},
 	quiche::utils::{ConnectionOpts, UdpRelayMode as TransportUdpRelayMode},
@@ -118,6 +118,7 @@ pub struct TuicheOutbound {
 	/// The live QUIC connection, swappable so the reconnect supervisor can
 	/// replace it after a drop without callers holding a stale handle.
 	connection: Arc<ArcSwap<QuicheConnection>>,
+	demand: Demand,
 	/// Cached TLS resumption ticket, captured after a successful handshake and
 	/// replayed on reconnect to attempt 0-RTT early data.
 	session: Arc<Mutex<Option<Vec<u8>>>>,
@@ -180,6 +181,7 @@ impl TuicheOutbound {
 			opts,
 			token,
 			connection: Arc::new(ArcSwap::from_pointee(connection)),
+			demand: Demand::default(),
 			session,
 			udp_assoc_counter: AtomicU16::new(0),
 			udp_session: Cache::new(u64::from(u16::MAX) + 1),
@@ -210,7 +212,26 @@ impl TuicheOutbound {
 	/// Start the connection supervisor: heartbeats, incoming-stream dispatch,
 	/// and (when enabled) automatic reconnection with exponential backoff.
 	pub async fn start_poll(&self) -> eyre::Result<()> {
+		self.start_supervisor(None)
+	}
+
+	/// Suppress periodic heartbeats. Once closed, dial only for a new
+	/// TCP stream or UDP association, subject to reconnect policy.
+	pub fn start_on_demand(&self, timeout: Duration) -> eyre::Result<()> {
+		self.start_supervisor(Some(timeout))
+	}
+
+	fn start_supervisor(&self, on_demand: Option<Duration>) -> eyre::Result<()> {
+		let heartbeat = on_demand.is_none().then_some(self.opts.heartbeat);
+		eyre::ensure!(
+			!heartbeat.is_some_and(|d| d.is_zero()),
+			"TUIC heartbeat interval must be positive"
+		);
 		let shutdown = self.token.child_token();
+		let gate = on_demand
+			.filter(|_| self.opts.reconnect.enabled)
+			.map(|timeout| self.demand.enable(timeout, shutdown.clone()))
+			.transpose()?;
 		let connection = self.connection.clone();
 		let session = self.session.clone();
 		let ctx = self.ctx.clone();
@@ -220,6 +241,7 @@ impl TuicheOutbound {
 		let udp_session = self.udp_session.clone();
 
 		let supervisor = async move {
+			let _stop_waiters = shutdown.clone().drop_guard();
 			loop {
 				let conn = connection.load_full().as_ref().clone();
 
@@ -227,7 +249,7 @@ impl TuicheOutbound {
 					&ctx,
 					&conn,
 					&udp_session,
-					opts.heartbeat,
+					heartbeat,
 					&shutdown,
 					opts.reconnect.enabled,
 					opts.peer_addr,
@@ -238,12 +260,19 @@ impl TuicheOutbound {
 					SessionTransition::Reconnect => {}
 				}
 
-				match reconnect_loop(&opts, &session, &shutdown, socket_factory.as_ref(), prefer_post_quantum).await {
+				match on_reconnect(gate.as_deref(), || {
+					reconnect_loop(&opts, &session, &shutdown, socket_factory.as_ref(), prefer_post_quantum)
+				})
+				.await
+				{
 					Some(new_conn) => {
 						if opts.connection.enable_0rtt {
 							spawn_ticket_capture(&ctx, new_conn.clone(), session.clone(), shutdown.child_token());
 						}
 						connection.store(Arc::new(new_conn));
+						if let Some(gate) = &gate {
+							gate.published();
+						}
 						info!(target: "tuic_out", peer = %opts.peer_addr, "Reconnected");
 					}
 					None => return eyre::Ok(()),
@@ -260,7 +289,7 @@ impl TuicheOutbound {
 	/// Opens a bidirectional QUIC stream, writes the `Connect` command header,
 	/// and returns the joined stream for the caller to relay.
 	pub async fn connect_tcp(&self, target: &TargetAddr) -> Result<tokio::io::Join<QuicheRecv, QuicheSend>, Error> {
-		let connection = self.connection.load_full();
+		let connection = self.demand.current(&self.connection).await?;
 		let (send, recv) = open_connect_stream(connection.as_ref(), target).await?;
 		Ok(tokio::io::join(recv, send))
 	}
@@ -409,7 +438,7 @@ impl Outbound for TuicheOutbound {
 			&self.token,
 			&self.udp_session,
 			&self.udp_assoc_counter,
-			self.connection.load_full().as_ref().clone(),
+			self.demand.current(&self.connection).await?.as_ref().clone(),
 			AssociationOptions {
 				mode: self.relay_mode(),
 				gc_interval: self.opts.gc_interval,

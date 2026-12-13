@@ -36,6 +36,18 @@ pub struct QuinnSend(quinn::SendStream);
 /// quinn recv half.
 pub struct QuinnRecv(quinn::RecvStream);
 
+impl From<quinn::SendStream> for QuinnSend {
+	fn from(stream: quinn::SendStream) -> Self {
+		Self(stream)
+	}
+}
+
+impl From<quinn::RecvStream> for QuinnRecv {
+	fn from(stream: quinn::RecvStream) -> Self {
+		Self(stream)
+	}
+}
+
 impl AsyncWrite for QuinnSend {
 	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
 		Pin::new(&mut self.0).poll_write(cx, buf).map_err(io::Error::other)
@@ -92,20 +104,34 @@ impl QuicRecvStream for QuinnRecv {
 pub struct QuinnConnection {
 	conn: quinn::Connection,
 	_endpoint: Option<Arc<Endpoint>>,
+	#[cfg(wind_quinn_early_auth)]
+	early_exporter: bool,
 }
 
 impl QuinnConnection {
 	/// Wrap an existing quinn connection (its endpoint is kept alive elsewhere,
 	/// e.g. by a [`QuinnAcceptor`]).
 	pub fn new(conn: quinn::Connection) -> Self {
-		Self { conn, _endpoint: None }
+		Self {
+			conn,
+			_endpoint: None,
+			#[cfg(wind_quinn_early_auth)]
+			early_exporter: true,
+		}
+	}
+
+	/// Let a protocol opt out of early tokens while keeping TLS resumption.
+	#[cfg(wind_quinn_early_auth)]
+	pub fn with_early_exporter(mut self, enabled: bool) -> Self {
+		self.early_exporter = enabled;
+		self
 	}
 
 	/// Wrap a client connection and retain its dialing endpoint.
 	pub fn with_endpoint(conn: quinn::Connection, endpoint: Endpoint) -> Self {
 		Self {
-			conn,
 			_endpoint: Some(Arc::new(endpoint)),
+			..Self::new(conn)
 		}
 	}
 
@@ -155,6 +181,9 @@ impl QuicConnection for QuinnConnection {
 	fn early_keying_material<const N: usize>(&self, label: &[u8], context: &[u8]) -> Result<Option<[u8; N]>, QuicError> {
 		use quinn::crypto::ExportEarlyKeyingMaterialError;
 
+		if !self.early_exporter {
+			return Ok(None);
+		}
 		let mut out = [0; N];
 		match self.conn.export_early_keying_material(&mut out, label, context) {
 			Ok(()) => Ok(Some(out)),
@@ -289,10 +318,7 @@ pub async fn connect(
 	// Keep the endpoint alive alongside the connection: quinn drives connection
 	// I/O from the endpoint's task, so dropping it here would tear the
 	// connection down.
-	Ok(QuinnConnection {
-		conn: connection,
-		_endpoint: Some(Arc::new(endpoint)),
-	})
+	Ok(QuinnConnection::with_endpoint(connection, endpoint))
 }
 
 /// A quinn client endpoint that reuses the same TLS [`ClientConfig`] across

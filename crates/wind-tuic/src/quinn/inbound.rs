@@ -110,6 +110,10 @@ pub struct TuicInboundOpts {
 	pub max_conn_receive_window: Option<u64>,
 
 	pub zero_rtt: bool,
+	/// Allow replayable TCP/UDP relay before Finished after early token
+	/// validation.
+	#[cfg(wind_quinn_early_auth)]
+	pub early_auth: bool,
 
 	pub initial_mtu: u16,
 
@@ -170,6 +174,8 @@ impl Default for TuicInboundOpts {
 			max_stream_receive_window: None,
 			max_conn_receive_window: None,
 			zero_rtt: false,
+			#[cfg(wind_quinn_early_auth)]
+			early_auth: false,
 			initial_mtu: 1200,
 			min_mtu: 1200,
 			gso: true,
@@ -403,6 +409,8 @@ impl<R: Router> AbstractInbound<R> for TuicInbound {
 						users,
 						auth_timeout,
 						zero_rtt,
+						#[cfg(wind_quinn_early_auth)]
+						opts.early_auth,
 						masquerade,
 						cb,
 						conn_cancel,
@@ -473,6 +481,7 @@ async fn handle_connection<C: InboundCallback + Clone>(
 	users: Arc<HashMap<Uuid, String>>,
 	auth_timeout: Duration,
 	zero_rtt: bool,
+	#[cfg(wind_quinn_early_auth)] early_auth: bool,
 	masquerade: Option<crate::server::MasqueradeConfig>,
 	callback: C,
 	cancel: CancellationToken,
@@ -519,8 +528,11 @@ async fn handle_connection<C: InboundCallback + Clone>(
 		conn
 	};
 
+	let conn = QuinnConnection::new(conn);
+	#[cfg(wind_quinn_early_auth)]
+	let conn = conn.with_early_exporter(early_auth);
 	crate::server::serve_connection_with_gc(
-		QuinnConnection::new(conn),
+		conn,
 		remote_addr,
 		users,
 		auth_timeout,

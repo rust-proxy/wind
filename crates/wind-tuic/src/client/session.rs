@@ -65,13 +65,97 @@ pub(crate) async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Re
 	}
 }
 
+/// In heartbeat-free mode only pending TCP/UDP callers can request a
+/// replacement. The existing supervisor owns every dial and ticket cache.
+#[derive(Default)]
+pub(crate) struct Demand {
+	gate: std::sync::OnceLock<Arc<Gate>>,
+}
+
+pub(crate) struct Gate {
+	request: tokio::sync::Notify,
+	changed: tokio::sync::watch::Sender<()>,
+	timeout: Duration,
+	shutdown: CancellationToken,
+}
+
+impl Demand {
+	pub(crate) fn enable(&self, timeout: Duration, shutdown: CancellationToken) -> eyre::Result<Arc<Gate>> {
+		let gate = Arc::new(Gate {
+			request: tokio::sync::Notify::new(),
+			changed: tokio::sync::watch::channel(()).0,
+			timeout,
+			shutdown,
+		});
+		eyre::ensure!(self.gate.set(gate.clone()).is_ok(), "on-demand supervisor already started");
+		Ok(gate)
+	}
+
+	pub(crate) async fn current<C: QuicConnection>(&self, cell: &arc_swap::ArcSwap<C>) -> eyre::Result<Arc<C>> {
+		let Some(gate) = self.gate.get() else {
+			return Ok(cell.load_full());
+		};
+		let get = async {
+			loop {
+				let conn = cell.load_full();
+				// Keep using a live connection, including across path
+				// migration.
+				tokio::select! {
+					biased;
+					_ = conn.closed() => {}
+					_ = std::future::ready(()) => return Ok(conn),
+				}
+				// Subscribe before rechecking the generation so publication
+				// between the closed check and the wait cannot be missed.
+				let mut changed = gate.changed.subscribe();
+				if !Arc::ptr_eq(&conn, &cell.load_full()) {
+					continue;
+				}
+				gate.request.notify_one();
+				changed.changed().await?;
+			}
+		};
+		tokio::select! {
+			biased;
+			_ = gate.shutdown.cancelled() => eyre::bail!("TUIC supervisor stopped"),
+			result = tokio::time::timeout(gate.timeout, get) => result.map_err(|_| eyre::eyre!("TUIC reconnect timed out"))?,
+		}
+	}
+}
+
+/// Only one supervisor polls this future. Drop an in-progress backoff or
+/// dial when its last caller cancels, then go back to sleep.
+pub(crate) async fn reconnect<C, F: Future<Output = Option<C>>>(gate: Option<&Gate>, mut dial: impl FnMut() -> F) -> Option<C> {
+	let Some(gate) = gate else { return dial().await };
+	loop {
+		while gate.changed.receiver_count() == 0 {
+			tokio::select! {
+				_ = gate.shutdown.cancelled() => return None,
+				_ = gate.request.notified() => {}
+			}
+		}
+		tokio::select! {
+			biased;
+			_ = gate.shutdown.cancelled() => return None,
+			_ = gate.changed.closed() => continue,
+			conn = dial() => return conn,
+		}
+	}
+}
+
+impl Gate {
+	pub(crate) fn published(&self) {
+		self.changed.send_replace(());
+	}
+}
+
 /// Run the accept loops and stop all session children before allowing a
 /// reconnect.
 pub(crate) async fn run_session<C: QuicConnection>(
 	ctx: &Arc<AppContext>,
 	conn: &C,
 	udp_session: &Cache<u16, Arc<TuicUdpStream<C>>>,
-	heartbeat: Duration,
+	heartbeat: Option<Duration>,
 	shutdown: &CancellationToken,
 	reconnect: bool,
 	peer: SocketAddr,
@@ -96,7 +180,11 @@ pub(crate) async fn run_session<C: QuicConnection>(
 			b"client connection lost"
 		}
 		SessionTransition::Reconnect => {
-			warn!(target: "tuic_out", %peer, "Connection lost; attempting to reconnect");
+			if heartbeat.is_some() {
+				warn!(target: "tuic_out", %peer, "Connection lost, attempting to reconnect");
+			} else {
+				info!(target: "tuic_out", %peer, "Connection closed, waiting for demand");
+			}
 			b"reconnecting"
 		}
 	};
@@ -123,33 +211,46 @@ impl Heartbeat {
 	}
 }
 
+// No timer or periodic wakeup when heartbeats are disabled. The session
+// still drives incoming streams, loss detection and cancellation.
+async fn heartbeat_tick(timer: &mut Option<tokio::time::Interval>) {
+	match timer {
+		Some(timer) => {
+			timer.tick().await;
+		}
+		None => std::future::pending().await,
+	}
+}
+
 /// Drive one connection's heartbeat and incoming-stream handling until the
 /// connection drops, heartbeats fail repeatedly, or shutdown fires.
 async fn poll_session<C: QuicConnection>(
 	ctx: &Arc<AppContext>,
 	conn: &C,
 	udp_session: &Cache<u16, Arc<TuicUdpStream<C>>>,
-	heartbeat_interval: Duration,
+	heartbeat_interval: Option<Duration>,
 	session_cancel: CancellationToken,
 	shutdown: &CancellationToken,
 ) -> eyre::Result<SessionEnd> {
 	let (mut datagram_rx, mut bi_rx, mut uni_rx) = conn.handle_incoming(ctx.clone(), session_cancel.clone()).await?;
 
-	let mut hb_interval = tokio::time::interval(heartbeat_interval);
+	let mut hb_interval = heartbeat_interval.map(tokio::time::interval);
 	let mut heartbeat = Heartbeat::initial();
-	hb_interval.tick().await;
+	if let Some(timer) = &mut hb_interval {
+		timer.tick().await;
+	}
 
 	loop {
 		tokio::select! {
 			_ = shutdown.cancelled() => {
-				info!(target: "tuic_out", "Heartbeat poll cancelled");
+				info!(target: "tuic_out", "Session poll cancelled");
 				return Ok(SessionEnd::Shutdown);
 			}
 			_ = conn.closed() => {
 				info!(target: "tuic_out", "Connection closed");
 				return Ok(SessionEnd::Lost);
 			}
-			_ = hb_interval.tick() => {
+			_ = heartbeat_tick(&mut hb_interval) => {
 				heartbeat = heartbeat.observe(conn.send_heartbeat().await);
 				if heartbeat == Heartbeat::Lost {
 					return Ok(SessionEnd::Lost);
@@ -320,6 +421,59 @@ mod tests {
 		}
 		assert_eq!(SessionTransition::decide(SessionEnd::Lost, false, false), StopAfterLoss);
 		assert_eq!(SessionTransition::decide(SessionEnd::Lost, false, true), Reconnect);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn cancelled_demand_stops_redial_until_the_next_request() {
+		let demand = Demand::default();
+		let shutdown = CancellationToken::new();
+		let gate = demand.enable(Duration::from_secs(1), shutdown.clone()).unwrap();
+		let (started, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+		let task = tokio::spawn({
+			let gate = gate.clone();
+			async move {
+				reconnect(Some(&gate), || {
+					let (drop_sender, dropped) = tokio::sync::oneshot::channel::<()>();
+					started.send(dropped).unwrap();
+					async move {
+						let _guard = drop_sender;
+						std::future::pending::<Option<()>>().await
+					}
+				})
+				.await
+			}
+		});
+		let first = gate.changed.subscribe();
+		let second = gate.changed.subscribe();
+		gate.request.notify_one();
+		let mut dropped = attempts.recv().await.unwrap();
+		drop(first);
+		tokio::task::yield_now().await;
+		assert!(matches!(
+			dropped.try_recv(),
+			Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+		));
+		drop(second);
+		assert!(dropped.await.is_err());
+		gate.request.notify_one();
+		assert!(tokio::time::timeout(Duration::from_secs(2), attempts.recv()).await.is_err());
+		let _next = gate.changed.subscribe();
+		gate.request.notify_one();
+		let dropped = attempts.recv().await.unwrap();
+		shutdown.cancel();
+		assert!(task.await.unwrap().is_none());
+		assert!(dropped.await.is_err());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn disabled_heartbeat_never_ticks() {
+		let period = Duration::from_secs(3);
+		let mut enabled = Some(tokio::time::interval(period));
+		heartbeat_tick(&mut enabled).await;
+		let start = tokio::time::Instant::now();
+		heartbeat_tick(&mut enabled).await;
+		assert_eq!(start.elapsed(), period);
+		assert!(tokio::time::timeout(10 * period, heartbeat_tick(&mut None)).await.is_err());
 	}
 
 	#[test]

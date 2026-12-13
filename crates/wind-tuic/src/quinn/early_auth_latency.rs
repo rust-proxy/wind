@@ -8,6 +8,10 @@ use wind_core::{Outbound, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStr
 
 use super::*;
 
+mod nat {
+	include!("nat_latency.rs");
+}
+
 struct Timing(mpsc::UnboundedSender<Instant>);
 
 #[async_trait]
@@ -26,7 +30,7 @@ impl ConnectionHooks for Timing {
 	}
 }
 
-struct Forwarder(SocketAddr);
+pub(super) struct Forwarder(pub(super) SocketAddr);
 
 #[async_trait]
 impl Outbound for Forwarder {
@@ -119,6 +123,7 @@ async fn measure() {
 		TuicInboundOpts {
 			listen_addr: local,
 			zero_rtt: true,
+			early_auth: true,
 			tls,
 			bound_addr: Some(bound),
 			hooks: InboundHooks {
@@ -141,15 +146,31 @@ async fn measure() {
 		let (stop, done) = tokio::sync::oneshot::channel();
 		let proxy = tokio::spawn(delayed_path(client.local_addr().unwrap(), server, ready, done));
 		let relay = relay.await.unwrap();
-		println!("SAMPLE,pair,early,rtt_ms,lookup_ms,admitted_ms,target_ms,reply_ms,lost_packets");
-		// Discard the cold connection and two warm pairs. Alternate AB/BA.
-		for i in 0..105u8 {
-			let pair = (i.saturating_sub(1)) / 2;
-			let early = (i % 2 == 0) ^ (pair % 2 == 1);
+		let mut headers = crate::server::CONNECT_PREFIX.subscribe();
+		println!(
+			"SAMPLE,round,early_connect,early_auth,rtt_ms,connect_ms,lookup_ms,admitted_ms,target_ms,reply_ms,lost_packets"
+		);
+		// One cold dial and two warm-up blocks. Balance each mode across
+		// positions and predecessor modes in each four-block cycle.
+		let order = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
+		let rounds = if cfg!(debug_assertions) { 4 } else { 52 };
+		for i in 0..(1 + 4 * (rounds + 2)) as u8 {
+			let n = usize::from(i.saturating_sub(1));
+			let round = n / 4;
+			let index = order[round % 4][n % 4];
+			let early_connect = index & 1 != 0;
+			let early_auth = index & 2 != 0;
+			let mode = Resumption::new(early_connect, early_auth);
+			let mut established = None;
 			let start = Instant::now();
-			let conn = connect_and_auth(&client, relay, "localhost", &auth, early).await.unwrap();
-			let (mut send, mut recv) = crate::proto::open_connect_stream(&conn, &target).await.unwrap();
-			send.write_u8(i).await.unwrap();
+			let ready = async {
+				let conn = Arc::new(connect_and_auth(&client, relay, "localhost", &auth, &mode).await?);
+				established = Some(conn.clone());
+				Ok(conn)
+			};
+			let (mut app, mut local) = tokio::io::duplex(64);
+			app.write_u8(i).await.unwrap();
+			app.shutdown().await.unwrap();
 			let (arrival, reply) = tokio::join!(
 				async {
 					let (mut tcp, _) = echo.accept().await.unwrap();
@@ -159,23 +180,37 @@ async fn measure() {
 					arrival
 				},
 				async {
+					let (mut send, mut recv) = mode.open_with_data(&target, ready, Some(&mut local)).await.unwrap();
+					tokio::io::copy(&mut local, &mut send).await.unwrap();
 					let byte = recv.read_u8().await.unwrap();
 					let reply = start.elapsed();
 					assert_eq!(byte, i);
 					reply
 				}
 			);
+			let conn = established.unwrap();
+			let connect = loop {
+				let (peer, at) = headers.try_recv().unwrap();
+				if peer == relay {
+					break at - start;
+				}
+			};
 			let lookup = times.try_recv().unwrap() - start;
 			let admitted = times.try_recv().unwrap() - start;
 			assert!(times.try_recv().is_err());
 			conn.inner().handshake_confirmed().await.unwrap();
 			assert_eq!(conn.inner().accepted_0rtt(), i != 0);
-			if i >= 5 {
+			if early_connect && !early_auth {
+				assert!(connect < admitted);
+			}
+			assert!(admitted <= arrival && connect <= arrival);
+			if i >= 9 {
 				let path = conn.inner().stats().path;
 				println!(
-					"SAMPLE,{},{early},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
-					pair - 1,
+					"SAMPLE,{},{early_connect},{early_auth},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
+					round - 1,
 					ms(conn.inner().rtt()),
+					ms(connect),
 					ms(lookup),
 					ms(admitted),
 					ms(arrival),

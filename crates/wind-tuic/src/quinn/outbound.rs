@@ -21,7 +21,7 @@ use crate::{
 	Error,
 	client::{
 		association::{self, AssociationOptions},
-		session::{SessionTransition, redial, run_session},
+		session::{Demand, SessionTransition, reconnect as on_reconnect, redial, run_session},
 	},
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream, open_connect_stream},
 	quinn::utils::{CongestionControl, congestion_controller_factory},
@@ -77,9 +77,9 @@ pub struct TuicOutboundOpts {
 	pub peer_resolver: Option<PeerResolver>,
 	pub sni: String,
 	pub auth: (Uuid, Arc<[u8]>),
-	/// Attempt session resumption. With `patches/early-auth.toml`, sends
-	/// Authenticate using the early exporter. Only enable this combination with
-	/// a compatible server.
+	/// Attempt session resumption and allow early CONNECT headers. With
+	/// `new_with_transport_and_auth`, also allow replayable early TCP/UDP data.
+	/// Only enable this combination with a compatible server.
 	pub zero_rtt_handshake: bool,
 	pub heartbeat: Duration,
 	pub gc_interval: Duration,
@@ -130,12 +130,18 @@ pub struct QuinnTransportOptions {
 	pub min_mtu: Option<u16>,
 	pub gso: Option<bool>,
 	pub pmtu: Option<bool>,
+	/// Pad only the first 1-RTT application datagram after this period of
+	/// silence.
+	#[cfg(wind_quinn_early_auth)]
+	pub idle_padding_threshold: Option<Duration>,
 }
 impl QuinnTransportOptions {
 	fn apply(&self, transport: &mut quinn::TransportConfig) -> eyre::Result<()> {
 		if self.initial_mtu.is_some_and(|v| v < 1200) || self.min_mtu.is_some_and(|v| v < 1200) {
 			return Err(eyre::eyre!("QUIC MTU must be at least 1200"));
 		}
+		#[cfg(wind_quinn_early_auth)]
+		transport.idle_padding_interval(self.idle_padding_threshold);
 		if let Some(v) = self.initial_mtu {
 			transport.initial_mtu(v);
 		}
@@ -190,6 +196,8 @@ pub struct TuicOutbound {
 	/// replace it after a drop without callers holding a stale handle. Read
 	/// sites `load_full()` the current connection per operation.
 	pub connection: Arc<ArcSwap<QuinnConnection>>,
+	demand: Demand,
+	resumption: Resumption,
 	pub udp_assoc_counter: AtomicU16,
 	pub token: CancellationToken,
 	pub udp_session: Cache<u16, Arc<TuicUdpStream<QuinnConnection>>>,
@@ -203,7 +211,7 @@ impl TuicOutbound {
 	/// Like [`Self::new`], with an endpoint-local hybrid key exchange
 	/// preference.
 	pub async fn new_with_pq(ctx: Arc<AppContext>, opts: TuicOutboundOpts, prefer_post_quantum: bool) -> Result<Self, Error> {
-		Self::new_with_transport_and_pq(ctx, opts, QuinnTransportOptions::default(), prefer_post_quantum).await
+		Self::new_with_transport_and_pq(ctx, opts, QuinnTransportOptions::default(), prefer_post_quantum, false).await
 	}
 
 	/// Create an outbound with explicit packetization settings, preserved
@@ -213,7 +221,19 @@ impl TuicOutbound {
 		opts: TuicOutboundOpts,
 		transport: QuinnTransportOptions,
 	) -> Result<Self, Error> {
-		Self::new_with_transport_and_pq(ctx, opts, transport, false).await
+		Self::new_with_transport_and_pq(ctx, opts, transport, false, false).await
+	}
+
+	/// Choose early Authenticate independently of 0-RTT CONNECT. Apply the
+	/// choice even to an initial dial with a pre-warmed TLS configuration.
+	#[cfg(wind_quinn_early_auth)]
+	pub async fn new_with_transport_and_auth(
+		ctx: Arc<AppContext>,
+		opts: TuicOutboundOpts,
+		transport: QuinnTransportOptions,
+		early_auth: bool,
+	) -> Result<Self, Error> {
+		Self::new_with_transport_and_pq(ctx, opts, transport, false, early_auth).await
 	}
 
 	async fn new_with_transport_and_pq(
@@ -221,6 +241,7 @@ impl TuicOutbound {
 		opts: TuicOutboundOpts,
 		transport: QuinnTransportOptions,
 		prefer_post_quantum: bool,
+		early_auth: bool,
 	) -> Result<Self, Error> {
 		let peer_addr = opts.peer_addr;
 		let server_name = opts.sni.clone();
@@ -322,7 +343,8 @@ impl TuicOutbound {
 		// Establish and authenticate the initial connection. The reconnect
 		// supervisor reuses the same configured endpoint via
 		// `connect_and_auth`.
-		let connection = connect_and_auth(&endpoint, peer_addr, &server_name, &opts.auth, opts.zero_rtt_handshake).await?;
+		let resumption = Resumption::new(opts.zero_rtt_handshake, early_auth && opts.zero_rtt_handshake);
+		let connection = connect_and_auth(&endpoint, peer_addr, &server_name, &opts.auth, &resumption).await?;
 
 		Ok(Self {
 			token: ctx.token.child_token(),
@@ -332,20 +354,43 @@ impl TuicOutbound {
 			sni: server_name,
 			opts,
 			connection: Arc::new(ArcSwap::from_pointee(connection)),
+			demand: Demand::default(),
+			resumption,
 			udp_assoc_counter: AtomicU16::new(0),
 			udp_session: Cache::new(u64::from(u16::MAX) + 1),
 		})
 	}
 
 	pub async fn start_poll(&self) -> eyre::Result<()> {
-		let shutdown = self.ctx.token.child_token();
+		self.start_supervisor(None)
+	}
+
+	/// Suppress periodic heartbeats. Once closed, dial only for a new
+	/// TCP stream or UDP association, subject to reconnect policy.
+	pub fn start_on_demand(&self, timeout: Duration) -> eyre::Result<()> {
+		self.start_supervisor(Some(timeout))
+	}
+
+	fn start_supervisor(&self, on_demand: Option<Duration>) -> eyre::Result<()> {
+		let heartbeat = on_demand.is_none().then_some(self.opts.heartbeat);
+		eyre::ensure!(
+			!heartbeat.is_some_and(|d| d.is_zero()),
+			"TUIC heartbeat interval must be positive"
+		);
+		let shutdown = self.token.child_token();
+		// An eager reconnect also has to wake requests that arrived
+		// during a resumed handshake. Only on-demand mode waits for callers.
+		let gate = on_demand
+			.or_else(|| self.opts.zero_rtt_handshake.then_some(Duration::from_secs(30)))
+			.filter(|_| self.opts.reconnect.enabled)
+			.map(|timeout| self.demand.enable(timeout, shutdown.clone()))
+			.transpose()?;
 		let connection_cell = self.connection.clone();
 		let endpoint = self.endpoint.clone();
 		let peer_addr = self.peer_addr;
 		let sni = self.sni.clone();
 		let auth = self.opts.auth.clone();
-		let heartbeat = self.opts.heartbeat;
-		let zero_rtt = self.opts.zero_rtt_handshake;
+		let resumption = self.resumption.clone();
 		let reconnect = self.opts.reconnect.clone();
 		let peer_resolver = self.opts.peer_resolver.clone();
 		let socket_factory = self.opts.socket_factory.clone();
@@ -361,6 +406,7 @@ impl TuicOutbound {
 		// NOT resurrected — callers see them close and retry, getting new
 		// streams on the new connection.
 		let supervisor = async move {
+			let _stop_waiters = shutdown.clone().drop_guard();
 			loop {
 				let conn = connection_cell.load_full().as_ref().clone();
 
@@ -369,22 +415,27 @@ impl TuicOutbound {
 					SessionTransition::Reconnect => {}
 				}
 
-				match reconnect_loop(
-					&endpoint,
-					peer_addr,
-					peer_resolver.as_ref(),
-					&sni,
-					&auth,
-					zero_rtt,
-					socket_factory.as_ref(),
-					socket_wrapper.as_ref(),
-					&reconnect,
-					&shutdown,
-				)
+				match on_reconnect(gate.as_deref().filter(|_| on_demand.is_some()), || {
+					reconnect_loop(
+						&endpoint,
+						peer_addr,
+						peer_resolver.as_ref(),
+						&sni,
+						&auth,
+						&resumption,
+						socket_factory.as_ref(),
+						socket_wrapper.as_ref(),
+						&reconnect,
+						&shutdown,
+					)
+				})
 				.await
 				{
 					Some(new_conn) => {
 						connection_cell.store(Arc::new(new_conn));
+						if let Some(gate) = &gate {
+							gate.published();
+						}
 						info!(target: "tuic_out", "Reconnected to {}", peer_addr);
 					}
 					// Cancelled while backing off.
@@ -405,8 +456,7 @@ impl TuicOutbound {
 	/// own dispatcher (e.g. clash-rs) can reuse the connection supervisor
 	/// without adopting wind's `Outbound` control flow.
 	pub async fn connect_tcp(&self, target: &TargetAddr) -> Result<tokio::io::Join<QuinnRecv, QuinnSend>, Error> {
-		let connection = self.connection.load_full();
-		let (send, recv) = open_connect_stream(connection.as_ref(), target).await?;
+		let (send, recv) = self.resumption.open(target, self.demand.current(&self.connection)).await?;
 		Ok(tokio::io::join(recv, send))
 	}
 }
@@ -452,6 +502,143 @@ fn peer_family_differs(local: SocketAddr, peer: SocketAddr) -> bool {
 	local.is_ipv6() != peer.is_ipv6()
 }
 
+/// Only pending requests can borrow the in-progress connection. Dropping a
+/// failed or cancelled attempt revokes its offer, even during backoff.
+#[derive(Clone)]
+pub(super) struct Resumption {
+	early_auth: bool,
+	offer: Option<tokio::sync::watch::Sender<Option<QuinnConnection>>>,
+}
+
+struct Offer<'a>(&'a tokio::sync::watch::Sender<Option<QuinnConnection>>);
+
+impl Drop for Offer<'_> {
+	fn drop(&mut self) {
+		self.0.send_replace(None);
+	}
+}
+
+impl Resumption {
+	pub(super) fn new(early_connect: bool, early_auth: bool) -> Self {
+		Self {
+			early_auth,
+			offer: early_connect.then(|| tokio::sync::watch::channel(None).0),
+		}
+	}
+
+	fn offer(&self, conn: &QuinnConnection) -> Option<Offer<'_>> {
+		let tx = self.offer.as_ref()?;
+		tx.send_replace(Some(conn.clone()));
+		Some(Offer(tx))
+	}
+
+	/// Keep polling the supervisor while the provisional connection is in use.
+	/// Otherwise on-demand redial would be cancelled with its last waiter.
+	pub(super) async fn open(
+		&self,
+		target: &TargetAddr,
+		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>>,
+	) -> eyre::Result<(QuinnSend, QuinnRecv)> {
+		self.open_with_data(target, ready, None).await
+	}
+
+	/// The flag indicates a provisional handle. A provisional
+	/// connection must be matched against the final connection before reuse.
+	async fn provisional(
+		&self,
+		mut ready: Pin<&mut impl Future<Output = eyre::Result<Arc<QuinnConnection>>>>,
+	) -> eyre::Result<(QuinnConnection, bool)> {
+		if let Some(tx) = &self.offer {
+			let mut rx = tx.subscribe();
+			if let Some(conn) = tokio::select! {
+				biased;
+				result = async { rx.wait_for(Option::is_some).await.map(|r| r.clone()) } => result?,
+				conn = &mut ready => return Ok((conn?.as_ref().clone(), false)),
+			} {
+				return Ok((conn, true));
+			}
+		}
+		Ok((ready.await?.as_ref().clone(), false))
+	}
+
+	pub(super) async fn open_with_data(
+		&self,
+		target: &TargetAddr,
+		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>>,
+		local: Option<&mut dyn AbstractTcpStream>,
+	) -> eyre::Result<(QuinnSend, QuinnRecv)> {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		tokio::pin!(ready);
+		let (pending, provisional) = self.provisional(ready.as_mut()).await?;
+		if !provisional {
+			return open_connect_stream(&pending, target).await;
+		}
+
+		// Read at most one chunk. Keep a copy until the peer's decision.
+		// Server-first protocols never wait for an application write.
+		let mut replay = Vec::new();
+		// If the handshake wins a race for stream credit, Quinn can give
+		// us an ordinary stream. Only a rejection of THIS stream permits
+		// retrying the CONNECT header.
+		let send_header = async {
+			let mut scratch = [0; 2 + crate::wire::MAX_ADDRESS_LEN];
+			let prefix = crate::proto::encode_connect(target, &mut scratch)?;
+			let (mut send, recv) = pending.inner().open_bi().await?;
+			if let Err(error) = send.write_all(prefix).await {
+				return match error {
+					quinn::WriteError::ZeroRttRejected => Ok(None),
+					e => Err(eyre::Report::from(e)),
+				};
+			}
+			if self.early_auth
+				&& let Some(local) = local
+			{
+				replay.resize(16 * 1024, 0);
+				let n = tokio::select! {
+					biased;
+					result = pending.inner().authenticated() => { result?; 0 }
+					read = local.read(&mut replay) => read?,
+				};
+				replay.truncate(n);
+				if n != 0
+					&& let Err(error) = send.write_all(&replay).await
+				{
+					return match error {
+						quinn::WriteError::ZeroRttRejected => Ok(None),
+						e => Err(e.into()),
+					};
+				}
+			}
+			Ok(Some((send, recv)))
+		};
+		let confirm = async {
+			let conn = ready.await?;
+			eyre::ensure!(
+				conn.inner().stable_id() == pending.inner().stable_id(),
+				"resumed connection was replaced"
+			);
+			Ok::<_, eyre::Report>(conn)
+		};
+		let (stream, conn) = tokio::try_join!(send_header, confirm)?;
+		if let Some((send, recv)) = stream {
+			// After authenticated(), stopped() reports a 0-RTT rejection
+			// immediately. Never wait for the peer to finish a live TCP stream.
+			let rejected = tokio::select! {
+				biased;
+				status = send.stopped() => matches!(status, Err(quinn::StoppedError::ZeroRttRejected)),
+				_ = std::future::ready(()) => false,
+			};
+			if !rejected {
+				return Ok((send.into(), recv.into()));
+			}
+		}
+		let (mut send, recv) = open_connect_stream(conn.as_ref(), target).await?;
+		send.write_all(&replay).await?;
+		Ok((send, recv))
+	}
+}
+
 /// Open a fresh QUIC connection on `endpoint` and complete the TUIC auth
 /// handshake. Shared by initial connect ([`TuicOutbound::new`]) and reconnect.
 pub(super) async fn connect_and_auth(
@@ -459,15 +646,15 @@ pub(super) async fn connect_and_auth(
 	peer_addr: SocketAddr,
 	sni: &str,
 	auth: &(Uuid, Arc<[u8]>),
-	zero_rtt: bool,
+	resumption: &Resumption,
 ) -> Result<QuinnConnection, Error> {
 	let connecting = endpoint
 		.connect(peer_addr, sni)
 		.map_err(|e| eyre::eyre!("Failed to connect to {} ({}): {}", peer_addr, sni, e))?;
 
-	let connecting = if zero_rtt {
+	let connecting = if resumption.offer.is_some() || resumption.early_auth {
 		match connecting.into_0rtt() {
-			Ok(conn) => return authenticate_resuming(conn, auth).await,
+			Ok(conn) => return authenticate_resuming(conn, auth, resumption).await,
 			Err(connecting) => connecting,
 		}
 	} else {
@@ -478,24 +665,36 @@ pub(super) async fn connect_and_auth(
 	Ok(connection)
 }
 
-pub(super) async fn authenticate_resuming(conn: quinn::Connection, auth: &(Uuid, Arc<[u8]>)) -> Result<QuinnConnection, Error> {
+pub(super) async fn authenticate_resuming(
+	conn: quinn::Connection,
+	auth: &(Uuid, Arc<[u8]>),
+	resumption: &Resumption,
+) -> Result<QuinnConnection, Error> {
+	if !resumption.early_auth {
+		info!(target: "tuic_out", "0-RTT resumption accepted locally by Quinn, awaiting peer decision");
+	}
 	let connection = QuinnConnection::new(conn);
 	#[cfg(wind_quinn_early_auth)]
-	let sent_early = send_early_auth(&connection, auth).await?;
+	let sent_early = resumption.early_auth && send_early_auth(&connection, auth).await?;
+	#[cfg(not(wind_quinn_early_auth))]
+	let sent_early = false;
+	// Never offer payload access without a queued early Authenticate.
+	let _offer = if !resumption.early_auth || sent_early {
+		resumption.offer(&connection)
+	} else {
+		None
+	};
 	connection.inner().authenticated().await?;
 	#[cfg(wind_quinn_early_auth)]
 	if sent_early && connection.inner().accepted_0rtt() {
 		info!(target: "tuic_out", "0-RTT resumption accepted, sent early Authenticate");
 		return Ok(connection);
 	}
-	#[cfg(not(wind_quinn_early_auth))]
-	info!(target: "tuic_out", "0-RTT resumption accepted");
 	connection.send_auth(&auth.0, &auth.1).await?;
 	Ok(connection)
 }
 
-/// Queue only Authenticate before the handshake. Do not publish the connection
-/// or send relay traffic until QUIC reports whether early data was accepted.
+/// Queue Authenticate independently of the optional early CONNECT header.
 #[cfg(wind_quinn_early_auth)]
 async fn send_early_auth(connection: &QuinnConnection, auth: &(Uuid, Arc<[u8]>)) -> Result<bool, Error> {
 	use wind_quic::QuicConnection as _;
@@ -564,7 +763,7 @@ async fn reconnect_loop(
 	peer_resolver: Option<&PeerResolver>,
 	sni: &str,
 	auth: &(Uuid, Arc<[u8]>),
-	zero_rtt: bool,
+	resumption: &Resumption,
 	socket_factory: Option<&UdpSocketFactory>,
 	socket_wrapper: Option<&SocketWrapper>,
 	reconnect: &ReconnectConfig,
@@ -607,7 +806,7 @@ async fn reconnect_loop(
 				}
 			}
 
-			connect_and_auth(endpoint, current_peer, sni, auth, zero_rtt)
+			connect_and_auth(endpoint, current_peer, sni, auth, resumption)
 				.await
 				.map_err(|error| (current_peer, error))
 		},
@@ -621,7 +820,11 @@ pub struct TuicTcpStream;
 #[async_trait]
 impl Outbound for TuicOutbound {
 	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let mut tcp = self.connect_tcp(&ctx.target).await?;
+		let (send, recv) = self
+			.resumption
+			.open_with_data(&ctx.target, self.demand.current(&self.connection), Some(stream.as_mut()))
+			.await?;
+		let mut tcp = tokio::io::join(recv, send);
 		let (_, _, err) = wind_core::io::copy_io(&mut stream, &mut tcp).await;
 		if let Some(e) = err {
 			return Err(e.into());
@@ -630,20 +833,39 @@ impl Outbound for TuicOutbound {
 	}
 
 	async fn handle_udp(&self, _ctx: FlowContext, client_stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
-		association::run(
+		let ready = self.demand.current(&self.connection);
+		tokio::pin!(ready);
+		let (conn, provisional) = if self.resumption.early_auth {
+			self.resumption.provisional(ready.as_mut()).await?
+		} else {
+			(ready.as_mut().await?.as_ref().clone(), false)
+		};
+		let relay = association::run(
 			&self.ctx,
 			&self.token,
 			&self.udp_session,
 			&self.udp_assoc_counter,
-			self.connection.load_full().as_ref().clone(),
+			conn.clone(),
 			AssociationOptions {
 				mode: self.opts.udp_relay_mode,
 				gc_interval: self.opts.gc_interval,
 				gc_lifetime: self.opts.gc_lifetime,
 			},
 			client_stream,
-		)
-		.await
+		);
+		tokio::pin!(relay);
+		if provisional {
+			// Do not requeue early packets on rejection. The association stays
+			// bound to this connection, even if the supervisor later redials.
+			tokio::select! {
+				result = &mut relay => return result,
+				result = &mut ready => eyre::ensure!(
+					result?.inner().stable_id() == conn.inner().stable_id(),
+					"resumed UDP connection was replaced"
+				),
+			}
+		}
+		relay.await
 	}
 }
 
@@ -858,6 +1080,8 @@ mod transport_option_tests {
 			min_mtu: Some(1280),
 			gso: Some(false),
 			pmtu: Some(false),
+			#[cfg(wind_quinn_early_auth)]
+			idle_padding_threshold: None,
 		};
 		let mut transport = quinn::TransportConfig::default();
 		opts.apply(&mut transport).unwrap();

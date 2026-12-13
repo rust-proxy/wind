@@ -64,3 +64,119 @@ index 84f797e..8357e63 100644
      fn export_keying_material(
          &self,
          output: &mut [u8],
+diff --git a/src/config/transport.rs b/src/config/transport.rs
+--- a/src/config/transport.rs
++++ b/src/config/transport.rs
+@@ -45,6 +45,7 @@
+
+     pub(crate) persistent_congestion_threshold: u32,
+     pub(crate) keep_alive_interval: Option<Duration>,
++    pub(crate) idle_padding_interval: Option<Duration>,
+     pub(crate) crypto_buffer_size: usize,
+     pub(crate) allow_spin: bool,
+     pub(crate) datagram_receive_buffer_size: Option<usize>,
+@@ -274,6 +275,13 @@
+     /// peers to be effective.
+     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
+         self.keep_alive_interval = value;
++        self
++    }
++
++    /// Pad the first client 1-RTT application datagram after inactivity to at
++    /// least 1200 bytes. Never schedules traffic. None (default) or zero disables it.
++    pub fn idle_padding_interval(&mut self, value: Option<Duration>) -> &mut Self {
++        self.idle_padding_interval = value.filter(|v| !v.is_zero());
+         self
+     }
+
+@@ -400,6 +408,7 @@
+
+             persistent_congestion_threshold: 3,
+             keep_alive_interval: None,
++            idle_padding_interval: None,
+             crypto_buffer_size: 16 * 1024,
+             allow_spin: true,
+             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+@@ -437,6 +446,7 @@
+             max_outgoing_bytes_per_second,
+             persistent_congestion_threshold,
+             keep_alive_interval,
++            idle_padding_interval,
+             crypto_buffer_size,
+             allow_spin,
+             datagram_receive_buffer_size,
+@@ -473,6 +483,7 @@
+                 persistent_congestion_threshold,
+             )
+             .field("keep_alive_interval", keep_alive_interval)
++            .field("idle_padding_interval", idle_padding_interval)
+             .field("crypto_buffer_size", crypto_buffer_size)
+             .field("allow_spin", allow_spin)
+             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+diff --git a/src/connection/mod.rs b/src/connection/mod.rs
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -189,6 +189,8 @@
+     accepted_0rtt: bool,
+     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
+     permit_idle_reset: bool,
++    /// Authenticated receive or outgoing application traffic, independent of the idle timer.
++    last_path_activity: Instant,
+     /// Negotiated idle timeout
+     idle_timeout: Option<Duration>,
+     /// The time we send next bundled ACK
+@@ -325,6 +327,7 @@
+             next_crypto: None,
+             accepted_0rtt: false,
+             permit_idle_reset: true,
++            last_path_activity: now,
+             idle_timeout: match config.max_idle_timeout {
+                 None | Some(VarInt(0)) => None,
+                 Some(dur) => Some(Duration::from_millis(dur.0)),
+@@ -954,6 +957,22 @@
+             );
+             pad_datagram |= sent.requires_padding;
+
++            // Pad before encryption. An ACK, FIN-only frame or probe must not
++            // consume the first application write after a quiet period.
++            if let Some(interval) = self.config.idle_padding_interval
++                && self.side.is_client()
++                && builder.short_header
++                && self.state.is_established()
++                && (sent.has_datagram || sent.stream_frames.iter().any(|f| !f.offsets.is_empty()))
++            {
++                if now.saturating_duration_since(self.last_path_activity) >= interval
++                    && buf_capacity >= datagram_start + MIN_INITIAL_SIZE as usize
++                {
++                    builder.pad_to(MIN_INITIAL_SIZE);
++                }
++                self.last_path_activity = now;
++            }
++
+             if sent.largest_acked.is_some() {
+                 self.spaces[space_id].pending_acks.acks_sent();
+                 self.timers.stop(Timer::MaxAckDelay);
+@@ -2087,6 +2106,7 @@
+         is_1rtt: bool,
+     ) {
+         self.total_authed_packets += 1;
++        self.last_path_activity = now;
+         self.reset_keep_alive(now);
+         self.reset_idle_timeout(now, space_id);
+         self.permit_idle_reset = true;
+@@ -3608,6 +3628,7 @@
+                 false => break,
+             }
+         }
++        sent.has_datagram = sent_datagrams;
+         if self.datagrams.send_blocked && sent_datagrams {
+             self.events.push_back(Event::DatagramsUnblocked);
+             self.datagrams.send_blocked = false;
+@@ -4376,6 +4397,7 @@
+     /// Whether the packet contains non-retransmittable frames (like datagrams)
+     non_retransmits: bool,
+     requires_padding: bool,
++    has_datagram: bool,
+ }
+
+ impl SentFrames {

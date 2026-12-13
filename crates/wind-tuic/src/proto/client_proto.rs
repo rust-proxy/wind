@@ -88,9 +88,13 @@ async fn send_uni<C: QuicConnection>(conn: &C, prefix: &[u8], payload: &[u8]) ->
 	Ok(())
 }
 
+pub(crate) fn encode_connect<'a>(addr: &TargetAddr, out: &'a mut [u8]) -> Result<&'a [u8]> {
+	with_address(Some(addr), |address| encode(FrameBody::Connect(address), out))
+}
+
 pub async fn open_connect_stream<C: QuicConnection>(conn: &C, addr: &TargetAddr) -> Result<(C::SendStream, C::RecvStream)> {
 	let mut scratch = [0; 2 + wire::MAX_ADDRESS_LEN];
-	let prefix = with_address(Some(addr), |address| encode(FrameBody::Connect(address), &mut scratch))?;
+	let prefix = encode_connect(addr, &mut scratch)?;
 	let (mut send, recv) = conn.open_bi().await?;
 	send.write_all(prefix).await?;
 	Ok((send, recv))

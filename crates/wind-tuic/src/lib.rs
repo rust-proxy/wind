@@ -12,8 +12,13 @@
 //! `uv run patches/early-auth/prepare.py` and pass
 //! `--config patches/early-auth.toml` to Cargo on both peers. Enable
 //! `zero_rtt_handshake` on the client and `zero_rtt` on the server.
-//! Only Authenticate is sent early. The server waits for TLS Finished
-//! before admitting a user. QUIC rejection triggers ordinary authentication.
+//! Resumption permits early CONNECT headers. Opt into early relay with
+//! `new_with_transport_and_auth` and inbound `early_auth` on both peers.
+//! This permits replayable TCP and UDP side effects before TLS Finished.
+//! The client retries at most 16 KiB of TCP data only on explicit QUIC
+//! rejection. It never requeues early UDP packets or retries ambiguous writes.
+//! Client `idle_padding_threshold` optionally pads the first application
+//! datagram after inactivity to at least 1200 bytes without generating traffic.
 //! A legacy server that accepts 0-RTT but only knows the ordinary exporter
 //! cannot verify early tokens.
 

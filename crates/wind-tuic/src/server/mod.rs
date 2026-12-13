@@ -680,6 +680,12 @@ pub async fn serve_connection_with_gc<C, CB>(
 								let Some(prefix) = read_prefix(&mut recv).await else { return };
 								let recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
 								if is_tuic_prefix(prefix) {
+									#[cfg(all(test, wind_quinn_early_auth, feature = "quinn", feature = "client"))]
+									if prefix[1] == CommandTag::Connect as u8
+										&& let Some(peer) = conn.conn.peer_addr()
+									{
+										let _ = CONNECT_PREFIX.send((peer, std::time::Instant::now()));
+									}
 									if let Err(e) = handle_bi_stream(conn, send, recv, cb).await {
 										error!("Bi stream error: {e:?}");
 									}
@@ -828,6 +834,12 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 	Ok(())
 }
 
+// Observe the two-byte CONNECT prefix before the admission wait in the
+// loopback latency and ordering tests. Never read the address ahead of auth.
+#[cfg(all(test, wind_quinn_early_auth, feature = "quinn", feature = "client"))]
+pub(crate) static CONNECT_PREFIX: std::sync::LazyLock<tokio::sync::broadcast::Sender<(SocketAddr, std::time::Instant)>> =
+	std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
 async fn handle_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 	connection: Arc<InboundCtx<C>>,
 	send: C::SendStream,
@@ -966,26 +978,29 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 	#[cfg(not(wind_quinn_early_auth))]
 	let early_match = false;
 
-	// Early exporters are replayable. Even a matching token must not trigger
-	// admission hooks, publish identity or release traffic before Finished.
-	if connection.conn.authenticated().await.is_err() {
-		attempt.abort(b"auth failed");
-		return Err(eyre::eyre!("Invalid authentication"));
-	}
+	// Only an opted-in Quinn listener can supply a replayable early token.
+	// Never admit an unknown user with the dummy credential. Ordinary and
+	// invalid tokens continue through the original Finished check.
+	let token_ok = if early_match && user.is_some() {
+		true
+	} else {
+		if connection.conn.authenticated().await.is_err() {
+			attempt.abort(b"auth failed");
+			return Err(eyre::eyre!("Invalid authentication"));
+		}
 
-	// Do the same work even when a caller can predict the dummy password's
-	// early token. A credential match must not suppress the ordinary export.
-	let mut expected = [0u8; 32];
-	if connection
-		.conn
-		.export_keying_material(&mut expected, uuid.as_bytes(), &password_bytes)
-		.await
-		.is_err()
-	{
-		attempt.abort(b"auth failed");
-		return Err(eyre::eyre!("Invalid authentication"));
-	}
-	let token_ok = early_match | tokens_match(&token, &expected);
+		let mut expected = [0u8; 32];
+		if connection
+			.conn
+			.export_keying_material(&mut expected, uuid.as_bytes(), &password_bytes)
+			.await
+			.is_err()
+		{
+			attempt.abort(b"auth failed");
+			return Err(eyre::eyre!("Invalid authentication"));
+		}
+		tokens_match(&token, &expected)
+	};
 	let Some(user) = user.filter(|_| token_ok) else {
 		attempt.reject_credentials();
 		return Err(eyre::eyre!("Invalid authentication"));
