@@ -91,6 +91,17 @@ impl RuleSet {
 		if !valid_set_name(&name) || !names.insert(name.clone()) {
 			return Err(GeoDataError::Decode(format!("invalid or duplicate RULE-SET name {name:?}")));
 		}
+		self.normalize(&name)?;
+		if self.has_domains() {
+			sites.entry(name.clone()).or_default().insert(Vec::new(), self.domains);
+		}
+		if !self.networks.v4.is_empty() || !self.networks.v6.is_empty() {
+			ips.insert(name, self.networks);
+		}
+		Ok(())
+	}
+
+	pub(super) fn normalize(&mut self, name: &str) -> Result<(), GeoDataError> {
 		if !self.has_domains() && !self.has_networks() {
 			return Err(GeoDataError::Decode(format!("empty RULE-SET {name}")));
 		}
@@ -107,10 +118,6 @@ impl RuleSet {
 			if self.domains.lists().into_iter().flatten().any(|s| s.is_empty()) {
 				return Err(GeoDataError::Decode(format!("empty domain matcher in RULE-SET {name}")));
 			}
-			sites.entry(name.clone()).or_default().insert(Vec::new(), self.domains);
-		}
-		if !self.networks.v4.is_empty() || !self.networks.v6.is_empty() {
-			ips.insert(name, self.networks);
 		}
 		Ok(())
 	}
@@ -166,8 +173,8 @@ impl<'a> GeoDataBuilder<'a> {
 		self
 	}
 
-	/// Decode only on a cache miss. Use the ACL importer for compound
-	/// predicates.
+	/// Decode only on a cache miss. Compound predicates compile to a mapped
+	/// rule program.
 	pub fn rule_set_bytes(mut self, name: impl Into<String>, format: RuleSetFormat, bytes: &'a [u8]) -> Self {
 		self.sources
 			.push(Source::File(name.into().to_ascii_uppercase(), format, bytes));
@@ -229,6 +236,7 @@ impl<'a> GeoDataBuilder<'a> {
 		let mut names = BTreeSet::new();
 		let mut set_sites = SiteGroups::new();
 		let mut set_ips = BTreeMap::new();
+		let mut programs = BTreeMap::new();
 		for source in self.sources {
 			match source {
 				#[cfg(feature = "dat")]
@@ -247,11 +255,17 @@ impl<'a> GeoDataBuilder<'a> {
 				Source::AsnMmdb(bytes) => mmdb::asns(bytes, &mut asns)?,
 				Source::Set(name, set) => set.register(name, &mut names, &mut set_sites, &mut set_ips)?,
 				Source::File(name, format, bytes) => {
-					let set = format
-						.decode(bytes)
-						.and_then(|expr| expr.into_set())
-						.map_err(|e| GeoDataError::Decode(format!("RULE-SET {name} ({format:?}): {e}")))?;
-					set.register(name, &mut names, &mut set_sites, &mut set_ips)?;
+					let context = |e| GeoDataError::Decode(format!("RULE-SET {name} ({format:?}): {e}"));
+					match format.decode(bytes).map_err(context)? {
+						super::RuleSetExpr::Destination(set) => set.register(name, &mut names, &mut set_sites, &mut set_ips)?,
+						expr => {
+							if !valid_set_name(&name) || !names.insert(name.clone()) {
+								return Err(GeoDataError::Decode(format!("invalid or duplicate RULE-SET name {name:?}")));
+							}
+							let program = super::program::compile(expr).map_err(context)?;
+							programs.insert(name, program);
+						}
+					}
 				}
 			}
 		}
@@ -267,10 +281,10 @@ impl<'a> GeoDataBuilder<'a> {
 				.collect();
 			Some(super::finish_ips(entries).map(|index| (format!("{bucket:06X}"), index)))
 		});
-		blocks::encode(data, sets, buckets, fingerprint)
+		blocks::encode(data, sets, buckets, programs, fingerprint)
 	}
 
-	/// Build a memory-only v3 snapshot.
+	/// Build a memory-only v4 snapshot.
 	pub fn build(self) -> Result<GeoData, GeoDataError> {
 		let fingerprint = self.fingerprint();
 		GeoData::memory(self.encode(&fingerprint)?)

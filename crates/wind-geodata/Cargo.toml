@@ -24,6 +24,7 @@ sing-box-json = ["dep:serde", "dep:serde_json"]
 all-formats = ["dat", "mmdb", "mrs", "srs", "clash-yaml", "clash-text", "sing-box-json"]
 
 [dependencies]
+wind-rule.workspace = true
 arrayvec = "0.7"
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 geosite-rs = { version = "0.1.6", optional = true }

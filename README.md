@@ -158,7 +158,7 @@ Use `build()` for memory-only storage, `open_or_build(path)` for cache reuse or 
 
 ### Importing external rule sets
 
-Enable the input formats you need on `wind-geodata`. Its default features are `dat` and `mmdb`. With `default-features = false` you can still build native rule sets and read any v3 snapshot. A snapshot reader needs no source decoders.
+Enable the input formats you need on `wind-geodata`. Its default features are `dat` and `mmdb`. With `default-features = false` you can still build native rule sets and read any v4 snapshot. A snapshot reader needs no source decoders.
 
 | Cargo feature | Input | Builder method or `RuleSetFormat` |
 | --- | --- | --- |
@@ -172,7 +172,7 @@ Enable the input formats you need on `wind-geodata`. Its default features are `d
 
 Choose `ClashBehavior::Domain`, `IpCidr` or `Classical` for the two Clash formats. Domain lists distinguish `+.example.org` (apex and descendants), `.example.org` (descendants only) and `*.example.org` (one extra label). The `all-formats` feature enables every decoder on `wind-geodata`. For direct ACL imports, `wind-acl` forwards the five rule-set features individually or together through its own `all-formats` feature.
 
-Use `GeoData::builder().rule_set_bytes` for unions of destination domains, suffixes, keywords, regexes and IP ranges. The builder borrows the bytes and decodes them on a cache miss. The following example uses `mrs` and `sing-box-json`.
+`GeoData::builder().rule_set_bytes` borrows the input and decodes it on a cache miss. Destination unions use domain and IP indexes. Logical groups, inversion, TCP/UDP, source networks and port ranges compile to independent rule programs in the same file. The following example uses `mrs` and `sing-box-json`.
 
 ```rust
 use std::{path::Path, sync::Arc};
@@ -182,16 +182,16 @@ use wind_geodata::{GeoData, RuleSetFormat};
 fn import_rules(mrs: &[u8], json: &[u8], path: &Path) -> eyre::Result<AclEngine> {
     let db = GeoData::builder()
         .rule_set_bytes("media", RuleSetFormat::Mrs, mrs)
+        .rule_set_bytes("restricted", RuleSetFormat::SingBoxJson, json)
         .open_or_build(path)?;
     AclEngine::builder("direct")
         .geodata(Arc::new(db))
-        .rule_set_bytes("restricted", RuleSetFormat::SingBoxJson, json)?
         .clash_rules(["RULE-SET,restricted,REJECT,no-resolve", "RULE-SET,media,proxy,no-resolve"])?
         .build()
 }
 ```
 
-Use the ACL builder for logical groups, inversion, TCP/UDP, source networks and port ranges. It binds these predicates in memory during policy construction. Names must be unique across both builders. Configure a resolver for destination IP rules that need DNS. Unsupported rule items such as DNS query types, AdGuard filters and platform conditions return errors. External rule-set input and decompressed binary data are each limited to 128 MiB.
+On subsequent runs, `GeoData::open(path)` needs no original files or decoders. The ACL engine binds referenced programs and executes short-circuit tests directly on the mapping. `AclEngineBuilder::rule_set_bytes` remains a memory-only shortcut. Names must be unique across both builders. Configure a resolver for destination IP rules that need DNS. Unsupported rule items such as DNS query types, AdGuard filters and platform conditions return errors. External rule-set input and decompressed binary data are each limited to 128 MiB.
 
 ### Loading GeoData
 
@@ -200,16 +200,16 @@ Use the ACL builder for logical groups, inversion, TCP/UDP, source networks and 
 | `GeoData::open_or_build(geosite, geoip, path)` | Reuse a cache across restarts. Supply both original `.dat` byte slices on every call. |
 | `GeoData::build_and_open(geosite, geoip, path)` | Force a rebuild and map the result. |
 | `GeoData::from_bytes(geosite, geoip)` | Compile the two `.dat` byte slices entirely in memory without creating a file. |
-| `GeoData::open(path)` | Memory-map an existing v3 snapshot without the original inputs. |
-| `GeoData::from_snapshot_bytes(bytes)` | Copy the v3 directory and data blocks into aligned memory. Build derived indexes on demand. |
+| `GeoData::open(path)` | Memory-map an existing v4 snapshot without the original inputs. |
+| `GeoData::from_snapshot_bytes(bytes)` | Copy the v4 directory and data blocks into aligned memory. Build derived indexes on demand. |
 
-Wind maps one v3 file. `open` validates only the header and directory. GeoSite tags, GeoIP countries, ASN buckets and the domain and IP parts of named sets have independent offsets, lengths and SHA-256 checksums. Each ASN bucket covers up to 256 consecutive numbers. On first use, Wind checks the block checksum, validates the `rkyv` archive and checks its names, offsets and ordering. Subsequent bindings share the validated block.
+Wind maps one v4 file. `open` validates only the header and directory. GeoSite tags, GeoIP countries, ASN buckets, rule programs and the domain and IP parts of named sets have independent offsets, lengths and SHA-256 checksums. Each ASN bucket covers up to 256 consecutive numbers. On first use, Wind checks the block checksum, validates the `rkyv` archive and checks its names, offsets and ordering. For programs it also checks jump targets, row IDs and DNS requirements. Subsequent bindings share the validated block.
 
-The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite`, `try_bind_geoip`, `try_bind_asn` and `try_bind_rule_set` report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup`, `try_geoip_lookup`, `try_asn_lookup` and `try_rule_set_lookup` for fallible direct queries. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
+The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite`, `try_bind_geoip`, `try_bind_asn`, `try_bind_rule_program` and `try_bind_rule_set` report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup`, `try_geoip_lookup`, `try_asn_lookup` and `try_rule_set_lookup` for fallible direct queries. For contextual sets use `try_bind_rule_program` with a full flow context. `try_bind_rule_set` and `try_rule_set_lookup` accept only destination unions. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
 
 Wind appends per-category DFA tables and ordered ACL indexes on demand. Each appended block has its own directory record and checksum. Wind rebuilds damaged indexes and uses memory for missing tables when the file is read-only or the 128 MiB append budget is full. Never overwrite or truncate mapped bytes.
 
-Use a cache path separate from the input files. Pass the original sources to `open_or_build` to replace a v1 or v2 cache, refresh stale data or repair a damaged header or directory. If binding reports a damaged data block, use `build_and_open` to rebuild the file from those inputs.
+Use a cache path separate from the input files. Pass the original sources to `open_or_build` to replace a v1, v2 or v3 cache, refresh stale data or repair a damaged header or directory. If binding reports a damaged data block, use `build_and_open` to rebuild the file from those inputs.
 
 ## QUIC backends
 

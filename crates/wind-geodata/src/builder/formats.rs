@@ -1,4 +1,4 @@
-//! Import adapters normalize destination unions for the v3 snapshot. Keep
+//! Import adapters normalize destination unions for the snapshot. Keep
 //! richer predicates explicit so ACL consumers can preserve their semantics.
 use super::RuleSet;
 use crate::GeoDataError;
@@ -98,9 +98,7 @@ impl RuleSetExpr {
 	pub fn into_set(self) -> Result<RuleSet, GeoDataError> {
 		match self {
 			Self::Destination(set) => Ok(set),
-			_ => Err(invalid(
-				"compound or contextual rule set requires AclEngineBuilder::rule_set_bytes",
-			)),
+			_ => Err(invalid("contextual rule set cannot be reduced to a destination union")),
 		}
 	}
 

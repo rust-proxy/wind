@@ -22,7 +22,7 @@ fn import(format: Format, bytes: &[u8]) -> GeoData {
 	drop(build());
 	drop(build());
 	let data = std::fs::read(path).unwrap();
-	assert_eq!(&data[8..12], &3u32.to_le_bytes());
+	assert_eq!(&data[8..12], &4u32.to_le_bytes());
 	GeoData::from_snapshot_bytes(&data).unwrap()
 }
 
@@ -113,8 +113,6 @@ fn sing_json_unions_scalars_lists_and_nested_or() {
 	for bad in [
 		r#"{"version":6,"rules":[{"domain":"a"}]}"#,
 		r#"{"version":1,"rules":[{"domain":"a","unknown":true}]}"#,
-		r#"{"version":1,"rules":[{"domain":"a","invert":true}]}"#,
-		r#"{"version":2,"rules":[{"ip_cidr":"192.0.2.1","port":80}]}"#,
 	] {
 		assert!(
 			GeoData::builder()
@@ -224,4 +222,70 @@ fn srs_versions_ranges_and_logical_constraints() {
 	] {
 		assert!(Format::Srs.decode(&encode(3, data)).is_err());
 	}
+}
+
+#[cfg(feature = "sing-box-json")]
+#[test]
+fn program_dfas_and_bindings_survive_reopen_and_atomic_replacement() {
+	use std::sync::Arc;
+
+	use wind_geodata::RuleSet;
+	use wind_rule::MatchContext;
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("geo.rkyv");
+	let build = |port| {
+		let raw = format!(r#"{{"version":2,"rules":[{{"domain_regex":"^node[0-9]+$","port":{port}}}]}}"#);
+		GeoData::builder()
+			.rule_set("plain", RuleSet::new().domain_regex("^plain$"))
+			.rule_set_bytes("web", Format::SingBoxJson, raw.as_bytes())
+			.rule_set_bytes(
+				"allow",
+				Format::SingBoxJson,
+				br#"{"version":1,"rules":[{"domain":"allow","invert":true}]}"#,
+			)
+			.open_or_build(&path)
+			.unwrap()
+	};
+	let query = |db: &Arc<GeoData>| {
+		assert!(db.try_rule_set_lookup("plain", Some("plain"), None).unwrap());
+		assert!(!db.rule_set_has_ip("web"));
+		db.try_bind_rule_program("WEB").unwrap().unwrap()
+	};
+	let check = |program: &wind_geodata::BoundProgram, name, port| {
+		let ctx = MatchContext {
+			domain: Some(name),
+			dst_port: Some(port),
+			network: Some(wind_rule::NetworkType::Udp),
+			..Default::default()
+		};
+		program.matches(&ctx)
+	};
+	let db = Arc::new(build(443));
+	let before = std::fs::metadata(&path).unwrap().len();
+	let first = query(&db);
+	assert!(check(&first, "NODE3.", 443));
+	assert!(!check(&first, "plain", 443));
+	let inverted = db.try_bind_rule_program("allow").unwrap().unwrap();
+	assert!(!check(&inverted, "allow", 25));
+	assert!(check(&inverted, "other", 25));
+	drop(db);
+	let bytes = std::fs::read(&path).unwrap();
+	assert!(bytes.len() as u64 > before);
+	for db in [
+		GeoData::open(&path).unwrap(),
+		GeoData::from_snapshot_bytes(&bytes).unwrap(),
+		build(443),
+	] {
+		let db = Arc::new(db);
+		let again = query(&db);
+		assert!(!check(&again, "allow", 25));
+		assert!(check(&again, "node1", 443));
+	}
+	assert_eq!(std::fs::read(&path).unwrap(), bytes);
+	let changed = query(&Arc::new(build(80)));
+	assert!(check(&first, "node2", 443));
+	assert!(!check(&changed, "node2", 443));
+	assert!(check(&changed, "node2", 80));
+	assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

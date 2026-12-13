@@ -37,6 +37,8 @@ pub enum Match {
 	Never,
 	/// A GeoSite category with its attribute filters resolved at build time.
 	GeoSite(Arc<GeoSite>),
+	/// A short-circuit rule program evaluated directly from its snapshot.
+	Program(Arc<wind_geodata::BoundProgram>),
 	/// A country bound to a snapshot and the endpoint it should test.
 	GeoIp { side: Side, country: Arc<GeoIp> },
 

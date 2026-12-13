@@ -24,6 +24,7 @@ pub(crate) enum Leaf<'a> {
     Port(Side, &'a RangeInclusive<u16>),
     Proto(NetworkType),
     GeoSite(&'a Arc<GeoSite>),
+    Program(&'a Arc<wind_geodata::BoundProgram>),
     GeoIp(Side, &'a Arc<GeoIp>),
     #[cfg(verus_only)]
     Predicate(&'a Arc<Rule>),
@@ -179,6 +180,7 @@ pub(crate) fn evaluate<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
         Match::Not(x) => !evaluate(x, sets, f, oracle),
         Match::Always => true,
         Match::Never => false,
+        Match::Program(program) => leaf(Leaf::Program(program), f),
         Match::GeoSite(site) => f.domain && leaf(Leaf::GeoSite(site), f),
         Match::GeoIp {side, country} => f.has_ip(*side) && leaf(Leaf::GeoIp(*side, country), f),
         Match::Domain(DomainTest::Exact(d)) => f.domain && leaf(Leaf::Exact(d), f),

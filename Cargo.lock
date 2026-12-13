@@ -6060,6 +6060,7 @@ dependencies = [
  "thiserror 2.0.21",
  "ureq 3.6.0",
  "vstd",
+ "wind-rule",
  "zstd",
 ]
 

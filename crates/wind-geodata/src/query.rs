@@ -221,7 +221,7 @@ impl<'a> GeoSiteDomain<'a> {
 	}
 
 	#[inline]
-	fn normalized(&self) -> Option<&str> {
+	pub(crate) fn normalized(&self) -> Option<&str> {
 		if let Some(host) = self.lowercase.get() {
 			return Some(host);
 		}
@@ -342,7 +342,19 @@ impl GeoData {
 		|number, ip| self.try_asn_lookup(number, ip).unwrap_or(false)
 	}
 
+	// The destination-only API cannot represent inversion or missing flow
+	// fields. In particular, a missing port must not turn NOT(port) into a hit.
+	fn require_union(&self, name: &str) -> Result<(), GeoDataError> {
+		if self.program(name)?.is_some() {
+			return Err(GeoDataError::Validate(format!(
+				"RULE-SET {name} requires a flow context, use try_bind_rule_program"
+			)));
+		}
+		Ok(())
+	}
+
 	pub fn try_bind_rule_set(self: &Arc<Self>, name: &str) -> Result<Option<BoundRuleSet>, GeoDataError> {
+		self.require_union(name)?;
 		let domains = self.set_site(name)?.map(|(index, block)| {
 			Arc::new(GeoSite {
 				db: self.clone(),
@@ -356,6 +368,7 @@ impl GeoData {
 	}
 
 	pub fn try_rule_set_lookup(&self, name: &str, domain: Option<&str>, ip: Option<IpAddr>) -> Result<bool, GeoDataError> {
+		self.require_union(name)?;
 		let site = self.set_site(name)?;
 		let net = self.set_ip(name)?;
 		Ok(site
@@ -450,7 +463,7 @@ impl ArchivedGeoSiteIndex {
 		)
 	}
 
-	fn group_matches(
+	pub(crate) fn group_matches(
 		&self,
 		cat: &ArchivedCategoryInfo,
 		domain: &str,
@@ -530,10 +543,13 @@ impl ArchivedGeoIpIndex {
 	}
 
 	pub(crate) fn contains_at(&self, idx: usize, ip: IpAddr) -> bool {
-		let c = &self.countries[idx];
 		// Dispatch by endpoint identity so an IPv4-mapped IPv6 spelling cannot
 		// bypass the IPv4 ranges used by GeoIP policy.
-		let ip = ip.to_canonical();
+		self.contains_literal(idx, ip.to_canonical())
+	}
+
+	pub(crate) fn contains_literal(&self, idx: usize, ip: IpAddr) -> bool {
+		let c = &self.countries[idx];
 		match ip {
 			std::net::IpAddr::V4(v4) => {
 				let addr = u32::from(v4);

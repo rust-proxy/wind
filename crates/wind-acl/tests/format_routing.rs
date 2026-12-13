@@ -4,8 +4,34 @@ use std::sync::Arc;
 
 use wind_acl::AclEngine;
 use wind_core::{FlowContext, RouteAction, Router, hooks::Protocol, types::TargetAddr};
-use wind_geodata::RuleSetFormat as Format;
+use wind_geodata::{GeoData, RuleSetFormat as Format};
 use wind_rule::NetworkType;
+
+fn engines(name: &str, format: Format, bytes: &[u8]) -> [AclEngine; 2] {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("geo.rkyv");
+	drop(
+		GeoData::builder()
+			.rule_set_bytes(name, format, bytes)
+			.open_or_build(&path)
+			.unwrap(),
+	);
+	let data = Arc::new(GeoData::open(&path).unwrap());
+	assert!(data.has_rule_set(name));
+	assert!(data.try_bind_rule_set(name).is_err());
+	assert!(data.try_rule_set_lookup(name, None, None).is_err());
+	[
+		AclEngine::builder("direct").rule_set_bytes(name, format, bytes).unwrap(),
+		AclEngine::builder("direct").geodata(data),
+	]
+	.map(|builder| {
+		builder
+			.clash_rules([format!("RULE-SET,{name},REJECT")])
+			.unwrap()
+			.build()
+			.unwrap()
+	})
+}
 
 fn request(domain: &str, port: u16) -> FlowContext {
 	FlowContext {
@@ -29,30 +55,25 @@ async fn nested_conditions_bind_source_network_ports_and_inversion() {
 			{"domain":"allowed.test","invert":true}
 		]}
 	]}"#;
-	let engine = AclEngine::builder("direct")
-		.rule_set_bytes("Blocked", Format::SingBoxJson, raw)
-		.unwrap()
-		.clash_rules(["RULE-SET,blocked,REJECT"])
-		.unwrap()
-		.build()
-		.unwrap();
-	let direct = RouteAction::Forward("direct".into());
-	for port in [80, 443, 8000, 9000] {
-		assert!(matches!(
-			engine.route(&request("sub.test", port)).await.unwrap(),
-			RouteAction::Reject(_)
-		));
+	for engine in engines("Blocked", Format::SingBoxJson, raw) {
+		let direct = RouteAction::Forward("direct".into());
+		for port in [80, 443, 8000, 9000] {
+			assert!(matches!(
+				engine.route(&request("sub.test", port)).await.unwrap(),
+				RouteAction::Reject(_)
+			));
+		}
+		assert_eq!(engine.route(&request("allowed.test", 443)).await.unwrap(), direct);
+		assert_eq!(engine.route(&request("sub.test", 7000)).await.unwrap(), direct);
+		let mut ctx = request("sub.test", 443);
+		ctx.network = NetworkType::Udp;
+		assert_eq!(engine.route(&ctx).await.unwrap(), direct);
+		ctx.network = NetworkType::Tcp;
+		ctx.source = Some("203.0.113.1:10000".parse().unwrap());
+		assert_eq!(engine.route(&ctx).await.unwrap(), direct);
+		ctx.source = Some("192.0.2.12:9999".parse().unwrap());
+		assert_eq!(engine.route(&ctx).await.unwrap(), direct);
 	}
-	assert_eq!(engine.route(&request("allowed.test", 443)).await.unwrap(), direct);
-	assert_eq!(engine.route(&request("sub.test", 7000)).await.unwrap(), direct);
-	let mut ctx = request("sub.test", 443);
-	ctx.network = NetworkType::Udp;
-	assert_eq!(engine.route(&ctx).await.unwrap(), direct);
-	ctx.network = NetworkType::Tcp;
-	ctx.source = Some("203.0.113.1:10000".parse().unwrap());
-	assert_eq!(engine.route(&ctx).await.unwrap(), direct);
-	ctx.source = Some("192.0.2.12:9999".parse().unwrap());
-	assert_eq!(engine.route(&ctx).await.unwrap(), direct);
 }
 
 #[cfg(feature = "sing-box-json")]
@@ -101,18 +122,13 @@ async fn classical_rules_match_without_an_embedded_action() {
 		Format::ClashYaml(Classical),
 		b"payload: ['DST-PORT,8080','DOMAIN-SUFFIX,example.org']".as_slice(),
 	);
-	let engine = AclEngine::builder("direct")
-		.rule_set_bytes("deny", format, bytes)
-		.unwrap()
-		.clash_rules(["RULE-SET,deny,REJECT"])
-		.unwrap()
-		.build()
-		.unwrap();
-	for (name, port, yes) in [("x.test", 8080, true), ("x.example.org", 80, true), ("x.test", 80, false)] {
-		assert_eq!(
-			matches!(engine.route(&request(name, port)).await.unwrap(), RouteAction::Reject(_)),
-			yes
-		);
+	for engine in engines("deny", format, bytes) {
+		for (name, port, yes) in [("x.test", 8080, true), ("x.example.org", 80, true), ("x.test", 80, false)] {
+			assert_eq!(
+				matches!(engine.route(&request(name, port)).await.unwrap(), RouteAction::Reject(_)),
+				yes
+			);
+		}
 	}
 }
 
@@ -120,17 +136,12 @@ async fn classical_rules_match_without_an_embedded_action() {
 #[tokio::test]
 async fn classical_no_resolve_uses_only_known_addresses() {
 	let format = Format::ClashText(wind_geodata::ClashBehavior::Classical);
-	let engine = AclEngine::builder("direct")
-		.rule_set_bytes("lan", format, b"IP-CIDR,192.0.2.0/24,no-resolve")
-		.unwrap()
-		.clash_rules(["RULE-SET,lan,REJECT"])
-		.unwrap()
-		.build()
-		.unwrap();
-	let mut flow = request("example.org", 443);
-	assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Forward(_)));
-	flow.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
-	assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Reject(_)));
+	for engine in engines("lan", format, b"IP-CIDR,192.0.2.0/24,no-resolve") {
+		let mut flow = request("example.org", 443);
+		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Forward(_)));
+		flow.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
+		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Reject(_)));
+	}
 	for bad in ["DST-PORT,80,forward", "NOT,((RULE-SET,missing))", "AND,()"] {
 		let result = AclEngine::builder("direct")
 			.rule_set_bytes("bad", format, bad.as_bytes())
@@ -147,19 +158,102 @@ async fn binary_logical_predicate_preserves_and_not() {
 	use std::io::Write;
 	let mut compressed = flate2::write::ZlibEncoder::new(b"SRS\x03".to_vec(), flate2::Compression::fast());
 	compressed.write_all(&bytes).unwrap();
+	for engine in engines("deny", Format::Srs, &compressed.finish().unwrap()) {
+		let mut ctx = request("example.org", 443);
+		assert!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Reject(_)));
+		ctx.network = NetworkType::Udp;
+		assert!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Forward(_)));
+		assert!(matches!(
+			engine.route(&request("example.org", 80)).await.unwrap(),
+			RouteAction::Forward(_)
+		));
+	}
+}
+
+#[cfg(feature = "sing-box-json")]
+#[tokio::test]
+async fn program_preserves_dns_boundary_and_outer_negation() {
+	let raw = br#"{"version":2,"rules":[{"ip_cidr":"192.0.2.1","port":80}]}"#;
+	for engine in engines("web", Format::SingBoxJson, raw) {
+		assert!(engine.route(&request("a.test", 80)).await.is_err());
+		let mut flow = request("a.test", 80);
+		flow.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 80);
+		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Reject(_)));
+		flow.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
+		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Forward(_)));
+	}
+	let data = Arc::new(
+		GeoData::builder()
+			.rule_set_bytes("web", Format::SingBoxJson, raw)
+			.build()
+			.unwrap(),
+	);
 	let engine = AclEngine::builder("direct")
-		.rule_set_bytes("deny", Format::Srs, &compressed.finish().unwrap())
-		.unwrap()
-		.clash_rules(["RULE-SET,deny,REJECT"])
+		.geodata(data)
+		.clash_rules(["NOT,((RULE-SET,WeB)),REJECT,no-resolve"])
 		.unwrap()
 		.build()
 		.unwrap();
-	let mut ctx = request("example.org", 443);
-	assert!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Reject(_)));
-	ctx.network = NetworkType::Udp;
-	assert!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Forward(_)));
 	assert!(matches!(
-		engine.route(&request("example.org", 80)).await.unwrap(),
+		engine.route(&request("a.test", 80)).await.unwrap(),
+		RouteAction::Reject(_)
+	));
+}
+
+#[cfg(feature = "clash-text")]
+#[tokio::test]
+async fn classical_program_binds_referenced_blocks_and_propagates_damage() {
+	use geosite_rs::{Domain, GeoSite, GeoSiteList, encode_geosite};
+	let sites = encode_geosite(GeoSiteList {
+		entry: vec![GeoSite {
+			country_code: "TEST".to_owned(),
+			domain: vec![Domain {
+				r#type: 2,
+				value: "example.org".into(),
+				..Default::default()
+			}],
+		}],
+	});
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("geo.rkyv");
+	let format = Format::ClashText(wind_geodata::ClashBehavior::Classical);
+	let raw = b"AND,((GEOSITE,test),(DOMAIN-WILDCARD,*.example.org),(DST-PORT,443))";
+	let build = || {
+		GeoData::builder()
+			.geosite_dat(&sites)
+			.rule_set_bytes("group", format, raw)
+			.build_and_open(&path)
+			.unwrap()
+	};
+	drop(build());
+	let bytes = std::fs::read(&path).unwrap();
+	let compile = |db| {
+		AclEngine::builder("direct")
+			.geodata(Arc::new(db))
+			.clash_rules(["NOT,((RULE-SET,group)),REJECT"])
+			.unwrap()
+			.build()
+	};
+	let engine = compile(GeoData::open(&path).unwrap()).unwrap();
+	assert!(matches!(
+		engine.route(&request("WWW.Example.ORG.", 443)).await.unwrap(),
 		RouteAction::Forward(_)
 	));
+	assert!(matches!(
+		engine.route(&request("example.org", 443)).await.unwrap(),
+		RouteAction::Reject(_)
+	));
+	drop(engine);
+	let start = (96 + u64::from_le_bytes(bytes[48..56].try_into().unwrap()) as usize).next_multiple_of(16);
+	// The only blocks are the referenced site and the program. The last
+	// aligned chunk starts inside the program, before any trailing padding.
+	for offset in [start, bytes.len() - 16] {
+		let mut damaged = bytes.clone();
+		damaged[offset] ^= 1;
+		std::fs::write(&path, damaged).unwrap();
+		let db = GeoData::open(&path).unwrap();
+		assert!(db.has_rule_set("group"));
+		assert!(compile(db).is_err());
+	}
+	assert!(compile(build()).is_ok());
 }

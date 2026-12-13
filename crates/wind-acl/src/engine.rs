@@ -31,7 +31,6 @@ use crate::{
 	},
 };
 
-mod imports;
 mod phase;
 use phase::Phase;
 
@@ -249,7 +248,7 @@ pub struct AclEngineBuilder {
 	guards: GuardConfig,
 	resolver: Option<Arc<dyn Resolver>>,
 	geodata: Option<Arc<GeoData>>,
-	imports: Vec<(String, wind_geodata::RuleSetExpr)>,
+	imports: Vec<(String, Arc<GeoData>)>,
 	hijack_seen: bool,
 }
 
@@ -315,8 +314,8 @@ impl AclEngineBuilder {
 		self
 	}
 
-	/// Import contextual rules in memory. For domain and IP unions,
-	/// GeoDataBuilder::rule_set_bytes also supports persistent snapshots.
+	/// Compile one import in memory. For persistent storage use
+	/// GeoDataBuilder::rule_set_bytes and pass the snapshot to Self::geodata.
 	pub fn rule_set_bytes(
 		mut self,
 		name: impl Into<String>,
@@ -324,11 +323,8 @@ impl AclEngineBuilder {
 		bytes: &[u8],
 	) -> eyre::Result<Self> {
 		let name = name.into().to_ascii_uppercase();
-		if name.trim() != name || name.is_empty() || name.contains([',', '@']) {
-			eyre::bail!("invalid RULE-SET name {name:?}")
-		}
-		let expr = format.decode(bytes).map_err(|e| eyre::eyre!("RULE-SET {name}: {e}"))?;
-		self.imports.push((name, expr));
+		let data = GeoData::builder().rule_set_bytes(&name, format, bytes).build()?;
+		self.imports.push((name, Arc::new(data)));
 		Ok(self)
 	}
 
@@ -350,17 +346,17 @@ impl AclEngineBuilder {
 		// order and the optimizer preserves first-match-wins semantics.
 		let db = self.geodata.as_ref();
 		let mut bindings = GeoBindings::default();
-		for (name, expr) in self.imports {
-			if bindings.imports.contains_key(&name) || db.is_some_and(|db| db.has_rule_set(&name)) {
+		for (name, data) in self.imports {
+			if bindings.sets.contains_key(&name) || db.is_some_and(|db| db.has_rule_set(&name)) {
 				eyre::bail!("duplicate RULE-SET {name:?}");
 			}
-			let compiled = bindings.import(expr, db).map_err(|e| eyre::eyre!("RULE-SET {name}: {e}"))?;
-			bindings.imports.insert(name, compiled);
+			let compiled = GeoBindings::bind_set(&name, &data, db)?;
+			bindings.sets.insert(name, compiled);
 		}
 		let mut all = Vec::new();
 		let mut split = None;
 		for rule in self.apernet.into_iter().chain(self.raw).chain(self.clash) {
-			let resolve = split.is_none() && needs_destination_ip(&rule, db, &bindings.imports);
+			let resolve = split.is_none() && needs_destination_ip(&rule, db, &bindings.sets);
 			let set = matches!(rule.rule_type, RuleType::RuleSet(_));
 			let mut ir = try_rule_to_ir(rule, |r| bindings.lower(r, db))?;
 			// A top-level mixed set is a union. Its domain half can decide
@@ -399,11 +395,10 @@ impl AclEngineBuilder {
 // handles survive in the compiled rules, never the string lookup tables.
 #[derive(Default)]
 struct GeoBindings {
-	imports: HashMap<String, (Match, bool)>,
+	sets: HashMap<String, (Match, bool)>,
 	sites: HashMap<String, Option<Arc<GeoSite>>>,
 	ips: HashMap<String, Option<Arc<GeoIp>>>,
 	asns: HashMap<u32, Option<Arc<GeoIp>>>,
-	sets: HashMap<String, BoundRuleSet>,
 	missing_geo: bool,
 	missing_asn: bool,
 }
@@ -464,23 +459,26 @@ impl GeoBindings {
 
 	fn set(&mut self, name: String, db: Option<&Arc<GeoData>>) -> eyre::Result<Match> {
 		use std::collections::hash_map::Entry;
-		if let Some((predicate, _)) = self.imports.get(&name.to_ascii_uppercase()) {
-			return Ok(predicate.clone());
-		}
-		let db = db.ok_or_else(|| eyre::eyre!("RULE-SET {name:?} requires AclEngineBuilder::geodata"))?;
-		let set = match self.sets.entry(name) {
+		let bound = match self.sets.entry(name.to_ascii_uppercase()) {
 			Entry::Occupied(entry) => entry.into_mut(),
 			Entry::Vacant(entry) => {
-				let set = db.try_bind_rule_set(entry.key())?.ok_or_else(|| {
-					eyre::eyre!(
-						"unknown RULE-SET {:?}; register it with GeoDataBuilder::rule_set",
-						entry.key()
-					)
-				})?;
-				entry.insert(set)
+				let db = db.ok_or_else(|| eyre::eyre!("RULE-SET {name:?} requires AclEngineBuilder::geodata"))?;
+				entry.insert(Self::bind_set(&name, db, Some(db))?)
 			}
 		};
-		Self::bound_set(set)
+		Ok(bound.0.clone())
+	}
+
+	fn bind_set(name: &str, data: &Arc<GeoData>, selectors: Option<&Arc<GeoData>>) -> eyre::Result<(Match, bool)> {
+		let predicate = if let Some(program) = data.try_bind_rule_program_with(name, selectors)? {
+			Match::Program(Arc::new(program))
+		} else {
+			let set = data
+				.try_bind_rule_set(name)?
+				.ok_or_else(|| eyre::eyre!("unknown RULE-SET {name:?}; register it with GeoDataBuilder::rule_set"))?;
+			Self::bound_set(&set)?
+		};
+		Ok((predicate, data.rule_set_has_ip(name)))
 	}
 
 	fn bound_set(set: &BoundRuleSet) -> eyre::Result<Match> {
@@ -509,18 +507,16 @@ impl GeoBindings {
 	}
 }
 
-fn needs_destination_ip(rule: &Rule, db: Option<&Arc<GeoData>>, imports: &HashMap<String, (Match, bool)>) -> bool {
+fn needs_destination_ip(rule: &Rule, db: Option<&Arc<GeoData>>, sets: &HashMap<String, (Match, bool)>) -> bool {
 	if rule.no_resolve() {
 		return false;
 	}
 	match &rule.rule_type {
 		RuleType::IpCidr(_) | RuleType::IpCidr6(_) | RuleType::IpSuffix(_) | RuleType::GeoIp(_) | RuleType::IpAsn(_) => true,
-		RuleType::And(rs) | RuleType::Or(rs) | RuleType::SubRule(rs, _) => {
-			rs.iter().any(|r| needs_destination_ip(r, db, imports))
-		}
-		RuleType::Not(r) => needs_destination_ip(r, db, imports),
+		RuleType::And(rs) | RuleType::Or(rs) | RuleType::SubRule(rs, _) => rs.iter().any(|r| needs_destination_ip(r, db, sets)),
+		RuleType::Not(r) => needs_destination_ip(r, db, sets),
 		RuleType::RuleSet(name) => {
-			imports.get(&name.to_ascii_uppercase()).is_some_and(|(_, resolve)| *resolve)
+			sets.get(&name.to_ascii_uppercase()).is_some_and(|(_, resolve)| *resolve)
 				|| db.is_some_and(|db| db.rule_set_has_ip(name))
 		}
 		_ => false,

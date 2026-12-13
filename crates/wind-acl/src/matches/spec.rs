@@ -81,6 +81,7 @@ pub(crate) open spec fn truth(m: Match, sets: Seq<NamedSet>, p: Test) -> bool
 	match m {
 		Match::Always => true,
 		Match::Never => false,
+		Match::Program(program) => p(Leaf::Program(&program)),
 		Match::GeoSite(site) => p(Leaf::GeoSite(&site)),
 		Match::GeoIp {side, country} => p(Leaf::GeoIp(side, &country)),
 		Match::Any(xs) => exists|i: int| 0 <= i < xs.len() && truth(#[trigger] xs@[i], sets, p),

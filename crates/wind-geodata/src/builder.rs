@@ -6,6 +6,7 @@ use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite, domain::T
 mod formats;
 #[cfg(feature = "mmdb")]
 mod mmdb;
+mod program;
 pub use formats::*;
 mod sources;
 pub(crate) use sources::valid_set_name;

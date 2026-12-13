@@ -11,12 +11,14 @@ mod blocks;
 pub mod builder;
 mod cache;
 mod error;
+mod program;
 mod query;
 mod ranges;
 pub mod snapshot;
 
 pub use builder::{ClashBehavior, GeoDataBuilder, RuleSet, RuleSetExpr, RuleSetFormat};
 pub use error::GeoDataError;
+pub use program::BoundProgram;
 pub use query::{
 	BoundRuleSet, GeoIp, GeoSite, GeoSiteDomain,
 	ordered::{GeoIpMap, GeoSiteMap},
@@ -36,7 +38,7 @@ impl GeoData {
 		GeoDataBuilder::default()
 	}
 
-	/// Map a v3 snapshot and validate its header and directory. Binding
+	/// Map a v4 snapshot and validate its header and directory. Binding
 	/// validates the selected data blocks and may append DFA and ACL records.
 	/// Replace by rename, never modify or truncate existing mapped bytes.
 	pub fn open(cache_path: &Path) -> Result<Self, GeoDataError> {
@@ -668,7 +670,7 @@ mod tests {
 		let rebuilt = GeoData::open_or_build(&gs, &gi, &path).unwrap();
 		assert!(rebuilt.geosite_lookup()("google", "mail.google.com"));
 		let bytes = std::fs::read(&path).unwrap();
-		assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
+		assert_eq!(&bytes[8..12], &4u32.to_le_bytes());
 		assert_eq!(&bytes[12..16], b"SHA2");
 		assert!(GeoData::from_snapshot_bytes(&bytes).unwrap().geosite_lookup()(
 			"google",

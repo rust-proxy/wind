@@ -32,6 +32,9 @@ mod opaque {
 		#[verifier::external_type_specification]
 		#[verifier::external_body]
 		pub struct OpaqueGeoIp(wind_geodata::GeoIp);
+		#[verifier::external_type_specification]
+		#[verifier::external_body]
+		pub struct OpaqueProgram(wind_geodata::BoundProgram);
 	}
 }
 

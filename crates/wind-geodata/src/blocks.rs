@@ -18,6 +18,7 @@ use crate::{
 struct Directory {
 	sites: Vec<Entry>,
 	ips: Vec<Entry>,
+	programs: Vec<Entry>,
 }
 
 // Directory order is (namespace, name). A set may have one domain block
@@ -25,6 +26,10 @@ struct Directory {
 const TAG: u8 = 0;
 const SET: u8 = 1;
 const ASN: u8 = 2;
+// Program entries are sorted by name. Their kind records the DNS boundary,
+// checked against the instructions before a policy can use the program.
+const PROGRAM: u8 = 3;
+const RESOLVING_PROGRAM: u8 = 4;
 
 #[derive(Archive, Serialize)]
 struct Entry {
@@ -43,7 +48,9 @@ struct Writer {
 
 impl Writer {
 	fn push(&mut self, name: String, bytes: AlignedVec, site: bool, kind: u8) {
-		let entries = if site {
+		let entries = if matches!(kind, PROGRAM | RESOLVING_PROGRAM) {
+			&mut self.directory.programs
+		} else if site {
 			&mut self.directory.sites
 		} else {
 			&mut self.directory.ips
@@ -95,6 +102,7 @@ pub(super) fn encode(
 	data: GeoDataSnapshot,
 	sets: GeoDataSnapshot,
 	asns: impl Iterator<Item = Result<(String, GeoIpIndex), GeoDataError>>,
+	programs: std::collections::BTreeMap<String, crate::program::Program>,
 	source: &Fingerprint,
 ) -> Result<AlignedVec, GeoDataError> {
 	let mut writer = Writer::default();
@@ -105,6 +113,15 @@ pub(super) fn encode(
 	for bucket in asns {
 		let (key, index) = bucket?;
 		writer.country(ASN, key, index)?;
+	}
+	for (name, program) in programs {
+		let kind = if program.needs_ip() { RESOLVING_PROGRAM } else { PROGRAM };
+		writer.push(
+			name,
+			rkyv::to_bytes::<rkyv::rancor::Error>(&program).map_err(serialize)?,
+			false,
+			kind,
+		);
 	}
 	writer.finish(source)
 }
@@ -233,6 +250,7 @@ pub(super) struct Blocks {
 	start: usize,
 	sites: Box<[Slot<SiteBlock>]>,
 	ips: Box<[Slot<IpBlock>]>,
+	programs: Box<[Slot<crate::program::ProgramBlock>]>,
 }
 
 impl Blocks {
@@ -250,16 +268,25 @@ impl Blocks {
 		let catalog = Catalog::try_new(Arc::new(archive), |owner| {
 			let dir = rkyv::access::<ArchivedDirectory, rkyv::rancor::Error>(&owner.payload()[range]).map_err(invalid)?;
 			let mut next = 0;
-			for (entries, max_kind) in [(&dir.sites, SET), (&dir.ips, ASN)] {
+			for (entries, max_kind) in [(&dir.sites, SET), (&dir.ips, ASN), (&dir.programs, RESOLVING_PROGRAM)] {
+				let program = max_kind == RESOLVING_PROGRAM;
+				let order = |e: &ArchivedEntry| if program { PROGRAM } else { e.kind };
 				if !entries
 					.windows(2)
-					.all(|w| (w[0].kind, w[0].name.as_str()) < (w[1].kind, w[1].name.as_str()))
+					.all(|w| (order(&w[0]), w[0].name.as_str()) < (order(&w[1]), w[1].name.as_str()))
 				{
 					return Err(invalid("duplicate or unordered directory entries"));
 				}
 				for entry in entries.iter() {
 					let len = entry.length.to_native();
-					if entry.kind == SET && !crate::builder::valid_set_name(entry.name.as_str()) {
+					if program
+						&& (entry.kind < PROGRAM
+							|| Self::find(&dir.sites, SET, entry.name.as_str()).is_some()
+							|| Self::find(&dir.ips, SET, entry.name.as_str()).is_some())
+					{
+						return Err(invalid("invalid or ambiguous program entry"));
+					}
+					if (program || entry.kind == SET) && !crate::builder::valid_set_name(entry.name.as_str()) {
 						return Err(invalid("invalid RULE-SET name"));
 					}
 					if entry.kind > max_kind
@@ -287,12 +314,14 @@ impl Blocks {
 		let dir = catalog.borrow_dependent();
 		let sites = std::iter::repeat_with(OnceLock::new).take(dir.sites.len()).collect();
 		let ips = std::iter::repeat_with(OnceLock::new).take(dir.ips.len()).collect();
+		let programs = std::iter::repeat_with(OnceLock::new).take(dir.programs.len()).collect();
 		Ok((
 			Self {
 				catalog,
 				start,
 				sites,
 				ips,
+				programs,
 			},
 			end,
 		))
@@ -379,12 +408,42 @@ impl GeoData {
 	}
 
 	pub fn has_rule_set(&self, name: &str) -> bool {
-		Blocks::find(&self.blocks.catalog.borrow_dependent().sites, SET, name).is_some() || self.rule_set_has_ip(name)
+		Blocks::find(&self.blocks.catalog.borrow_dependent().sites, SET, name).is_some()
+			|| self.program_entry(name).is_some()
+			|| Blocks::find(&self.blocks.catalog.borrow_dependent().ips, SET, name).is_some()
 	}
 
 	/// Inspect only directory metadata when planning the ACL DNS boundary.
 	pub fn rule_set_has_ip(&self, name: &str) -> bool {
 		Blocks::find(&self.blocks.catalog.borrow_dependent().ips, SET, name).is_some()
+			|| self.program_entry(name).is_some_and(|(_, e)| e.kind == RESOLVING_PROGRAM)
+	}
+
+	fn program_entry(&self, name: &str) -> Option<(usize, &ArchivedEntry)> {
+		let entries = &self.blocks.catalog.borrow_dependent().programs;
+		let i = entries
+			.binary_search_by(|e| crate::query::cmp_tag(e.name.as_str(), name))
+			.ok()?;
+		Some((i, &entries[i]))
+	}
+
+	pub(crate) fn program(&self, name: &str) -> Result<Option<&Arc<crate::program::ProgramBlock>>, GeoDataError> {
+		let Some((i, entry)) = self.program_entry(name) else {
+			return Ok(None);
+		};
+		// Program-local regexes occupy slots after the ordinary site blocks.
+		let block = self
+			.blocks
+			.load(entry, &self.blocks.programs[i], "RULE-SET program", |owner, range| {
+				crate::program::ProgramBlock::load(
+					owner,
+					range,
+					self.indexes.as_ref(),
+					self.blocks.sites.len() + i,
+					entry.kind == RESOLVING_PROGRAM,
+				)
+			})?;
+		Ok(Some(block))
 	}
 
 	pub(crate) fn set_ip(&self, name: &str) -> Result<Option<IpSelection<'_>>, GeoDataError> {
@@ -533,6 +592,69 @@ mod tests {
 			});
 			let bytes = writer.finish(&[0; 32]).unwrap();
 			assert!(GeoData::from_snapshot_bytes(&bytes).is_err());
+		}
+	}
+
+	#[test]
+	fn program_validation_is_lazy_and_rejects_invalid_instructions_with_valid_checksums() {
+		use crate::program::{Program, Step, Test};
+		for (test, hit, kind) in [
+			(Test::Always, 2, PROGRAM), // self-loop
+			(Test::Always, u32::MAX, PROGRAM),
+			(Test::Always, 1, RESOLVING_PROGRAM),
+			(Test::External(0), 1, PROGRAM),
+			(Test::Domain { row: 0, original: false }, 1, PROGRAM),
+			(
+				Test::Address {
+					row: 0,
+					source: true,
+					classical: false,
+				},
+				1,
+				PROGRAM,
+			),
+			(
+				Test::Port {
+					source: false,
+					start: 2,
+					end: 1,
+				},
+				1,
+				PROGRAM,
+			),
+		] {
+			let mut writer = Writer::default();
+			let program = Program {
+				steps: vec![Step {
+					test,
+					hit,
+					miss: 0,
+					resolve: false,
+				}],
+				data: GeoDataSnapshot {
+					geosite: GeoSiteIndex::default(),
+					geoip: GeoIpIndex {
+						countries: vec![],
+						v4_ranges: vec![],
+						v6_ranges: vec![],
+					},
+				},
+				selectors: vec![],
+			};
+			let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program).unwrap();
+			writer.push("BAD".into(), bytes, false, kind);
+			let mut truncated = AlignedVec::new();
+			truncated.extend_from_slice(&[0xff; 4]);
+			writer.push("TRUNCATED".into(), truncated, false, PROGRAM);
+			let db = GeoData::from_snapshot_bytes(&writer.finish(&[0; 32]).unwrap()).unwrap();
+			assert!(db.has_rule_set("bad"));
+			assert!(db.blocks.programs.iter().all(|s| s.get().is_none()));
+			for _ in 0..2 {
+				assert!(matches!(db.program("bad"), Err(GeoDataError::Validate(_))));
+			}
+			assert!(db.blocks.programs[0].get().unwrap().is_err());
+			assert!(db.blocks.programs[1].get().is_none());
+			assert!(matches!(db.program("truncated"), Err(GeoDataError::Validate(_))));
 		}
 	}
 }

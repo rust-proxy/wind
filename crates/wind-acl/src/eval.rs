@@ -52,6 +52,7 @@ impl Ruleset {
 			Leaf::Ip(side, net) => side_ip(ctx, side).is_some_and(|ip| net_contains_ip(net, ip)),
 			Leaf::Port(side, range) => crate::port_map::port_hit(range, routing::key(ports, side)),
 			Leaf::Proto(n) => ctx.network.is_some_and(|nn| nn == n),
+			Leaf::Program(program) => program.matches_with_domain(ctx, host),
 			Leaf::GeoSite(site) => host.is_some_and(|host| site.contains(host)),
 			Leaf::GeoIp(side, country) => side_ip(ctx, side).is_some_and(|ip| country.contains(ip)),
 		};
