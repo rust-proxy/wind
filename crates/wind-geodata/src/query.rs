@@ -1,11 +1,16 @@
-use std::{cell::OnceCell, net::IpAddr, ops::Range, sync::Arc};
+use std::{
+	cell::{Cell, OnceCell},
+	net::IpAddr,
+	ops::Range,
+	sync::Arc,
+};
 
 use arrayvec::ArrayString;
 use rkyv::{Archived, vec::ArchivedVec};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use crate::{GeoData, GeoDataError, ranges, snapshot::*};
+use crate::{GeoData, GeoDataError, automata::SiteView, blocks::SiteBlock, ranges, snapshot::*};
 
 #[cfg(verus_only)]
 mod lookup_order;
@@ -191,9 +196,17 @@ fn check_ascending<T, F: Fn(&T, &T) -> bool>(names: &[T], slice: Range<usize>, l
 /// matchers and DNS resolution can still use the original spelling.
 pub struct GeoSiteDomain<'a> {
 	original: &'a str,
-	// Keep the borrowed fast path independent of the large folding buffer.
-	lowercase: OnceCell<&'a str>,
+	state: Cell<DomainState<'a>>,
 	folded: OnceCell<Folded>,
+}
+
+// Keep classification small so a borrowed host never moves the folding buffer.
+#[derive(Clone, Copy)]
+enum DomainState<'a> {
+	Unchecked,
+	Invalid,
+	Borrowed(&'a str),
+	Fold(&'a str),
 }
 
 // A DNS name without its final root dot fits in 253 bytes. Preserve the
@@ -211,7 +224,7 @@ impl<'a> GeoSiteDomain<'a> {
 	pub fn new(original: &'a str) -> Self {
 		Self {
 			original,
-			lowercase: OnceCell::new(),
+			state: Cell::new(DomainState::Unchecked),
 			folded: OnceCell::new(),
 		}
 	}
@@ -222,21 +235,36 @@ impl<'a> GeoSiteDomain<'a> {
 
 	#[inline]
 	pub(crate) fn normalized(&self) -> Option<&str> {
-		if let Some(host) = self.lowercase.get() {
-			return Some(host);
-		}
-		if let Some(folded) = self.folded.get() {
-			return Some(folded.as_str());
-		}
-		let host = self.original.strip_suffix('.').unwrap_or(self.original);
-		if host.is_empty() || host.ends_with('.') {
-			return None;
-		}
-		if !host.bytes().any(|b| b.is_ascii_uppercase()) {
-			return Some(self.lowercase.get_or_init(|| host));
-		}
+		let host = match self.state.get() {
+			DomainState::Invalid => return None,
+			DomainState::Borrowed(host) => return Some(host),
+			DomainState::Fold(host) => host,
+			DomainState::Unchecked => {
+				let host = self.original.strip_suffix('.').unwrap_or(self.original);
+				if host.is_empty() || host.ends_with('.') {
+					self.state.set(DomainState::Invalid);
+					return None;
+				}
+				if !has_ascii_uppercase(host) {
+					self.state.set(DomainState::Borrowed(host));
+					return Some(host);
+				}
+				self.state.set(DomainState::Fold(host));
+				host
+			}
+		};
 		Some(self.folded.get_or_init(|| Folded::new(host)).as_str())
 	}
+}
+
+// Use bitwise OR within each block so the compiler can check eight bytes
+// together. Only ASCII matters, even when a block splits a UTF-8 code point.
+fn has_ascii_uppercase(host: &str) -> bool {
+	let (blocks, tail) = host.as_bytes().as_chunks::<8>();
+	blocks
+		.iter()
+		.any(|block| block.iter().fold(false, |found, b| found | b.is_ascii_uppercase()))
+		|| tail.iter().any(u8::is_ascii_uppercase)
 }
 
 impl Folded {
@@ -261,7 +289,7 @@ impl Folded {
 /// snapshot.
 pub struct GeoSite {
 	db: Arc<GeoData>,
-	block: Arc<crate::blocks::SiteBlock>,
+	block: Arc<SiteBlock>,
 	index: usize,
 	groups: Box<[usize]>,
 }
@@ -319,9 +347,9 @@ impl GeoData {
 		};
 		let groups: Box<[_]> = groups.collect();
 		Ok((!groups.is_empty()).then(|| GeoSite {
-			db: self.clone(),
+			db: Arc::clone(self),
 			index,
-			block: block.clone(),
+			block: Arc::clone(block),
 			groups,
 		}))
 	}
@@ -357,8 +385,8 @@ impl GeoData {
 		self.require_union(name)?;
 		let domains = self.set_site(name)?.map(|(index, block)| {
 			Arc::new(GeoSite {
-				db: self.clone(),
-				block: block.clone(),
+				db: Arc::clone(self),
+				block: Arc::clone(block),
 				index,
 				groups: (0..block.index().categories.len()).collect(),
 			})
@@ -371,9 +399,7 @@ impl GeoData {
 		self.require_union(name)?;
 		let site = self.set_site(name)?;
 		let net = self.set_ip(name)?;
-		Ok(site
-			.zip(domain)
-			.is_some_and(|((_, block), host)| block.index().contains_with(name, host, |r, h| block.regex_matches(r, h)))
+		Ok(site.zip(domain).is_some_and(|((_, block), host)| block.contains(name, host))
 			|| net.zip(ip).is_some_and(|(selection, ip)| selection.contains(ip)))
 	}
 
@@ -394,22 +420,40 @@ impl GeoData {
 	}
 }
 
+impl SiteBlock {
+	pub(crate) fn contains(&self, selector: &str, domain: &str) -> bool {
+		let view = self.borrow_dependent();
+		view.index
+			.contains_with(selector, domain, |range, host| view.regex_matches(range, host))
+	}
+}
+
+impl SiteView<'_> {
+	pub(crate) fn group_matches(&self, row: usize, host: &str) -> bool {
+		self.index
+			.group_matches(&self.index.categories[row], host, &|range, h| self.regex_matches(range, h))
+	}
+
+	fn pattern_matches(&self, row: usize, host: &str) -> bool {
+		self.index
+			.pattern_matches(&self.index.categories[row], host, &|range, h| self.regex_matches(range, h))
+	}
+}
+
 impl GeoSite {
 	pub fn contains(&self, domain: &GeoSiteDomain<'_>) -> bool {
 		let Some(host) = domain.normalized() else { return false };
-		let site = self.block.index();
-		self.groups
-			.iter()
-			.any(|&i| site.group_matches(&site.categories[i], host, &|n, d| self.block.regex_matches(n, d)))
+		let view = self.block.borrow_dependent();
+		self.groups.iter().any(|&i| view.group_matches(i, host))
 	}
 }
 
 impl GeoIp {
 	fn bind(db: &Arc<GeoData>, selection: crate::blocks::IpSelection<'_>) -> Self {
 		Self {
-			db: db.clone(),
+			db: Arc::clone(db),
 			index: selection.index,
-			block: selection.block.clone(),
+			block: Arc::clone(selection.block),
 			row: selection.row,
 		}
 	}
@@ -591,18 +635,39 @@ mod tests {
 	#[test]
 	fn host_normalization_is_lazy_and_reused() {
 		let lower = GeoSiteDomain::new("mail.example.");
-		assert!(lower.lowercase.get().is_none());
+		assert!(matches!(lower.state.get(), DomainState::Unchecked));
 		assert_eq!(lower.normalized(), Some("mail.example"));
+		assert!(matches!(lower.state.get(), DomainState::Borrowed(_)));
 		assert!(lower.folded.get().is_none());
 		assert_eq!(lower.normalized().unwrap().as_ptr(), lower.original().as_ptr());
 		let mixed = GeoSiteDomain::new("Mail.Example.");
 		let first = mixed.normalized().unwrap();
 		assert_eq!(first, "mail.example");
-		assert!(matches!(mixed.folded.get(), Some(Folded::Inline(_))));
+		assert!(matches!(mixed.state.get(), DomainState::Fold(_)));
 		assert_eq!(first.as_ptr(), mixed.normalized().unwrap().as_ptr());
 		assert_eq!(mixed.original(), "Mail.Example.");
 		for bad in ["", ".", "mail.example.."] {
-			assert!(GeoSiteDomain::new(bad).normalized().is_none());
+			let key = GeoSiteDomain::new(bad);
+			assert!(key.normalized().is_none());
+			assert!(matches!(key.state.get(), DomainState::Invalid));
+			assert!(key.normalized().is_none());
+			assert!(key.folded.get().is_none());
+		}
+	}
+
+	#[test]
+	fn uppercase_scan_matches_scalar_check_at_block_boundaries() {
+		for prefix in 0..=16 {
+			for marker in ["A", "Z", "@", "[", "a", "É", "中"] {
+				for suffix in ["", ".example"] {
+					let host = format!("{}{marker}{suffix}", "x".repeat(prefix));
+					assert_eq!(
+						has_ascii_uppercase(&host),
+						host.bytes().any(|b| b.is_ascii_uppercase()),
+						"{host}"
+					);
+				}
+			}
 		}
 	}
 
@@ -613,6 +678,7 @@ mod tests {
 			let key = GeoSiteDomain::new(&host);
 			assert_eq!(key.normalized().unwrap(), host[..n].to_ascii_lowercase());
 			assert_eq!(matches!(key.folded.get(), Some(Folded::Inline(_))), n == 253);
+			assert_eq!(matches!(key.folded.get(), Some(Folded::Long(_))), n == 254);
 		}
 	}
 

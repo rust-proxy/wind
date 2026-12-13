@@ -8,7 +8,7 @@ use std::{ops::Range, sync::Arc};
 use rkyv::{Archive, Serialize};
 use wind_rule::{InboundType, MatchContext, NetworkType, policy_domain};
 
-use crate::{GeoData, GeoDataError, GeoIp, GeoSite, GeoSiteDomain, automata::Regexes, cache, snapshot::GeoDataSnapshot};
+use crate::{GeoData, GeoDataError, GeoIp, GeoSite, GeoSiteDomain, automata::SiteView, cache, snapshot::GeoDataSnapshot};
 
 #[derive(Archive, Serialize)]
 pub(crate) struct Program {
@@ -55,7 +55,7 @@ impl Program {
 
 struct View<'a> {
 	code: &'a ArchivedProgram,
-	regexes: Option<Regexes>,
+	sites: SiteView<'a>,
 }
 
 self_cell::self_cell! {
@@ -78,18 +78,54 @@ impl ProgramBlock {
 			let code = rkyv::access::<ArchivedProgram, rkyv::rancor::Error>(&archive.payload()[range])
 				.map_err(|e| GeoDataError::Validate(e.to_string()))?;
 			code.validate(resolve)?;
-			let sites = &code.data.geosite;
-			let regexes = if sites.regex_domains.is_empty() {
-				None
-			} else {
-				Some(Regexes::load(sites, cache, slot)?)
-			};
-			Ok(View { code, regexes })
+			let sites = SiteView::load(&code.data.geosite, cache, slot)?;
+			Ok(View { code, sites })
 		})
 	}
 }
 
+// Only the wire representation uses numbered exits. A validated branch
+// either terminates immediately or borrows an earlier instruction.
+pub(crate) const MISS: u32 = 0;
+pub(crate) const HIT: u32 = 1;
+pub(crate) const FIRST_STEP: usize = 2;
+
+enum State<'a> {
+	Miss,
+	Hit,
+	Evaluate(&'a ArchivedStep),
+}
+
 impl ArchivedProgram {
+	fn target(&self, pc: u32) -> State<'_> {
+		match pc {
+			MISS => State::Miss,
+			HIT => State::Hit,
+			_ => State::Evaluate(&self.steps[pc as usize - FIRST_STEP]),
+		}
+	}
+
+	fn execute(&self, mut test: impl FnMut(&ArchivedTest) -> bool) -> bool {
+		let Some(entry) = self.steps.last() else { return false };
+		let mut state = State::Evaluate(entry);
+		loop {
+			match state {
+				State::Miss => return false,
+				State::Hit => return true,
+				State::Evaluate(step) => {
+					// Branch directly to the selected target. Indexing the two
+					// edges by the predicate result serializes loads down a
+					// port tree.
+					state = if test(&step.test) {
+						self.target(step.hit.to_native())
+					} else {
+						self.target(step.miss.to_native())
+					};
+				}
+			}
+		}
+	}
+
 	fn validate(&self, resolve: bool) -> Result<(), GeoDataError> {
 		self.data.validate_offsets().map_err(GeoDataError::Validate)?;
 		if self.steps.is_empty() || self.steps.iter().any(|s| s.resolve) != resolve {
@@ -112,7 +148,7 @@ impl ArchivedProgram {
 				}),
 				_ => !step.resolve,
 			};
-			if !valid || step.hit.to_native() as usize >= i + 2 || step.miss.to_native() as usize >= i + 2 {
+			if !valid || step.hit.to_native() as usize >= i + FIRST_STEP || step.miss.to_native() as usize >= i + FIRST_STEP {
 				return Err(GeoDataError::Validate(format!("invalid program instruction {i}")));
 			}
 		}
@@ -163,7 +199,7 @@ impl GeoData {
 			});
 		}
 		Ok(Some(BoundProgram {
-			block: block.clone(),
+			block: Arc::clone(block),
 			bindings: bindings.into_boxed_slice(),
 		}))
 	}
@@ -178,55 +214,90 @@ impl BoundProgram {
 
 	/// Reuse the lazy key for `ctx.domain` across multiple bound ACL leaves.
 	pub fn matches_with_domain(&self, ctx: &MatchContext<'_>, domain: Option<&GeoSiteDomain<'_>>) -> bool {
-		use ArchivedTest::*;
 		let view = self.block.borrow_dependent();
-		let code = view.code;
+		view.code.execute(|test| view.matches_test(test, &self.bindings, ctx, domain))
+	}
+}
+
+impl View<'_> {
+	fn matches_test(
+		&self,
+		test: &ArchivedTest,
+		bindings: &[Binding],
+		ctx: &MatchContext<'_>,
+		domain: Option<&GeoSiteDomain<'_>>,
+	) -> bool {
+		use ArchivedTest::*;
 		let ip = |source| if source { ctx.src_ip } else { ctx.dst_ip };
-		let mut pc = code.steps.len() + 1;
-		while pc >= 2 {
-			let step = &code.steps[pc - 2];
-			let hit = match &step.test {
-				Domain { row, original } => {
-					let host = if *original {
-						ctx.domain.map(policy_domain)
-					} else {
-						domain.and_then(GeoSiteDomain::normalized)
-					};
-					let sites = &code.data.geosite;
-					host.is_some_and(|h| {
-						sites.group_matches(&sites.categories[row.to_native() as usize], h, &|range, host| {
-							view.regexes
-								.as_ref()
-								.is_some_and(|re| re.is_match(range, host, &sites.regex_domains))
-						})
-					})
+		match test {
+			Domain { row, original } => {
+				let host = if *original {
+					ctx.domain.map(policy_domain)
+				} else {
+					domain.and_then(GeoSiteDomain::normalized)
+				};
+				host.is_some_and(|h| self.sites.group_matches(row.to_native() as usize, h))
+			}
+			Address { row, source, classical } => ip(*source).is_some_and(|addr| {
+				let ips = &self.code.data.geoip;
+				let i = row.to_native() as usize;
+				// Classical CIDRs also accept a literal mapped IPv6 prefix.
+				ips.contains_at(i, addr) || (*classical && addr != addr.to_canonical() && ips.contains_literal(i, addr))
+			}),
+			Port { source, start, end } => {
+				let in_range = |p| start.to_native() <= p && p <= end.to_native();
+				if *source {
+					ctx.src_port.is_some_and(in_range)
+				} else {
+					ctx.dst_port.is_some_and(in_range)
 				}
-				Address { row, source, classical } => ip(*source).is_some_and(|addr| {
-					let ips = &code.data.geoip;
-					let i = row.to_native() as usize;
-					// Classical CIDRs also accept a literal mapped IPv6 prefix.
-					ips.contains_at(i, addr) || (*classical && addr != addr.to_canonical() && ips.contains_literal(i, addr))
-				}),
-				Port { source, start, end } => (if *source { ctx.src_port } else { ctx.dst_port })
-					.is_some_and(|p| start.to_native() <= p && p <= end.to_native()),
-				Network { tcp } => ctx.network == Some(if *tcp { NetworkType::Tcp } else { NetworkType::Udp }),
-				External(id) => match &self.bindings[id.to_native() as usize] {
-					Binding::Site(site) => site.as_ref().zip(domain).is_some_and(|(s, d)| s.contains(d)),
-					Binding::Ip(net, source) => net.as_ref().zip(ip(*source)).is_some_and(|(n, a)| n.contains(a)),
-				},
-				InPort(port) => ctx.inbound_port == Some(port.to_native()),
-				InType { socks, http } => match ctx.inbound_type {
-					Some(InboundType::Socks) => *socks,
-					Some(InboundType::Http) => *http,
-					Some(InboundType::SocksOrHttp) | None => false,
-				},
-				InName(name) => ctx.inbound_name == Some(name.as_str()),
-				InUser(user) => ctx.inbound_user == Some(user.as_str()),
-				Dscp(value) => ctx.dscp == Some(*value),
-				Always => true,
-			};
-			pc = if hit { step.hit } else { step.miss }.to_native() as usize;
+			}
+			Network { tcp } => ctx.network == Some(if *tcp { NetworkType::Tcp } else { NetworkType::Udp }),
+			External(id) => match &bindings[id.to_native() as usize] {
+				Binding::Site(site) => site.as_ref().zip(domain).is_some_and(|(s, d)| s.contains(d)),
+				Binding::Ip(net, source) => net.as_ref().zip(ip(*source)).is_some_and(|(n, a)| n.contains(a)),
+			},
+			InPort(port) => ctx.inbound_port == Some(port.to_native()),
+			InType { socks, http } => match ctx.inbound_type {
+				Some(InboundType::Socks) => *socks,
+				Some(InboundType::Http) => *http,
+				Some(InboundType::SocksOrHttp) | None => false,
+			},
+			InName(name) => ctx.inbound_name == Some(name.as_str()),
+			InUser(user) => ctx.inbound_user == Some(user.as_str()),
+			Dscp(value) => ctx.dscp == Some(*value),
+			Always => true,
 		}
-		pc == 1
+	}
+}
+
+#[cfg(all(test, feature = "clash-text"))]
+mod tests {
+	use super::*;
+	use crate::{ClashBehavior, RuleSetFormat};
+
+	#[test]
+	fn execution_follows_only_the_selected_edges() {
+		let db = GeoData::builder()
+			.rule_set_bytes(
+				"web",
+				RuleSetFormat::ClashText(ClashBehavior::Classical),
+				b"DST-PORT,443\nNETWORK,tcp",
+			)
+			.build()
+			.unwrap();
+		let code = db.program("web").unwrap().unwrap().borrow_dependent().code;
+		for (port, tcp, result, visits) in [(true, false, true, 1), (false, true, true, 2), (false, false, false, 2)] {
+			let mut count = 0;
+			let hit = code.execute(|test| {
+				count += 1;
+				match (count, test) {
+					(1, ArchivedTest::Port { .. }) => port,
+					(2, ArchivedTest::Network { .. }) => tcp,
+					_ => panic!("unexpected instruction"),
+				}
+			});
+			assert_eq!((hit, count), (result, visits));
+		}
 	}
 }

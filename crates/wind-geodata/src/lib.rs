@@ -27,6 +27,7 @@ pub use query::{
 pub struct GeoData {
 	blocks: blocks::Blocks,
 	indexes: Option<cache::IndexCache>,
+	tables: query::ordered::Tables,
 }
 
 fn compile_regex(pattern: &str) -> Result<regex::Regex, GeoDataError> {
@@ -63,7 +64,11 @@ impl GeoData {
 
 	fn memory(bytes: AlignedVec) -> Result<Self, GeoDataError> {
 		let (blocks, _) = blocks::Blocks::open(Archive::Memory(bytes), None)?;
-		Ok(Self { blocks, indexes: None })
+		Ok(Self {
+			blocks,
+			indexes: None,
+			tables: Default::default(),
+		})
 	}
 
 	/// Reuse matching inputs. A missing file, stale fingerprint or invalid
@@ -92,11 +97,9 @@ impl GeoData {
 	}
 
 	pub fn try_geosite_lookup(&self, selector: &str, domain: &str) -> Result<bool, GeoDataError> {
-		Ok(self.site(selector)?.is_some_and(|(_, block)| {
-			block
-				.index()
-				.contains_with(selector, domain, |range, host| block.regex_matches(range, host))
-		}))
+		Ok(self
+			.site(selector)?
+			.is_some_and(|(_, block)| block.contains(selector, domain)))
 	}
 
 	/// Boolean adapter. Use try_geoip_lookup to distinguish a bad block from a

@@ -1,6 +1,7 @@
 //! v4 starts with a checksummed directory and independent data blocks, followed
 //! by append-only index records. All payloads start at 16-byte boundaries.
 use std::{
+	collections::HashMap,
 	fs::File,
 	io::{ErrorKind, Seek, SeekFrom, Write},
 	ops::Range,
@@ -124,11 +125,11 @@ impl Archive {
 			start,
 			file: Mutex::new(file),
 			initial: map,
-			verified: Mutex::default(),
 		};
 		Ok(GeoData {
 			blocks,
 			indexes: Some(indexes),
+			tables: Default::default(),
 		})
 	}
 
@@ -211,7 +212,6 @@ pub(super) struct IndexCache {
 	start: usize,
 	file: Mutex<File>,
 	initial: Arc<Mmap>,
-	verified: Mutex<std::collections::HashMap<Fingerprint, Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl IndexCache {
@@ -366,46 +366,57 @@ pub(super) fn index<T>(
 	let Some(key) = key else {
 		return validate(Archive::Memory(build()?));
 	};
-	file_index(key, build, validate).map(|(table, _)| table)
+	match file_index(key, build, validate)? {
+		FileIndex::Persisted(table) | FileIndex::Transient(table) => Ok(table),
+	}
 }
 
 // Only retain file-backed indexes for the lifetime of the database.
 // Anonymous fallback mappings must be released with the last policy.
+enum FileIndex<T> {
+	Persisted(T),
+	Transient(T),
+}
+
 fn file_index<T>(
 	key: IndexKey<'_>,
 	build: impl FnOnce() -> Result<AlignedVec, GeoDataError>,
 	validate: impl Fn(Archive) -> Result<T, GeoDataError>,
-) -> Result<(T, bool), GeoDataError> {
+) -> Result<FileIndex<T>, GeoDataError> {
 	if let Some(hit) = key.source.find(&key, &validate) {
-		return Ok((hit, true));
+		return Ok(FileIndex::Persisted(hit));
 	}
 	let bytes = build()?;
 	if let Ok(hit) = key.source.append(&key, &bytes, &validate) {
-		return Ok((hit, true));
+		return Ok(FileIndex::Persisted(hit));
 	}
-	Ok((validate(Archive::anonymous(bytes))?, false))
+	validate(Archive::anonymous(bytes)).map(FileIndex::Transient)
 }
+
+pub(super) type Verified<T> = Mutex<HashMap<Fingerprint, Arc<T>>>;
 
 // Reuse immutable ACL tables after their checksum, rkyv layout and
 // rule references have all been checked. Queries hold the Arc directly.
-pub(super) fn acl_index<T: std::any::Any + Send + Sync>(
-	key: Option<IndexKey<'_>>,
+pub(super) fn acl_index<T>(
+	cache: Option<(IndexKey<'_>, &Verified<T>)>,
 	build: impl FnOnce() -> Result<AlignedVec, GeoDataError>,
 	validate: impl Fn(Archive) -> Result<T, GeoDataError>,
 ) -> Result<Arc<T>, GeoDataError> {
-	let Some(key) = key else {
+	let Some((key, tables)) = cache else {
 		return index(None, build, validate).map(Arc::new);
 	};
-	let mut verified = key.source.verified.lock().unwrap_or_else(|e| e.into_inner());
-	if let Some(table) = verified.get(&key.digest).and_then(|v| v.clone().downcast::<T>().ok()) {
-		return Ok(table);
+	let mut verified = tables.lock().unwrap_or_else(|e| e.into_inner());
+	if let Some(table) = verified.get(&key.digest) {
+		return Ok(Arc::clone(table));
 	}
-	let (table, persisted) = file_index(key, build, validate)?;
-	let table = Arc::new(table);
-	if persisted {
-		verified.insert(key.digest, table.clone());
+	match file_index(key, build, validate)? {
+		FileIndex::Persisted(table) => {
+			let table = Arc::new(table);
+			verified.insert(key.digest, Arc::clone(&table));
+			Ok(table)
+		}
+		FileIndex::Transient(table) => Ok(Arc::new(table)),
 	}
-	Ok(table)
 }
 
 #[cfg(test)]
@@ -427,9 +438,10 @@ mod tests {
 				.map_err(|e| GeoDataError::Validate(e.to_string()))?;
 			Ok(archive)
 		};
-		let first = acl_index(Some(key), valid, check).unwrap();
+		let tables = Verified::default();
+		let first = acl_index(Some((key, &tables)), valid, check).unwrap();
 		let same = acl_index::<Archive>(
-			Some(key),
+			Some((key, &tables)),
 			|| panic!("rebuilt validated record"),
 			|_| panic!("revalidated record"),
 		)
@@ -437,7 +449,7 @@ mod tests {
 		assert!(Arc::ptr_eq(&first, &same));
 		let db = GeoData::open(&path).unwrap();
 		let key = db.indexes.as_ref().unwrap().key(b"ACLSITE1", std::iter::empty());
-		let reopened = acl_index(Some(key), || panic!("missed repaired block"), check).unwrap();
+		let reopened = acl_index(Some((key, &Verified::default())), || panic!("missed repaired block"), check).unwrap();
 		assert_eq!(first.payload(), reopened.payload());
 	}
 
@@ -452,14 +464,17 @@ mod tests {
 			start: len.next_multiple_of(16),
 			file: Mutex::new(file),
 			initial,
-			verified: Mutex::default(),
 		};
 		let key = cache.key(b"testdata", std::iter::empty());
 		let mut payload = AlignedVec::new();
 		payload.extend_from_slice(b"test");
-		let table = index(Some(key), || Ok(payload), Ok).unwrap();
-		assert!(matches!(table, Archive::Mapped { .. }));
+		let tables = Verified::default();
+		let table = acl_index(Some((key, &tables)), || Ok(payload), Ok).unwrap();
+		assert!(matches!(&*table, Archive::Mapped { .. }));
 		assert_eq!(table.payload(), b"test");
+		let weak = Arc::downgrade(&table);
+		drop(table);
+		assert!(weak.upgrade().is_none(), "anonymous table outlived its policy");
 		assert_eq!(std::fs::metadata(&path).unwrap().len(), len as u64);
 	}
 }

@@ -30,28 +30,50 @@ struct Matchers<'a> {
 }
 
 self_cell::self_cell! {
-	pub(super) struct Regexes {
+	struct Regexes {
 		owner: Archive,
 		#[covariant]
 		dependent: Matchers,
 	}
 }
 
-impl Regexes {
-	pub fn load(index: &ArchivedGeoSiteIndex, cache: Option<&IndexCache>, block: usize) -> Result<Self, GeoDataError> {
-		let patterns = &index.regex_domains;
-		let key = cache
-			.filter(|_| !patterns.is_empty())
-			.map(|c| c.key(b"REGEX001", std::iter::once((0, block, 0))));
-		cache::index(
-			key,
-			|| encode(index),
-			|archive| Self::try_new(archive, |owner| decode(owner.payload(), index)),
-		)
+// Both a standalone category and the local domains of a rule program
+// borrow a validated index and own the matching DFA tables.
+pub(crate) struct SiteView<'a> {
+	pub index: &'a ArchivedGeoSiteIndex,
+	regexes: Option<Regexes>,
+}
+
+impl<'a> SiteView<'a> {
+	pub(crate) fn load(
+		index: &'a ArchivedGeoSiteIndex,
+		cache: Option<&IndexCache>,
+		block: usize,
+	) -> Result<Self, GeoDataError> {
+		let regexes = if index.regex_domains.is_empty() {
+			None
+		} else {
+			let key = cache.map(|c| c.key(b"REGEX001", std::iter::once((0, block, 0))));
+			Some(cache::index(
+				key,
+				|| encode(index),
+				|archive| Regexes::try_new(archive, |owner| decode(owner.payload(), index)),
+			)?)
+		};
+		Ok(Self { index, regexes })
 	}
 
 	#[inline]
-	pub fn is_match(&self, range: Range<usize>, host: &str, patterns: &[Archived<String>]) -> bool {
+	pub(crate) fn regex_matches(&self, range: Range<usize>, host: &str) -> bool {
+		self.regexes
+			.as_ref()
+			.is_some_and(|re| re.is_match(range, host, &self.index.regex_domains))
+	}
+}
+
+impl Regexes {
+	#[inline]
+	fn is_match(&self, range: Range<usize>, host: &str, patterns: &[Archived<String>]) -> bool {
 		let m = self.borrow_dependent();
 		let input = Input::new(host).earliest(true);
 		m.tables[m.offsets[range.start]..m.offsets[range.end]]

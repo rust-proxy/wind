@@ -6,6 +6,30 @@
 	feature = "sing-box-json"
 ))]
 
+#[cfg(feature = "clash-text")]
+#[test]
+fn contextual_programs_and_destination_sets_share_one_namespace() {
+	use wind_geodata::{GeoDataError, RuleSet};
+
+	let program = Format::ClashText(Behavior::Classical);
+	let bytes = b"DST-PORT,443";
+	for set in [
+		RuleSet::new().domain("example.org"),
+		RuleSet::new().ip_cidr("192.0.2.0/24".parse().unwrap()),
+	] {
+		let result = GeoData::builder()
+			.rule_set("Web", set)
+			.rule_set_bytes("WEB", program, bytes)
+			.build();
+		assert!(matches!(result, Err(GeoDataError::Decode(msg)) if msg.contains("duplicate RULE-SET name")));
+	}
+	let result = GeoData::builder()
+		.rule_set_bytes("Web", program, bytes)
+		.rule_set_bytes("web", Format::ClashText(Behavior::Domain), b"example.org")
+		.build();
+	assert!(matches!(result, Err(GeoDataError::Decode(msg)) if msg.contains("duplicate RULE-SET name")));
+}
+
 #[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
 use wind_geodata::ClashBehavior as Behavior;
 use wind_geodata::{GeoData, RuleSetFormat as Format};

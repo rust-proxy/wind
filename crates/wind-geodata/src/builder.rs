@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 #[cfg(feature = "dat")]
-use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite, domain::Type};
+use geosite_rs::{decode_geoip, decode_geosite, domain::Type};
 
 mod formats;
 #[cfg(feature = "mmdb")]
@@ -16,13 +16,10 @@ use crate::{error::GeoDataError, snapshot::*};
 
 #[cfg(feature = "dat")]
 pub fn build_snapshot(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<GeoDataSnapshot, GeoDataError> {
-	let geosite_list = decode_geosite(geosite_bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
-	let geoip_list = decode_geoip(geoip_bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
-
 	let mut sites = SiteGroups::new();
 	let mut ips = BTreeMap::new();
-	add_geosite(&geosite_list, &mut sites);
-	add_geoip(&geoip_list, &mut ips)?;
+	add_geosite(geosite_bytes, &mut sites)?;
+	add_geoip(geoip_bytes, &mut ips)?;
 	build_indexes(sites, ips)
 }
 
@@ -75,31 +72,57 @@ fn append_domains(mut domains: Vec<String>, dst: &mut Vec<String>, what: &str) -
 	Ok((start, len))
 }
 
+fn normalize_domain(value: &mut String) {
+	if value.ends_with('.') {
+		value.pop();
+	}
+	value.make_ascii_lowercase();
+}
+
 #[cfg(feature = "dat")]
-fn add_geosite(list: &GeoSiteList, by_name: &mut SiteGroups) {
+fn add_geosite(bytes: &[u8], by_name: &mut SiteGroups) -> Result<(), GeoDataError> {
+	let list = decode_geosite(bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
 	// Deduplicate only within one attribute set. Combining the keys of two
 	// otherwise identical rules would create a spurious multi-key match.
-	for site in &list.entry {
-		let groups = by_name.entry(site.country_code.to_ascii_uppercase()).or_default();
+	for mut site in list.entry {
+		site.country_code.make_ascii_uppercase();
+		let groups = by_name.entry(site.country_code).or_default();
 		if site.domain.is_empty() {
 			groups.entry(Vec::new()).or_default();
 		}
-		for domain in &site.domain {
-			let mut keys: Vec<_> = domain.attribute.iter().map(|a| a.key.to_ascii_lowercase()).collect();
+		for domain in site.domain {
+			let mut keys: Vec<_> = domain
+				.attribute
+				.into_iter()
+				.map(|mut attr| {
+					attr.key.make_ascii_lowercase();
+					attr.key
+				})
+				.collect();
 			keys.sort_unstable();
 			keys.dedup();
 			let group = groups.entry(keys).or_default();
-			let value = domain.value.as_str();
-			let name = || value.strip_suffix('.').unwrap_or(value).to_ascii_lowercase();
-			match Type::try_from(domain.r#type) {
-				Ok(Type::Plain) => group.keyword.push(value.to_ascii_lowercase()),
-				Ok(Type::Regex) => group.regex.push(value.to_owned()),
-				Ok(Type::Domain) => group.suffix.push(name()),
-				Ok(Type::Full) => group.exact.push(name()),
+			let mut value = domain.value;
+			let target = match Type::try_from(domain.r#type) {
+				Ok(Type::Plain) => {
+					value.make_ascii_lowercase();
+					&mut group.keyword
+				}
+				Ok(Type::Regex) => &mut group.regex,
+				Ok(Type::Domain) => {
+					normalize_domain(&mut value);
+					&mut group.suffix
+				}
+				Ok(Type::Full) => {
+					normalize_domain(&mut value);
+					&mut group.exact
+				}
 				Err(_) => continue,
-			}
+			};
+			target.push(value);
 		}
 	}
+	Ok(())
 }
 
 fn finish_sites(by_name: SiteGroups) -> Result<GeoSiteIndex, GeoDataError> {
@@ -158,13 +181,15 @@ where
 }
 
 #[cfg(feature = "dat")]
-fn add_geoip(list: &GeoIpList, by_country: &mut BTreeMap<String, IpRanges>) -> Result<(), GeoDataError> {
-	for geoip in &list.entry {
-		let country = by_country.entry(geoip.country_code.to_ascii_uppercase()).or_default();
+fn add_geoip(bytes: &[u8], by_country: &mut BTreeMap<String, IpRanges>) -> Result<(), GeoDataError> {
+	let list = decode_geoip(bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
+	for mut geoip in list.entry {
+		geoip.country_code.make_ascii_uppercase();
+		let country = by_country.entry(geoip.country_code).or_default();
 		// Invert each reverse entry before unioning duplicate country tags.
 		let mut excluded = IpRanges::default();
 		let ranges = if geoip.reverse_match { &mut excluded } else { &mut *country };
-		for cidr in &geoip.cidr {
+		for cidr in geoip.cidr {
 			if let Ok(bytes) = <[u8; 4]>::try_from(cidr.ip.as_slice()) {
 				ranges
 					.v4

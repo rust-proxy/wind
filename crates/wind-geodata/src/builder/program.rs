@@ -7,7 +7,7 @@ use wind_rule::{InboundType, NetworkType, Rule, RuleType};
 use super::{IpRanges, RuleSet, RuleSetExpr as Expr, SiteGroups, build_indexes, checked_index};
 use crate::{
 	GeoDataError,
-	program::{Program, Selector, Step, Test},
+	program::{FIRST_STEP, HIT, MISS, Program, Selector, Step, Test},
 };
 
 mod ports;
@@ -31,6 +31,12 @@ enum Operand {
 	ClassicalDestination { resolve: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Junction {
+	All,
+	Any,
+}
+
 #[derive(Clone, Copy)]
 struct Exits {
 	hit: u32,
@@ -38,6 +44,13 @@ struct Exits {
 }
 
 impl Exits {
+	fn continuation(&mut self, junction: Junction) -> &mut u32 {
+		match junction {
+			Junction::All => &mut self.hit,
+			Junction::Any => &mut self.miss,
+		}
+	}
+
 	fn inverted(self) -> Self {
 		Self {
 			hit: self.miss,
@@ -48,7 +61,7 @@ impl Exits {
 
 pub(super) fn compile(expr: Expr) -> Result<Program> {
 	let mut c = Compiler::default();
-	c.expr(expr, Exits { hit: 1, miss: 0 }, false)?;
+	c.expr(expr, Exits { hit: HIT, miss: MISS }, false)?;
 	c.index_ports()?;
 	let mut selectors: Vec<_> = c.selectors.into_iter().collect();
 	selectors.sort_unstable_by_key(|(_, id)| *id);
@@ -61,7 +74,7 @@ pub(super) fn compile(expr: Expr) -> Result<Program> {
 
 impl Compiler {
 	fn emit(&mut self, test: Test, exits: Exits, resolve: bool) -> Result<u32> {
-		let id = checked_index(self.steps.len() + 2, "rule instructions")?;
+		let id = checked_index(self.steps.len() + FIRST_STEP, "rule instructions")?;
 		self.steps.push(Step {
 			test,
 			hit: exits.hit,
@@ -74,7 +87,7 @@ impl Compiler {
 	fn group<T>(
 		&mut self,
 		children: Vec<T>,
-		all: bool,
+		junction: Junction,
 		mut exits: Exits,
 		compile: impl Fn(&mut Self, T, Exits, bool) -> Result<u32>,
 	) -> Result<u32> {
@@ -83,23 +96,18 @@ impl Compiler {
 		}
 		// Only a preceding sibling in this OR can extend its successor.
 		// An inherited miss exit may also be reachable from outside the group.
-		let mut extend_or = false;
-		for child in children.into_iter().rev() {
+		for (i, child) in children.into_iter().rev().enumerate() {
+			let extend_or = i != 0 && junction == Junction::Any;
 			let entry = compile(self, child, exits, extend_or)?;
-			extend_or = !all;
-			if all {
-				exits.hit = entry;
-			} else {
-				exits.miss = entry;
-			}
+			*exits.continuation(junction) = entry;
 		}
-		Ok(if all { exits.hit } else { exits.miss })
+		Ok(*exits.continuation(junction))
 	}
 
 	fn expr(&mut self, expr: Expr, exits: Exits, extend_or: bool) -> Result<u32> {
 		match expr {
-			Expr::All(children) => self.group(children, true, exits, Self::expr),
-			Expr::Any(children) => self.group(children, false, exits, Self::expr),
+			Expr::All(children) => self.group(children, Junction::All, exits, Self::expr),
+			Expr::Any(children) => self.group(children, Junction::Any, exits, Self::expr),
 			Expr::Not(child) => self.expr(*child, exits.inverted(), false),
 			Expr::Source(set) => self.rows(set, exits, Operand::Source),
 			Expr::Destination(set) => self.rows(set, exits, Operand::Destination),
@@ -119,12 +127,13 @@ impl Compiler {
 			Operand::Destination | Operand::ClassicalDestination { resolve: true }
 		);
 		set.normalize("program")?;
+		let has_domains = set.has_domains();
 		if set.has_networks() {
 			let row = checked_index(self.ips.len(), "program IP rows")?;
-			self.ips.insert(format!("{row:08X}"), std::mem::take(&mut set.networks));
+			self.ips.insert(format!("{row:08X}"), set.networks);
 			exits.miss = self.emit(Test::Address { row, source, classical }, exits, resolve)?;
 		}
-		if set.has_domains() {
+		if has_domains {
 			let row = checked_index(self.sites.len(), "program domain rows")?;
 			let original = classical && !set.domains.regex.is_empty();
 			self.sites
@@ -169,15 +178,12 @@ impl Compiler {
 			return Err(GeoDataError::Decode("unsupported classical rule options".into()));
 		}
 		let resolve = resolve && !rule.no_resolve();
-		let all = matches!(rule.rule_type, And(_));
+		let compile_child = |c: &mut Self, child, exits, extend| c.classical(child, exits, resolve, extend);
 		let set = super::RuleSet::new();
 		let destination = Operand::ClassicalDestination { resolve };
 		let test = match rule.rule_type {
-			And(children) | Or(children) => {
-				return self.group(children, all, exits, |c, child, e, extend| {
-					c.classical(child, e, resolve, extend)
-				});
-			}
+			And(children) => return self.group(children, Junction::All, exits, compile_child),
+			Or(children) => return self.group(children, Junction::Any, exits, compile_child),
 			Not(child) => return self.classical(*child, exits.inverted(), resolve, false),
 			GeoSite(tag) => return self.external(Selector::Site(tag), exits, false),
 			GeoIp(tag) => return self.external(Selector::Country(tag, false), exits, resolve),

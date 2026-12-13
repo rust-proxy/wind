@@ -13,6 +13,51 @@ use rkyv::{Archive, Archived, Serialize, hash::FxHasher64, util::AlignedVec};
 use super::{GeoIp, GeoSite, GeoSiteDomain};
 use crate::{GeoDataError, blocks::SiteBlock, cache, snapshot::ArchivedCategoryInfo};
 
+// Each snapshot owns its validated tables. Keep the concrete types here
+// so the file cache never needs to erase types or downcast on a hit.
+#[derive(Default)]
+pub(crate) struct Tables {
+	sites: cache::Verified<SiteTable>,
+	ips: cache::Verified<IpTable>,
+	ports: cache::Verified<PortTable>,
+}
+
+macro_rules! archived_table {
+	($table:ident, $view:ident, $index:ty, $field:ident, $kind:literal) => {
+		type $view<'a> = &'a $index;
+		self_cell::self_cell! {
+			struct $table {
+				owner: cache::Archive,
+				#[covariant]
+				dependent: $view,
+			}
+		}
+
+		impl $table {
+			fn load(
+				db: Option<&crate::GeoData>,
+				rules: impl Iterator<Item = (usize, usize, usize)>,
+				build: impl FnOnce() -> Result<AlignedVec, GeoDataError>,
+				validate: impl Fn(&$index) -> Result<(), GeoDataError>,
+			) -> Result<Arc<Self>, GeoDataError> {
+				let cache = db.and_then(|db| Some((db.indexes.as_ref()?.key($kind, rules), &db.tables.$field)));
+				cache::acl_index(cache, build, |archive| {
+					Self::try_new(archive, |owner| {
+						let index = rkyv::access::<$index, rkyv::rancor::Error>(owner.payload())
+							.map_err(|e| GeoDataError::Validate(e.to_string()))?;
+						validate(index)?;
+						Ok(index)
+					})
+				})
+			}
+		}
+	};
+}
+
+archived_table!(SiteTable, SiteView, ArchivedSiteIndex, sites, b"ACLSITE1");
+archived_table!(IpTable, IpView, ArchivedIpIndex, ips, b"ACLIP001");
+archived_table!(PortTable, PortView, ArchivedSpans<u16>, ports, b"ACLPORT1");
+
 // A stable hash selects a contiguous bucket. Resolve collisions against
 // the snapshot's strings, which need not be copied to the ACL cache.
 fn bucket(name: &str, count: usize) -> usize {
@@ -134,7 +179,7 @@ struct SiteIndex {
 }
 
 impl SiteIndex {
-	fn build(groups: &[Group], ranks: &[u64]) -> Result<AlignedVec, GeoDataError> {
+	fn build(groups: &[Group], ranks: Vec<u64>) -> Result<AlignedVec, GeoDataError> {
 		let patterns = groups
 			.iter()
 			.enumerate()
@@ -144,18 +189,9 @@ impl SiteIndex {
 			exact: Names::build(groups, false)?,
 			suffix: Names::build(groups, true)?,
 			patterns,
-			ranks: ranks.to_vec(),
+			ranks,
 		})
 		.map_err(|e| GeoDataError::Serialize(e.to_string()))
-	}
-}
-
-type SiteView<'a> = &'a ArchivedSiteIndex;
-self_cell::self_cell! {
-	struct SiteTable {
-		owner: cache::Archive,
-		#[covariant]
-		dependent: SiteView,
 	}
 }
 
@@ -170,46 +206,42 @@ impl GeoSiteMap {
 	pub fn new<'a>(sites: impl IntoIterator<Item = (usize, &'a GeoSite)>) -> Option<Self> {
 		let mut sites: Vec<_> = sites.into_iter().collect();
 		sites.sort_unstable_by_key(|&(rank, _)| rank);
-		let db = sites.first()?.1.db.clone();
+		let db = &sites.first()?.1.db;
 		let mut seen = HashSet::new();
 		let mut groups = Vec::new();
 		let mut keys = Vec::new();
 		for (rank, site) in sites {
-			if !Arc::ptr_eq(&db, &site.db) {
+			if !Arc::ptr_eq(db, &site.db) {
 				return None;
 			}
 			for &i in &site.groups {
 				if seen.insert((site.index, i)) {
 					keys.push((rank, site.index, i));
 					groups.push(Group {
-						block: site.block.clone(),
+						block: Arc::clone(&site.block),
 						group: i,
 					});
 				}
 			}
 		}
-		let ranks: Vec<_> = keys.iter().map(|k| k.0 as u64).collect();
-		let key = db.indexes.as_ref().map(|c| c.key(b"ACLSITE1", keys.into_iter()));
-		let archive = cache::acl_index(
-			key,
-			|| SiteIndex::build(&groups, &ranks),
-			|archive| {
-				SiteTable::try_new(archive, |archive| {
-					let table = rkyv::access::<ArchivedSiteIndex, rkyv::rancor::Error>(archive.payload())
-						.map_err(|e| GeoDataError::Validate(e.to_string()))?;
-					if !table.ranks.iter().map(|r| r.to_native()).eq(ranks.iter().copied())
-						|| !table.exact.valid(&groups, false)
-						|| !table.suffix.valid(&groups, true)
-						|| !table
-							.patterns
-							.iter()
-							.map(|r| r.to_native() as usize)
-							.eq(groups.iter().enumerate().filter_map(|(i, g)| g.has_patterns().then_some(i)))
-					{
-						return Err(GeoDataError::Validate("invalid GeoSite rule index".into()));
-					}
-					Ok(table)
-				})
+		let ranks = || keys.iter().map(|k| k.0 as u64);
+		let archive = SiteTable::load(
+			Some(db),
+			keys.iter().copied(),
+			|| SiteIndex::build(&groups, ranks().collect()),
+			|table| {
+				if !table.ranks.iter().map(|r| r.to_native()).eq(ranks())
+					|| !table.exact.valid(&groups, false)
+					|| !table.suffix.valid(&groups, true)
+					|| !table
+						.patterns
+						.iter()
+						.map(|r| r.to_native() as usize)
+						.eq(groups.iter().enumerate().filter_map(|(i, g)| g.has_patterns().then_some(i)))
+				{
+					return Err(GeoDataError::Validate("invalid GeoSite rule index".into()));
+				}
+				Ok(())
 			},
 		)
 		.ok()?;
@@ -244,23 +276,11 @@ impl GeoSiteMap {
 				break;
 			}
 			let g = &self.groups[rule];
-			if g.block
-				.index()
-				.pattern_matches(g.row(), host, &|n, d| g.block.regex_matches(n, d))
-			{
+			if g.block.borrow_dependent().pattern_matches(g.group, host) {
 				return Some(rank);
 			}
 		}
 		(best < end).then_some(best)
-	}
-}
-
-type IpView<'a> = &'a ArchivedIpIndex;
-self_cell::self_cell! {
-	struct IpTable {
-		owner: cache::Archive,
-		#[covariant]
-		dependent: IpView,
 	}
 }
 
@@ -298,32 +318,28 @@ impl GeoIpMap {
 		let mut seen = HashSet::new();
 		countries.retain(|&(_, country)| seen.insert((Arc::as_ptr(&country.db), country.index, country.row)));
 		// Mixed snapshots have no single cache owner.
-		let key = countries
+		let db = countries
 			.first()
 			.filter(|(_, first)| countries.iter().all(|(_, c)| Arc::ptr_eq(&first.db, &c.db)))
-			.and_then(|(_, first)| first.db.indexes.as_ref())
-			.map(|cache| cache.key(b"ACLIP001", countries.iter().map(|&(rank, c)| (rank, c.index, c.row))));
-		let archive = cache::acl_index(
-			key,
+			.map(|(_, first)| first.db.as_ref());
+		let archive = IpTable::load(
+			db,
+			countries.iter().map(|&(rank, c)| (rank, c.index, c.row)),
 			|| IpIndex::build(&countries),
-			|archive| {
-				IpTable::try_new(archive, |archive| {
-					let index = rkyv::access::<ArchivedIpIndex, rkyv::rancor::Error>(archive.payload())
-						.map_err(|e| GeoDataError::Validate(e.to_string()))?;
-					if index.v4.starts.len() != index.v4.ranks.len()
-						|| index.v6.starts.len() != index.v6.ranks.len()
-						|| !index.v4.starts.is_sorted()
-						|| !index.v6.starts.is_sorted()
-						|| !index.v4.ranks.iter().chain(index.v6.ranks.iter()).all(|r| {
-							r.to_native() == NO_RULE
-								|| countries
-									.binary_search_by_key(&(r.to_native() as usize), |&(rank, _)| rank)
-									.is_ok()
-						}) {
-						return Err(GeoDataError::Validate("invalid GeoIP rule index".into()));
-					}
-					Ok(index)
-				})
+			|index| {
+				if index.v4.starts.len() != index.v4.ranks.len()
+					|| index.v6.starts.len() != index.v6.ranks.len()
+					|| !index.v4.starts.is_sorted()
+					|| !index.v6.starts.is_sorted()
+					|| !index.v4.ranks.iter().chain(index.v6.ranks.iter()).all(|r| {
+						r.to_native() == NO_RULE
+							|| countries
+								.binary_search_by_key(&(r.to_native() as usize), |&(rank, _)| rank)
+								.is_ok()
+					}) {
+					return Err(GeoDataError::Validate("invalid GeoIP rule index".into()));
+				}
+				Ok(())
 			},
 		)?;
 		Ok(Self { archive })
@@ -333,18 +349,10 @@ impl GeoIpMap {
 	#[inline]
 	pub fn first(&self, ip: IpAddr) -> Option<usize> {
 		let index = self.archive.borrow_dependent();
-		let rank = match ip.to_canonical() {
-			IpAddr::V4(ip) => {
-				let end = index.v4.starts.partition_point(|start| start.to_native() <= u32::from(ip));
-				index.v4.ranks[end.checked_sub(1)?]
-			}
-			IpAddr::V6(ip) => {
-				let end = index.v6.starts.partition_point(|start| start.to_native() <= u128::from(ip));
-				index.v6.ranks[end.checked_sub(1)?]
-			}
+		match ip.to_canonical() {
+			IpAddr::V4(ip) => index.v4.first(ip.into()),
+			IpAddr::V6(ip) => index.v6.first(ip.into()),
 		}
-		.to_native();
-		(rank != NO_RULE).then_some(rank as usize)
 	}
 }
 
@@ -358,19 +366,11 @@ impl IpIndex {
 			let c = &index.countries[country.row];
 			let start = c.v4_start.to_native() as usize;
 			for range in &index.v4_ranges[start..start + c.v4_len.to_native() as usize] {
-				let (lo, hi) = range.bounds();
-				v4.push((lo, true, rank));
-				if let Some(end) = hi.checked_add(1) {
-					v4.push((end, false, rank));
-				}
+				Spans::<u32>::add_range(&mut v4, range.bounds(), rank);
 			}
 			let start = c.v6_start.to_native() as usize;
 			for range in &index.v6_ranges[start..start + c.v6_len.to_native() as usize] {
-				let (lo, hi) = range.bounds();
-				v6.push((lo, true, rank));
-				if let Some(end) = hi.checked_add(1) {
-					v6.push((end, false, rank));
-				}
+				Spans::<u128>::add_range(&mut v6, range.bounds(), rank);
 			}
 		}
 		rkyv::to_bytes::<rkyv::rancor::Error>(&Self {
@@ -389,17 +389,50 @@ struct Spans<T> {
 	ranks: Vec<u32>,
 }
 
+// Derived ordering removes ending intervals before inserting new ones at
+// the same boundary. A range ending at the type maximum stays active.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Boundary {
+	End,
+	Start,
+}
+
+macro_rules! span_ops {
+	($($ty:ty),+) => {
+		$(
+			impl Spans<$ty> {
+				fn add_range(events: &mut Vec<($ty, Boundary, u32)>, (lo, hi): ($ty, $ty), rank: u32) {
+					events.push((lo, Boundary::Start, rank));
+					if let Some(end) = hi.checked_add(1) {
+						events.push((end, Boundary::End, rank));
+					}
+				}
+			}
+
+			impl ArchivedSpans<$ty> {
+				#[inline]
+				fn first(&self, value: $ty) -> Option<usize> {
+					let end = self.starts.partition_point(|start| start.to_native() <= value);
+					let rank = self.ranks[end.checked_sub(1)?].to_native();
+					(rank != NO_RULE).then_some(rank as usize)
+				}
+			}
+		)+
+	};
+}
+
+span_ops!(u16, u32, u128);
+
 impl<T: Ord + Copy> Spans<T> {
-	fn build(mut events: Vec<(T, bool, u32)>) -> Self {
+	fn build(mut events: Vec<(T, Boundary, u32)>) -> Self {
 		events.sort_unstable();
 		let mut active = BTreeMap::new();
 		let mut starts = Vec::new();
 		let mut ranks = Vec::new();
 		let mut previous = NO_RULE;
 		for group in events.chunk_by(|a, b| a.0 == b.0) {
-			// At a shared boundary remove ending ranges before adding new ones.
-			for &(_, start, rank) in group {
-				if start {
+			for &(_, boundary, rank) in group {
+				if boundary == Boundary::Start {
 					*active.entry(rank).or_insert(0usize) += 1;
 				} else if let Some(count) = active.get_mut(&rank) {
 					*count -= 1;
@@ -416,15 +449,6 @@ impl<T: Ord + Copy> Spans<T> {
 			}
 		}
 		Self { starts, ranks }
-	}
-}
-
-type PortView<'a> = &'a ArchivedSpans<u16>;
-self_cell::self_cell! {
-	struct PortTable {
-		owner: cache::Archive,
-		#[covariant]
-		dependent: PortView,
 	}
 }
 
@@ -448,38 +472,26 @@ impl PortMap {
 		if rules.iter().any(|&(_, lo, hi)| lo > hi) {
 			return Err(GeoDataError::Validate("reversed port interval".into()));
 		}
-		let key = db.and_then(|db| db.indexes.as_ref()).map(|cache| {
-			cache.key(
-				b"ACLPORT1",
-				rules.iter().map(|&(rank, lo, hi)| (rank, lo as usize, hi as usize)),
-			)
-		});
-		let archive = cache::acl_index(
-			key,
+		let archive = PortTable::load(
+			db,
+			rules.iter().map(|&(rank, lo, hi)| (rank, lo as usize, hi as usize)),
 			|| {
 				let mut events = Vec::with_capacity(rules.len() * 2);
 				for &(rank, lo, hi) in &rules {
-					events.push((lo, true, rank as u32));
-					if let Some(end) = hi.checked_add(1) {
-						events.push((end, false, rank as u32));
-					}
+					Spans::<u16>::add_range(&mut events, (lo, hi), rank as u32);
 				}
 				rkyv::to_bytes::<rkyv::rancor::Error>(&Spans::build(events)).map_err(|e| GeoDataError::Serialize(e.to_string()))
 			},
-			|archive| {
-				PortTable::try_new(archive, |archive| {
-					let index = rkyv::access::<ArchivedSpans<u16>, rkyv::rancor::Error>(archive.payload())
-						.map_err(|e| GeoDataError::Validate(e.to_string()))?;
-					if index.starts.len() != index.ranks.len()
-						|| !index.starts.windows(2).all(|w| w[0] < w[1])
-						|| !index.ranks.iter().all(|rank| {
-							let rank = rank.to_native();
-							rank == NO_RULE || rules.binary_search_by_key(&(rank as usize), |r| r.0).is_ok()
-						}) {
-						return Err(GeoDataError::Validate("invalid port rule index".into()));
-					}
-					Ok(index)
-				})
+			|index| {
+				if index.starts.len() != index.ranks.len()
+					|| !index.starts.windows(2).all(|w| w[0] < w[1])
+					|| !index.ranks.iter().all(|rank| {
+						let rank = rank.to_native();
+						rank == NO_RULE || rules.binary_search_by_key(&(rank as usize), |r| r.0).is_ok()
+					}) {
+					return Err(GeoDataError::Validate("invalid port rule index".into()));
+				}
+				Ok(())
 			},
 		)?;
 		Ok(Self { archive })
@@ -487,9 +499,6 @@ impl PortMap {
 
 	#[inline]
 	pub fn first(&self, port: u16) -> Option<usize> {
-		let index = self.archive.borrow_dependent();
-		let end = index.starts.partition_point(|start| start.to_native() <= port);
-		let rank = index.ranks[end.checked_sub(1)?].to_native();
-		(rank != NO_RULE).then_some(rank as usize)
+		self.archive.borrow_dependent().first(port)
 	}
 }

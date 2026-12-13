@@ -1,6 +1,7 @@
 //! Turn port chains into balanced decision trees using the existing v4
 //! instructions. Even a reader without import features can execute the index.
-use super::{Compiler, Exits, Result, Test};
+use super::{Compiler, Exits, Junction, Result, Test};
+use crate::program::{FIRST_STEP, HIT};
 
 impl Compiler {
 	pub(super) fn index_ports(&mut self) -> Result<()> {
@@ -15,17 +16,17 @@ impl Compiler {
 		// A branch outside a run may enter its middle (e.g. (A && B) || C).
 		// Never combine across such an entry. Once an instruction has been
 		// emitted its reference count can be reused for the relocated address.
-		let mut positions = vec![0u32; self.steps.len() + 2];
+		let mut positions = vec![0u32; self.steps.len() + FIRST_STEP];
 		for step in &self.steps {
 			for target in [step.hit, step.miss] {
-				if target >= 2 {
+				if target as usize >= FIRST_STEP {
 					positions[target as usize] += 1;
 				}
 			}
 		}
-		positions[1] = 1;
+		positions[HIT as usize] = HIT;
 		let mut input = std::mem::take(&mut self.steps).into_iter().peekable();
-		let mut pc = 1;
+		let mut pc = FIRST_STEP - 1;
 		while let Some(step) = input.next() {
 			pc += 1;
 			let exits = Exits {
@@ -37,24 +38,29 @@ impl Compiler {
 				continue;
 			};
 			let mut ranges = [Vec::new(), Vec::new()];
-			let mut intersect = None;
+			let mut junction = None;
 			while positions[pc] == 1
 				&& let Some(next) = input.peek()
 				&& let Test::Port { source, start, end } = next.test
 			{
-				let all = next.hit as usize == pc && next.miss == step.miss;
-				let any = next.miss as usize == pc && next.hit == step.hit;
-				if !(all || any) || intersect.is_some_and(|kind| kind != all) {
+				let next_junction = if next.hit as usize == pc && next.miss == step.miss {
+					Junction::All
+				} else if next.miss as usize == pc && next.hit == step.hit {
+					Junction::Any
+				} else {
+					break;
+				};
+				if junction.is_some_and(|kind| kind != next_junction) {
 					break;
 				}
-				intersect = Some(all);
+				junction = Some(next_junction);
 				ranges[source as usize].push((u32::from(start), u32::from(end)));
 				input.next();
 				pc += 1;
 			}
-			positions[pc] = if let Some(all) = intersect {
+			positions[pc] = if let Some(junction) = junction {
 				ranges[source as usize].push((u32::from(start), u32::from(end)));
-				self.port_group(ranges, all, exits)?
+				self.port_group(ranges, junction, exits)?
 			} else {
 				self.emit(step.test, exits, false)?
 			};
@@ -64,12 +70,12 @@ impl Compiler {
 
 	// Pure tests with the same exits can be grouped by endpoint even when
 	// source and destination alternate. Each side needs at most one lookup.
-	fn port_group(&mut self, ranges: [Vec<(u32, u32)>; 2], all: bool, mut exits: Exits) -> Result<u32> {
+	fn port_group(&mut self, ranges: [Vec<(u32, u32)>; 2], junction: Junction, mut exits: Exits) -> Result<u32> {
 		for (source, intervals) in [false, true].into_iter().zip(ranges) {
 			if intervals.is_empty() {
 				continue;
 			}
-			if all {
+			if junction == Junction::All {
 				let (lo, hi) = intervals
 					.into_iter()
 					.fold((0, u16::MAX), |(lo, hi), (a, b)| (lo.max(a as u16), hi.min(b as u16)));
@@ -97,7 +103,7 @@ impl Compiler {
 				exits.miss = self.port_tree(source, &crate::ranges::v4::merge(intervals), exits)?;
 			}
 		}
-		Ok(if all { exits.hit } else { exits.miss })
+		Ok(*exits.continuation(junction))
 	}
 
 	fn port_tree(&mut self, source: bool, ranges: &[(u32, u32)], mut exits: Exits) -> Result<u32> {

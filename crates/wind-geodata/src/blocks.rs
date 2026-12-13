@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
 	GeoData, GeoDataError,
-	automata::Regexes,
+	automata::SiteView,
 	cache::{self, Fingerprint},
 	snapshot::{ArchivedGeoIpIndex, ArchivedGeoSiteIndex, GeoDataSnapshot, GeoIpIndex, GeoSiteIndex},
 };
@@ -185,11 +185,6 @@ self_cell::self_cell! {
 	}
 }
 
-pub(crate) struct SiteView<'a> {
-	pub index: &'a ArchivedGeoSiteIndex,
-	regexes: Option<Regexes>,
-}
-
 self_cell::self_cell! {
 	pub(crate) struct SiteBlock {
 		owner: Arc<cache::Archive>,
@@ -211,14 +206,6 @@ impl SiteBlock {
 	#[inline]
 	pub fn index(&self) -> &ArchivedGeoSiteIndex {
 		self.borrow_dependent().index
-	}
-
-	#[inline]
-	pub fn regex_matches(&self, range: std::ops::Range<usize>, host: &str) -> bool {
-		let view = self.borrow_dependent();
-		view.regexes
-			.as_ref()
-			.is_some_and(|re| re.is_match(range, host, &view.index.regex_domains))
 	}
 }
 
@@ -349,7 +336,7 @@ impl Blocks {
 			let result = if hash != entry.checksum {
 				Err(invalid("block checksum mismatch"))
 			} else {
-				init(owner.clone(), range)
+				init(Arc::clone(owner), range)
 			};
 			result.map(Arc::new).map_err(|e| {
 				format!(
@@ -391,12 +378,7 @@ impl GeoData {
 					if index.categories.is_empty() || index.categories.iter().any(|c| c.name.as_str() != entry.name.as_str()) {
 						return Err(invalid("GeoSite directory name mismatch"));
 					}
-					let regexes = if index.regex_domains.is_empty() {
-						None
-					} else {
-						Some(Regexes::load(index, self.indexes.as_ref(), i)?)
-					};
-					Ok(SiteView { index, regexes })
+					SiteView::load(index, self.indexes.as_ref(), i)
 				})
 			},
 		)?;
