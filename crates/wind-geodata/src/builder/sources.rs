@@ -4,12 +4,13 @@ use std::{
 	path::Path,
 };
 
-use geosite_rs::{Cidr, Domain, GeoIp, GeoSite};
 use ipnet::IpNet;
 use rkyv::util::AlignedVec;
 use sha2::{Digest, Sha256};
 
-use super::{GeoIpList, GeoSiteList, Type, build_indexes, decode_geoip, decode_geosite, mmdb};
+#[cfg(feature = "mmdb")]
+use super::mmdb;
+use super::{IpRanges, RuleSetFormat, SiteDomains, SiteGroups, build_indexes};
 use crate::{
 	GeoData, GeoDataError, blocks,
 	cache::{self, Archive, Fingerprint},
@@ -19,8 +20,14 @@ use crate::{
 /// include the apex. Use separate sets and ACL logic for intersections.
 #[derive(Default)]
 pub struct RuleSet {
-	domains: Vec<Domain>,
-	networks: Vec<Cidr>,
+	pub(super) domains: SiteDomains,
+	pub(super) networks: IpRanges,
+}
+
+impl SiteDomains {
+	pub(super) fn lists(&self) -> [&Vec<String>; 4] {
+		[&self.exact, &self.suffix, &self.keyword, &self.regex]
+	}
 }
 
 impl RuleSet {
@@ -28,50 +35,98 @@ impl RuleSet {
 		Self::default()
 	}
 
-	fn push(mut self, kind: Type, value: impl Into<String>) -> Self {
-		self.domains.push(Domain {
-			r#type: kind as i32,
-			value: value.into(),
-			..Default::default()
-		});
+	pub fn domain(mut self, name: impl Into<String>) -> Self {
+		self.domains.exact.push(name.into());
 		self
 	}
 
-	pub fn domain(self, name: impl Into<String>) -> Self {
-		self.push(Type::Full, name)
+	pub fn domain_suffix(mut self, name: impl Into<String>) -> Self {
+		self.domains.suffix.push(name.into());
+		self
 	}
 
-	pub fn domain_suffix(self, name: impl Into<String>) -> Self {
-		self.push(Type::Domain, name)
+	pub fn domain_keyword(mut self, word: impl Into<String>) -> Self {
+		self.domains.keyword.push(word.into());
+		self
 	}
 
-	pub fn domain_keyword(self, word: impl Into<String>) -> Self {
-		self.push(Type::Plain, word)
-	}
-
-	pub fn domain_regex(self, pattern: impl Into<String>) -> Self {
-		self.push(Type::Regex, pattern)
+	pub fn domain_regex(mut self, pattern: impl Into<String>) -> Self {
+		self.domains.regex.push(pattern.into());
+		self
 	}
 
 	pub fn ip_cidr(mut self, net: IpNet) -> Self {
-		let ip = match net {
-			IpNet::V4(v4) => v4.network().octets().to_vec(),
-			IpNet::V6(v6) => v6.network().octets().to_vec(),
-		};
-		self.networks.push(Cidr {
-			ip,
-			prefix: net.prefix_len().into(),
-		});
+		self.add_network(net);
 		self
+	}
+
+	pub(super) fn add_network(&mut self, net: IpNet) {
+		match net {
+			IpNet::V4(net) => self
+				.networks
+				.v4
+				.push(crate::ranges::v4::cidr_range(net.addr().into(), net.prefix_len().into())),
+			IpNet::V6(net) => self
+				.networks
+				.v6
+				.push(crate::ranges::v6::cidr_range(net.addr().into(), net.prefix_len().into())),
+		}
+	}
+
+	pub fn has_networks(&self) -> bool {
+		!self.networks.v4.is_empty() || !self.networks.v6.is_empty()
+	}
+
+	pub fn has_domains(&self) -> bool {
+		self.domains.lists().iter().any(|items| !items.is_empty())
+	}
+
+	fn register(
+		mut self,
+		name: String,
+		names: &mut BTreeSet<String>,
+		sites: &mut SiteGroups,
+		ips: &mut BTreeMap<String, IpRanges>,
+	) -> Result<(), GeoDataError> {
+		if !valid_set_name(&name) || !names.insert(name.clone()) {
+			return Err(GeoDataError::Decode(format!("invalid or duplicate RULE-SET name {name:?}")));
+		}
+		if !self.has_domains() && !self.has_networks() {
+			return Err(GeoDataError::Decode(format!("empty RULE-SET {name}")));
+		}
+		if self.has_domains() {
+			for value in self.domains.exact.iter_mut().chain(&mut self.domains.suffix) {
+				if value.ends_with('.') {
+					value.pop();
+				}
+				value.make_ascii_lowercase();
+			}
+			for word in &mut self.domains.keyword {
+				word.make_ascii_lowercase();
+			}
+			if self.domains.lists().into_iter().flatten().any(|s| s.is_empty()) {
+				return Err(GeoDataError::Decode(format!("empty domain matcher in RULE-SET {name}")));
+			}
+			sites.entry(name.clone()).or_default().insert(Vec::new(), self.domains);
+		}
+		if !self.networks.v4.is_empty() || !self.networks.v6.is_empty() {
+			ips.insert(name, self.networks);
+		}
+		Ok(())
 	}
 }
 
 enum Source<'a> {
+	#[cfg(feature = "dat")]
 	Sites(&'a [u8]),
+	#[cfg(feature = "dat")]
 	Countries(&'a [u8]),
+	#[cfg(feature = "mmdb")]
 	CountryMmdb(&'a [u8]),
+	#[cfg(feature = "mmdb")]
 	AsnMmdb(&'a [u8]),
 	Set(String, RuleSet),
+	File(String, RuleSetFormat, &'a [u8]),
 }
 
 /// Borrow source bytes only during construction. Repeated DAT/MMDB
@@ -82,21 +137,25 @@ pub struct GeoDataBuilder<'a> {
 }
 
 impl<'a> GeoDataBuilder<'a> {
+	#[cfg(feature = "dat")]
 	pub fn geosite_dat(mut self, data: &'a [u8]) -> Self {
 		self.sources.push(Source::Sites(data));
 		self
 	}
 
+	#[cfg(feature = "dat")]
 	pub fn geoip_dat(mut self, data: &'a [u8]) -> Self {
 		self.sources.push(Source::Countries(data));
 		self
 	}
 
+	#[cfg(feature = "mmdb")]
 	pub fn geoip_mmdb(mut self, data: &'a [u8]) -> Self {
 		self.sources.push(Source::CountryMmdb(data));
 		self
 	}
 
+	#[cfg(feature = "mmdb")]
 	pub fn asn_mmdb(mut self, data: &'a [u8]) -> Self {
 		self.sources.push(Source::AsnMmdb(data));
 		self
@@ -104,6 +163,14 @@ impl<'a> GeoDataBuilder<'a> {
 
 	pub fn rule_set(mut self, name: impl Into<String>, rules: RuleSet) -> Self {
 		self.sources.push(Source::Set(name.into().to_ascii_uppercase(), rules));
+		self
+	}
+
+	/// Decode only on a cache miss. Use the ACL importer for compound
+	/// predicates.
+	pub fn rule_set_bytes(mut self, name: impl Into<String>, format: RuleSetFormat, bytes: &'a [u8]) -> Self {
+		self.sources
+			.push(Source::File(name.into().to_ascii_uppercase(), format, bytes));
 		self
 	}
 
@@ -118,20 +185,34 @@ impl<'a> GeoDataBuilder<'a> {
 		};
 		for source in &self.sources {
 			match source {
+				#[cfg(feature = "dat")]
 				Source::Sites(bytes) => field(1, bytes),
+				#[cfg(feature = "dat")]
 				Source::Countries(bytes) => field(2, bytes),
+				#[cfg(feature = "mmdb")]
 				Source::CountryMmdb(bytes) => field(3, bytes),
+				#[cfg(feature = "mmdb")]
 				Source::AsnMmdb(bytes) => field(4, bytes),
 				Source::Set(name, set) => {
 					field(5, name.as_bytes());
-					for d in &set.domains {
-						field(6, &d.r#type.to_le_bytes());
-						field(7, d.value.as_bytes());
+					for (kind, items) in set.domains.lists().into_iter().enumerate() {
+						for item in items {
+							field(10 + kind as u8, item.as_bytes());
+						}
 					}
-					for c in &set.networks {
-						field(8, &c.ip);
-						field(9, &c.prefix.to_le_bytes());
+					for (start, end) in &set.networks.v4 {
+						field(14, &start.to_be_bytes());
+						field(15, &end.to_be_bytes());
 					}
+					for (start, end) in &set.networks.v6 {
+						field(16, &start.to_be_bytes());
+						field(17, &end.to_be_bytes());
+					}
+				}
+				Source::File(name, format, bytes) => {
+					field(18, name.as_bytes());
+					field(19, format.id());
+					field(20, bytes);
 				}
 			}
 		}
@@ -139,51 +220,43 @@ impl<'a> GeoDataBuilder<'a> {
 	}
 
 	fn encode(self, fingerprint: &Fingerprint) -> Result<AlignedVec, GeoDataError> {
-		let mut sites = GeoSiteList::default();
-		let mut ips = GeoIpList::default();
+		#[cfg_attr(not(feature = "dat"), allow(unused_mut))]
+		let mut sites = SiteGroups::new();
+		#[cfg_attr(not(any(feature = "dat", feature = "mmdb")), allow(unused_mut))]
 		let mut countries = BTreeMap::new();
-		let mut asns = BTreeMap::new();
+		#[cfg_attr(not(feature = "mmdb"), allow(unused_mut))]
+		let mut asns = BTreeMap::<u32, IpRanges>::new();
 		let mut names = BTreeSet::new();
-		let mut set_sites = GeoSiteList::default();
-		let mut set_ips = GeoIpList::default();
+		let mut set_sites = SiteGroups::new();
+		let mut set_ips = BTreeMap::new();
 		for source in self.sources {
 			match source {
-				Source::Sites(bytes) => sites
-					.entry
-					.extend(decode_geosite(bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?.entry),
-				Source::Countries(bytes) => ips
-					.entry
-					.extend(decode_geoip(bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?.entry),
+				#[cfg(feature = "dat")]
+				Source::Sites(bytes) => super::add_geosite(
+					&super::decode_geosite(bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?,
+					&mut sites,
+				),
+				#[cfg(feature = "dat")]
+				Source::Countries(bytes) => super::add_geoip(
+					&super::decode_geoip(bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?,
+					&mut countries,
+				)?,
+				#[cfg(feature = "mmdb")]
 				Source::CountryMmdb(bytes) => mmdb::countries(bytes, &mut countries)?,
+				#[cfg(feature = "mmdb")]
 				Source::AsnMmdb(bytes) => mmdb::asns(bytes, &mut asns)?,
-				Source::Set(name, set) => {
-					if !valid_set_name(&name) || !names.insert(name.clone()) {
-						return Err(GeoDataError::Decode(format!("invalid or duplicate RULE-SET name {name:?}")));
-					}
-					if set.domains.is_empty() && set.networks.is_empty() {
-						return Err(GeoDataError::Decode(format!("empty RULE-SET {name}")));
-					}
-					if set.domains.iter().any(|d| d.value.is_empty()) {
-						return Err(GeoDataError::Decode(format!("empty domain matcher in RULE-SET {name}")));
-					}
-					if !set.domains.is_empty() {
-						set_sites.entry.push(GeoSite {
-							country_code: name.clone(),
-							domain: set.domains,
-						});
-					}
-					if !set.networks.is_empty() {
-						set_ips.entry.push(GeoIp {
-							country_code: name,
-							cidr: set.networks,
-							..Default::default()
-						});
-					}
+				Source::Set(name, set) => set.register(name, &mut names, &mut set_sites, &mut set_ips)?,
+				Source::File(name, format, bytes) => {
+					let set = format
+						.decode(bytes)
+						.and_then(|expr| expr.into_set())
+						.map_err(|e| GeoDataError::Decode(format!("RULE-SET {name} ({format:?}): {e}")))?;
+					set.register(name, &mut names, &mut set_sites, &mut set_ips)?;
 				}
 			}
 		}
-		let data = build_indexes(&sites, &ips, countries)?;
-		let sets = build_indexes(&set_sites, &set_ips, BTreeMap::new())?;
+		let data = build_indexes(sites, countries)?;
+		let sets = build_indexes(set_sites, set_ips)?;
 		// At most 256 rows share one checksum and validation slot. Fixed-width
 		// hex keeps numeric order and lets a lookup use a stack buffer.
 		let mut rows = asns.into_iter().peekable();

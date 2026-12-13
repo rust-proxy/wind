@@ -18,6 +18,7 @@ wind-rule.workspace = true
 wind-geodata.workspace = true
 
 [dev-dependencies]
+wind-geodata = { workspace = true, features = ["dat"] }
 geosite-rs = "0.1.6"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }

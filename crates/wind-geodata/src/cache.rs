@@ -415,7 +415,7 @@ mod tests {
 	#[test]
 	fn invalid_derived_archive_is_rebuilt_and_verified_once() {
 		let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-		let db = GeoData::build_and_open(&[], &[], &path).unwrap();
+		let db = GeoData::builder().build_and_open(&path).unwrap();
 		let cache = db.indexes.as_ref().unwrap();
 		let key = cache.key(b"ACLSITE1", std::iter::empty());
 		// Publish a structurally invalid rkyv record with a valid checksum.
@@ -444,7 +444,7 @@ mod tests {
 	#[test]
 	fn read_only_handle_uses_a_mapping_without_appending() {
 		let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-		drop(GeoData::build_and_open(&[], &[], &path).unwrap());
+		drop(GeoData::builder().build_and_open(&path).unwrap());
 		let file = File::open(&path).unwrap();
 		let initial = map_file(&file).unwrap();
 		let len = initial.len();

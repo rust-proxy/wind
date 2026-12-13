@@ -12,13 +12,28 @@ verify = true
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
+[features]
+default = ["dat", "mmdb"]
+dat = ["dep:geosite-rs"]
+mmdb = ["dep:maxminddb", "dep:serde"]
+mrs = ["dep:zstd"]
+srs = ["dep:flate2"]
+clash-yaml = ["dep:serde", "dep:serde_yaml"]
+clash-text = []
+sing-box-json = ["dep:serde", "dep:serde_json"]
+all-formats = ["dat", "mmdb", "mrs", "srs", "clash-yaml", "clash-text", "sing-box-json"]
+
 [dependencies]
 arrayvec = "0.7"
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
-geosite-rs = "0.1.6"
+geosite-rs = { version = "0.1.6", optional = true }
 ipnet = "2"
-maxminddb = "0.33"
-serde = { version = "1", features = ["derive"] }
+maxminddb = { version = "0.33", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_yaml = { version = "0.9", optional = true }
+serde_json = { version = "1", optional = true }
+flate2 = { version = "1", optional = true }
+zstd = { version = "0.14", default-features = false, optional = true }
 regex = "1"
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "syntax", "std", "unicode"] }
 self_cell = "1"
@@ -36,7 +51,9 @@ tempfile = "3"
 [[bench]]
 name = "query_bench"
 harness = false
+required-features = ["dat"]
 
 [[bench]]
 name = "load_bench"
 harness = false
+required-features = ["dat"]

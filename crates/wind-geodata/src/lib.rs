@@ -15,7 +15,7 @@ mod query;
 mod ranges;
 pub mod snapshot;
 
-pub use builder::{GeoDataBuilder, RuleSet};
+pub use builder::{ClashBehavior, GeoDataBuilder, RuleSet, RuleSetExpr, RuleSetFormat};
 pub use error::GeoDataError;
 pub use query::{
 	BoundRuleSet, GeoIp, GeoSite, GeoSiteDomain,
@@ -45,6 +45,7 @@ impl GeoData {
 
 	/// Compile the two .dat inputs into an owned, aligned archive without file
 	/// I/O.
+	#[cfg(feature = "dat")]
 	pub fn from_bytes(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<Self, GeoDataError> {
 		Self::builder().geosite_dat(geosite_bytes).geoip_dat(geoip_bytes).build()
 	}
@@ -67,6 +68,7 @@ impl GeoData {
 	/// header or directory triggers an atomic rebuild. Errors from individual
 	/// data blocks surface at first use. Rebuild those with build_and_open.
 	/// Use a dedicated cache path, separate from the source files.
+	#[cfg(feature = "dat")]
 	pub fn open_or_build(geosite_bytes: &[u8], geoip_bytes: &[u8], cache_path: &Path) -> Result<Self, GeoDataError> {
 		Self::builder()
 			.geosite_dat(geosite_bytes)
@@ -75,6 +77,7 @@ impl GeoData {
 	}
 
 	/// Always rebuild and atomically replace the cache, even when inputs match.
+	#[cfg(feature = "dat")]
 	pub fn build_and_open(geosite_bytes: &[u8], geoip_bytes: &[u8], cache_path: &Path) -> Result<Self, GeoDataError> {
 		Self::builder()
 			.geosite_dat(geosite_bytes)
@@ -107,7 +110,7 @@ impl GeoData {
 	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dat"))]
 mod tests {
 	use std::{
 		net::IpAddr,

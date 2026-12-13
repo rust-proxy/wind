@@ -1,3 +1,5 @@
+#![cfg(feature = "dat")]
+
 use std::{net::IpAddr, sync::Arc};
 
 use geosite_rs::{

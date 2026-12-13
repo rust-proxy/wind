@@ -156,6 +156,43 @@ Sets have a separate, ASCII case-insensitive namespace. Use unique names without
 
 Use `build()` for memory-only storage, `open_or_build(path)` for cache reuse or `build_and_open(path)` for a forced rebuild. The builder fingerprints source types, bytes, set names and entries. The two-DAT shortcuts below use the same builder.
 
+### Importing external rule sets
+
+Enable the input formats you need on `wind-geodata`. Its default features are `dat` and `mmdb`. With `default-features = false` you can still build native rule sets and read any v3 snapshot. A snapshot reader needs no source decoders.
+
+| Cargo feature | Input | Builder method or `RuleSetFormat` |
+| --- | --- | --- |
+| `dat` | V2Ray GeoSite and GeoIP | `geosite_dat`, `geoip_dat` |
+| `mmdb` | Country and ASN | `geoip_mmdb`, `asn_mmdb` |
+| `mrs` | Mihomo MRS v1 domain or IP ranges | `Mrs` |
+| `srs` | sing-box binary rule sets, versions 1–5 | `Srs` |
+| `clash-yaml` | Clash YAML with a `payload` or `rules` list | `ClashYaml(behavior)` |
+| `clash-text` | Clash text, one rule per line | `ClashText(behavior)` |
+| `sing-box-json` | sing-box JSON rule sets, versions 1–5 | `SingBoxJson` |
+
+Choose `ClashBehavior::Domain`, `IpCidr` or `Classical` for the two Clash formats. Domain lists distinguish `+.example.org` (apex and descendants), `.example.org` (descendants only) and `*.example.org` (one extra label). The `all-formats` feature enables every decoder on `wind-geodata`. For direct ACL imports, `wind-acl` forwards the five rule-set features individually or together through its own `all-formats` feature.
+
+Use `GeoData::builder().rule_set_bytes` for unions of destination domains, suffixes, keywords, regexes and IP ranges. The builder borrows the bytes and decodes them on a cache miss. The following example uses `mrs` and `sing-box-json`.
+
+```rust
+use std::{path::Path, sync::Arc};
+use wind_acl::AclEngine;
+use wind_geodata::{GeoData, RuleSetFormat};
+
+fn import_rules(mrs: &[u8], json: &[u8], path: &Path) -> eyre::Result<AclEngine> {
+    let db = GeoData::builder()
+        .rule_set_bytes("media", RuleSetFormat::Mrs, mrs)
+        .open_or_build(path)?;
+    AclEngine::builder("direct")
+        .geodata(Arc::new(db))
+        .rule_set_bytes("restricted", RuleSetFormat::SingBoxJson, json)?
+        .clash_rules(["RULE-SET,restricted,REJECT,no-resolve", "RULE-SET,media,proxy,no-resolve"])?
+        .build()
+}
+```
+
+Use the ACL builder for logical groups, inversion, TCP/UDP, source networks and port ranges. It binds these predicates in memory during policy construction. Names must be unique across both builders. Configure a resolver for destination IP rules that need DNS. Unsupported rule items such as DNS query types, AdGuard filters and platform conditions return errors. External rule-set input and decompressed binary data are each limited to 128 MiB.
+
 ### Loading GeoData
 
 | Method | When to use it |

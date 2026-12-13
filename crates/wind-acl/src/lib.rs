@@ -69,3 +69,4 @@ pub use model::{
 	Chain, DomainSet, DomainTest, IrRule, MapField, Match, NamedSet, Ruleset, SetData, Side, Statement, Verdict, VerdictMap,
 };
 pub use optimize::compile;
+pub use wind_geodata::{ClashBehavior, RuleSetFormat};

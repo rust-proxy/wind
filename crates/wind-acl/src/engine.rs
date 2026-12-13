@@ -31,6 +31,7 @@ use crate::{
 	},
 };
 
+mod imports;
 mod phase;
 use phase::Phase;
 
@@ -120,6 +121,7 @@ impl AclEngine {
 			guards: GuardConfig::default(),
 			resolver: None,
 			geodata: None,
+			imports: Vec::new(),
 			hijack_seen: false,
 		}
 	}
@@ -247,6 +249,7 @@ pub struct AclEngineBuilder {
 	guards: GuardConfig,
 	resolver: Option<Arc<dyn Resolver>>,
 	geodata: Option<Arc<GeoData>>,
+	imports: Vec<(String, wind_geodata::RuleSetExpr)>,
 	hijack_seen: bool,
 }
 
@@ -312,6 +315,23 @@ impl AclEngineBuilder {
 		self
 	}
 
+	/// Import contextual rules in memory. For domain and IP unions,
+	/// GeoDataBuilder::rule_set_bytes also supports persistent snapshots.
+	pub fn rule_set_bytes(
+		mut self,
+		name: impl Into<String>,
+		format: wind_geodata::RuleSetFormat,
+		bytes: &[u8],
+	) -> eyre::Result<Self> {
+		let name = name.into().to_ascii_uppercase();
+		if name.trim() != name || name.is_empty() || name.contains([',', '@']) {
+			eyre::bail!("invalid RULE-SET name {name:?}")
+		}
+		let expr = format.decode(bytes).map_err(|e| eyre::eyre!("RULE-SET {name}: {e}"))?;
+		self.imports.push((name, expr));
+		Ok(self)
+	}
+
 	/// Finalize the engine. Errors if a guard is enabled without a resolver.
 	pub fn build(self) -> eyre::Result<AclEngine> {
 		if self.guards.enabled() && self.resolver.is_none() {
@@ -330,17 +350,24 @@ impl AclEngineBuilder {
 		// order and the optimizer preserves first-match-wins semantics.
 		let db = self.geodata.as_ref();
 		let mut bindings = GeoBindings::default();
+		for (name, expr) in self.imports {
+			if bindings.imports.contains_key(&name) || db.is_some_and(|db| db.has_rule_set(&name)) {
+				eyre::bail!("duplicate RULE-SET {name:?}");
+			}
+			let compiled = bindings.import(expr, db).map_err(|e| eyre::eyre!("RULE-SET {name}: {e}"))?;
+			bindings.imports.insert(name, compiled);
+		}
 		let mut all = Vec::new();
 		let mut split = None;
 		for rule in self.apernet.into_iter().chain(self.raw).chain(self.clash) {
-			let resolve = split.is_none() && needs_destination_ip(&rule, db);
+			let resolve = split.is_none() && needs_destination_ip(&rule, db, &bindings.imports);
 			let set = matches!(rule.rule_type, RuleType::RuleSet(_));
 			let mut ir = try_rule_to_ir(rule, |r| bindings.lower(r, db))?;
 			// A top-level mixed set is a union. Its domain half can decide
 			// before DNS. Keep nested sets intact under AND/OR/NOT.
 			if set
 				&& let Match::Any(parts) = &ir.matches
-				&& let [site, ip] = parts.as_slice()
+				&& let [site @ Match::GeoSite(_), ip @ Match::GeoIp { side: Side::Dst, .. }] = parts.as_slice()
 			{
 				all.push(crate::IrRule {
 					matches: site.clone(),
@@ -372,6 +399,7 @@ impl AclEngineBuilder {
 // handles survive in the compiled rules, never the string lookup tables.
 #[derive(Default)]
 struct GeoBindings {
+	imports: HashMap<String, (Match, bool)>,
 	sites: HashMap<String, Option<Arc<GeoSite>>>,
 	ips: HashMap<String, Option<Arc<GeoIp>>>,
 	asns: HashMap<u32, Option<Arc<GeoIp>>>,
@@ -436,6 +464,9 @@ impl GeoBindings {
 
 	fn set(&mut self, name: String, db: Option<&Arc<GeoData>>) -> eyre::Result<Match> {
 		use std::collections::hash_map::Entry;
+		if let Some((predicate, _)) = self.imports.get(&name.to_ascii_uppercase()) {
+			return Ok(predicate.clone());
+		}
 		let db = db.ok_or_else(|| eyre::eyre!("RULE-SET {name:?} requires AclEngineBuilder::geodata"))?;
 		let set = match self.sets.entry(name) {
 			Entry::Occupied(entry) => entry.into_mut(),
@@ -449,6 +480,10 @@ impl GeoBindings {
 				entry.insert(set)
 			}
 		};
+		Self::bound_set(set)
+	}
+
+	fn bound_set(set: &BoundRuleSet) -> eyre::Result<Match> {
 		let domains = set.domains.clone().map(Match::GeoSite);
 		let networks = set.networks.clone().map(|country| Match::GeoIp {
 			side: Side::Dst,
@@ -474,15 +509,20 @@ impl GeoBindings {
 	}
 }
 
-fn needs_destination_ip(rule: &Rule, db: Option<&Arc<GeoData>>) -> bool {
+fn needs_destination_ip(rule: &Rule, db: Option<&Arc<GeoData>>, imports: &HashMap<String, (Match, bool)>) -> bool {
 	if rule.no_resolve() {
 		return false;
 	}
 	match &rule.rule_type {
 		RuleType::IpCidr(_) | RuleType::IpCidr6(_) | RuleType::IpSuffix(_) | RuleType::GeoIp(_) | RuleType::IpAsn(_) => true,
-		RuleType::And(rs) | RuleType::Or(rs) | RuleType::SubRule(rs, _) => rs.iter().any(|r| needs_destination_ip(r, db)),
-		RuleType::Not(r) => needs_destination_ip(r, db),
-		RuleType::RuleSet(name) => db.is_some_and(|db| db.rule_set_has_ip(name)),
+		RuleType::And(rs) | RuleType::Or(rs) | RuleType::SubRule(rs, _) => {
+			rs.iter().any(|r| needs_destination_ip(r, db, imports))
+		}
+		RuleType::Not(r) => needs_destination_ip(r, db, imports),
+		RuleType::RuleSet(name) => {
+			imports.get(&name.to_ascii_uppercase()).is_some_and(|(_, resolve)| *resolve)
+				|| db.is_some_and(|db| db.rule_set_has_ip(name))
+		}
 		_ => false,
 	}
 }

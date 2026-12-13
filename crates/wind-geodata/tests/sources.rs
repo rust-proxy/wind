@@ -1,8 +1,13 @@
+#[cfg(feature = "dat")]
 use std::sync::Arc;
 
+#[cfg(feature = "dat")]
 use geosite_rs::{Cidr, GeoIp, GeoIpList, encode_geoip};
-use wind_geodata::{GeoData, GeoDataError, GeoSiteDomain, RuleSet};
+#[cfg(feature = "dat")]
+use wind_geodata::GeoSiteDomain;
+use wind_geodata::{GeoData, GeoDataError, RuleSet};
 
+#[cfg(feature = "dat")]
 #[test]
 fn mixed_sources_are_unioned_without_aliasing_set_names() {
 	let dat = |a| {
@@ -86,12 +91,15 @@ fn v3_rebuilds_on_source_role_set_name_and_matcher_changes() {
 		GeoData::from_snapshot_bytes(&v2),
 		Err(GeoDataError::UnsupportedVersion(2))
 	));
-	let old_path = dir.path().join("old.rkyv");
-	std::fs::write(&old_path, v2).unwrap();
-	GeoData::builder().geosite_dat(&[]).open_or_build(&old_path).unwrap();
-	let previous = std::fs::read(&old_path).unwrap();
-	GeoData::builder().geoip_dat(&[]).open_or_build(&old_path).unwrap();
-	assert_ne!(std::fs::read(&old_path).unwrap(), previous);
+	#[cfg(feature = "dat")]
+	{
+		let old_path = dir.path().join("old.rkyv");
+		std::fs::write(&old_path, v2).unwrap();
+		GeoData::builder().geosite_dat(&[]).open_or_build(&old_path).unwrap();
+		let previous = std::fs::read(&old_path).unwrap();
+		GeoData::builder().geoip_dat(&[]).open_or_build(&old_path).unwrap();
+		assert_ne!(std::fs::read(&old_path).unwrap(), previous);
+	}
 }
 
 #[test]
@@ -113,6 +121,8 @@ fn rejects_ambiguous_or_empty_sets_and_bad_mmdb() {
 			.build()
 			.is_err()
 	);
+	#[cfg(feature = "mmdb")]
 	assert!(GeoData::builder().geoip_mmdb(&[0; 32]).build().is_err());
+	#[cfg(feature = "mmdb")]
 	assert!(GeoData::builder().asn_mmdb(&[0; 32]).build().is_err());
 }

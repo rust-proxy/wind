@@ -1,33 +1,40 @@
 use std::collections::BTreeMap;
 
+#[cfg(feature = "dat")]
 use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite, domain::Type};
 
+mod formats;
+#[cfg(feature = "mmdb")]
 mod mmdb;
+pub use formats::*;
 mod sources;
 pub(crate) use sources::valid_set_name;
 pub use sources::{GeoDataBuilder, RuleSet};
 
 use crate::{error::GeoDataError, snapshot::*};
 
+#[cfg(feature = "dat")]
 pub fn build_snapshot(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<GeoDataSnapshot, GeoDataError> {
 	let geosite_list = decode_geosite(geosite_bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
 	let geoip_list = decode_geoip(geoip_bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
 
-	build_indexes(&geosite_list, &geoip_list, BTreeMap::new())
+	let mut sites = SiteGroups::new();
+	let mut ips = BTreeMap::new();
+	add_geosite(&geosite_list, &mut sites);
+	add_geoip(&geoip_list, &mut ips)?;
+	build_indexes(sites, ips)
 }
 
-fn build_indexes(
-	geosite_list: &GeoSiteList,
-	geoip_list: &GeoIpList,
-	countries: BTreeMap<String, IpRanges>,
-) -> Result<GeoDataSnapshot, GeoDataError> {
-	let geosite = build_geosite(geosite_list)?;
+type SiteGroups = BTreeMap<String, BTreeMap<Vec<String>, SiteDomains>>;
+
+fn build_indexes(sites: SiteGroups, countries: BTreeMap<String, IpRanges>) -> Result<GeoDataSnapshot, GeoDataError> {
+	let geosite = finish_sites(sites)?;
 	// Reject invalid inputs before publication. DFA construction is deferred
 	// until the corresponding category is bound.
 	for pattern in &geosite.regex_domains {
 		crate::compile_regex(pattern)?;
 	}
-	let geoip = build_geoip(geoip_list, countries)?;
+	let geoip = finish_ips(countries)?;
 
 	Ok(GeoDataSnapshot { geosite, geoip })
 }
@@ -67,10 +74,10 @@ fn append_domains(mut domains: Vec<String>, dst: &mut Vec<String>, what: &str) -
 	Ok((start, len))
 }
 
-fn build_geosite(list: &GeoSiteList) -> Result<GeoSiteIndex, GeoDataError> {
+#[cfg(feature = "dat")]
+fn add_geosite(list: &GeoSiteList, by_name: &mut SiteGroups) {
 	// Deduplicate only within one attribute set. Combining the keys of two
 	// otherwise identical rules would create a spurious multi-key match.
-	let mut by_name: BTreeMap<String, BTreeMap<Vec<String>, SiteDomains>> = BTreeMap::new();
 	for site in &list.entry {
 		let groups = by_name.entry(site.country_code.to_ascii_uppercase()).or_default();
 		if site.domain.is_empty() {
@@ -92,7 +99,9 @@ fn build_geosite(list: &GeoSiteList) -> Result<GeoSiteIndex, GeoDataError> {
 			}
 		}
 	}
+}
 
+fn finish_sites(by_name: SiteGroups) -> Result<GeoSiteIndex, GeoDataError> {
 	let mut index = GeoSiteIndex::default();
 	for (name, groups) in by_name {
 		for (attributes, domains) in groups {
@@ -127,6 +136,7 @@ struct IpRanges {
 
 /// Emit the gaps of sorted disjoint closed intervals, including both ends
 /// of the address space. An empty family therefore matches every address.
+#[cfg(feature = "dat")]
 fn complement<T>(merged: Vec<(T, T)>, max: T) -> Vec<(T, T)>
 where
 	T: Copy + Ord + From<u8> + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
@@ -146,7 +156,8 @@ where
 	gaps
 }
 
-fn build_geoip(list: &GeoIpList, mut by_country: BTreeMap<String, IpRanges>) -> Result<GeoIpIndex, GeoDataError> {
+#[cfg(feature = "dat")]
+fn add_geoip(list: &GeoIpList, by_country: &mut BTreeMap<String, IpRanges>) -> Result<(), GeoDataError> {
 	for geoip in &list.entry {
 		let country = by_country.entry(geoip.country_code.to_ascii_uppercase()).or_default();
 		// Invert each reverse entry before unioning duplicate country tags.
@@ -176,7 +187,7 @@ fn build_geoip(list: &GeoIpList, mut by_country: BTreeMap<String, IpRanges>) -> 
 		}
 	}
 
-	finish_ips(by_country)
+	Ok(())
 }
 
 fn finish_ips(by_country: BTreeMap<String, IpRanges>) -> Result<GeoIpIndex, GeoDataError> {
@@ -214,7 +225,7 @@ fn finish_ips(by_country: BTreeMap<String, IpRanges>) -> Result<GeoIpIndex, GeoD
 	})
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dat"))]
 mod tests {
 	use geosite_rs::{Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, encode_geoip, encode_geosite};
 

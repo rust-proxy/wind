@@ -378,6 +378,10 @@ impl GeoData {
 		self.ip_block(TAG, tag)
 	}
 
+	pub fn has_rule_set(&self, name: &str) -> bool {
+		Blocks::find(&self.blocks.catalog.borrow_dependent().sites, SET, name).is_some() || self.rule_set_has_ip(name)
+	}
+
 	/// Inspect only directory metadata when planning the ACL DNS boundary.
 	pub fn rule_set_has_ip(&self, name: &str) -> bool {
 		Blocks::find(&self.blocks.catalog.borrow_dependent().ips, SET, name).is_some()
@@ -444,7 +448,7 @@ impl GeoData {
 	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dat"))]
 pub(super) fn write_cache(snapshot: &GeoDataSnapshot) -> tempfile::NamedTempFile {
 	let mut writer = Writer::default();
 	if let Some(tag) = snapshot.geosite.categories.first() {
