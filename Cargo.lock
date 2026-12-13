@@ -5868,7 +5868,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "wind"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -5894,7 +5894,7 @@ dependencies = [
 
 [[package]]
 name = "wind-acl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "eyre",
  "geosite-rs",
@@ -5914,7 +5914,7 @@ dependencies = [
 
 [[package]]
 name = "wind-acme"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aster_acme",
  "aster_acme_cli_storage",
@@ -5943,7 +5943,7 @@ dependencies = [
 
 [[package]]
 name = "wind-base"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5959,7 +5959,7 @@ dependencies = [
 
 [[package]]
 name = "wind-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6000,7 +6000,7 @@ dependencies = [
 
 [[package]]
 name = "wind-dns"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "educe",
  "eyre",
@@ -6014,7 +6014,7 @@ dependencies = [
 
 [[package]]
 name = "wind-geodata"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "codspeed-criterion-compat",
  "geosite-rs",
@@ -6028,7 +6028,7 @@ dependencies = [
 
 [[package]]
 name = "wind-hysteria2"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6047,7 +6047,7 @@ dependencies = [
 
 [[package]]
 name = "wind-naive"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bollard",
@@ -6074,7 +6074,7 @@ dependencies = [
 
 [[package]]
 name = "wind-quic"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -6188,7 +6188,7 @@ dependencies = [
 
 [[package]]
 name = "wind-rule"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ipnet",
  "regex",
@@ -6232,7 +6232,7 @@ dependencies = [
 
 [[package]]
 name = "wind-sniff"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "eyre",
@@ -6248,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "wind-socks"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6271,7 +6271,7 @@ dependencies = [
 
 [[package]]
 name = "wind-test"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -6330,7 +6330,7 @@ dependencies = [
 
 [[package]]
 name = "wind-tuic"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "async-trait",
