@@ -16,6 +16,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 arrayvec = "0.7"
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 geosite-rs = "0.1.6"
+ipnet = "2"
+maxminddb = "0.33"
+serde = { version = "1", features = ["derive"] }
 regex = "1"
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "syntax", "std", "unicode"] }
 self_cell = "1"

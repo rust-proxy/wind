@@ -20,7 +20,7 @@ Wind is organized as a layered Cargo workspace:
 | `wind-base` | lib | Reusable primitives: direct, lazy, load-balanced, loopback, resolved outbounds, and TCP/UDP tunnel inbounds |
 | `wind-rule` | lib | Leaf crate for routing rule types, parsing, and matching (no internal Wind dependencies) |
 | `wind-acl` | lib | nftables-shaped ACL syntax, typed IR, compiler optimizations, and routing engine |
-| `wind-geodata` | lib | GeoSite/GeoIP decoding, `rkyv` zero-copy mmap snapshots, and query engine |
+| `wind-geodata` | lib | DAT and MMDB import, named rule sets, `rkyv` zero-copy mmap snapshots, and query engine |
 | `wind-dns` | lib | DNS configuration and Hickory-based resolver integration |
 | `wind-socks` | lib | HTTP/1, SOCKS4/4a, SOCKS5, and mixed inbound listeners plus SOCKS5 TCP/UDP outbound |
 | `wind-quic` | lib | Backend-agnostic QUIC traits and `quinn` / `quiche` adapters, plus an HTTP/3 server surface |
@@ -119,6 +119,43 @@ GeoIP `reverse_match` selects addresses outside an entry's CIDRs across both IP 
 
 The ACL engine and TLS sniffer bind selectors when building their policies. Rust callers can use `try_bind_geoip` and `try_bind_geosite` on an `Arc<GeoData>` to get handles that keep the snapshot alive. Reuse one `GeoSiteDomain::new(host)` per request across GeoSite `contains` calls to borrow lowercase names and fold ASCII case at most once.
 
+### Combining databases and named rule sets
+
+`GeoData::builder()` accepts optional, repeatable DAT and MMDB byte slices. It unions entries with the same tag or ASN. Country databases use `country.iso_code` or the codes in `sing-geoip` and `Meta-geoip0`. ASN databases use `autonomous_system_number`.
+
+```rust
+use std::{path::Path, sync::Arc};
+use wind_acl::AclEngine;
+use wind_geodata::{GeoData, RuleSet};
+
+fn router(sites: &[u8], country: &[u8], asn: &[u8], path: &Path) -> eyre::Result<AclEngine> {
+    let db = GeoData::builder()
+        .geosite_dat(sites)
+        .geoip_mmdb(country)
+        .asn_mmdb(asn)
+        .rule_set(
+            "media",
+            RuleSet::new()
+                .domain_suffix("example.org")
+                .ip_cidr("192.0.2.0/24".parse()?),
+        )
+        .open_or_build(path)?;
+
+    AclEngine::builder("direct")
+        .geodata(Arc::new(db))
+        .clash_rules([
+            "SRC-IP-ASN,64512,REJECT",
+            "RULE-SET,media,proxy,no-resolve",
+            "IP-ASN,64513,proxy,no-resolve",
+        ])?
+        .build()
+}
+```
+
+Sets have a separate, ASCII case-insensitive namespace. Use unique names without commas, `@` or surrounding whitespace. Empty sets and unknown ACL references are errors. A set matches any listed destination domain or CIDR. Use `domain`, `domain_suffix` (including the apex), `domain_keyword` or `domain_regex` for domain entries. A top-level mixed set checks its domains before requesting DNS. With `no-resolve`, IP entries use only an already known address.
+
+Use `build()` for memory-only storage, `open_or_build(path)` for cache reuse or `build_and_open(path)` for a forced rebuild. The builder fingerprints source types, bytes, set names and entries. The two-DAT shortcuts below use the same builder.
+
 ### Loading GeoData
 
 | Method | When to use it |
@@ -126,16 +163,16 @@ The ACL engine and TLS sniffer bind selectors when building their policies. Rust
 | `GeoData::open_or_build(geosite, geoip, path)` | Reuse a cache across restarts. Supply both original `.dat` byte slices on every call. |
 | `GeoData::build_and_open(geosite, geoip, path)` | Force a rebuild and map the result. |
 | `GeoData::from_bytes(geosite, geoip)` | Compile the two `.dat` byte slices entirely in memory without creating a file. |
-| `GeoData::open(path)` | Memory-map an existing v2 snapshot without the original inputs. |
-| `GeoData::from_snapshot_bytes(bytes)` | Copy the v2 directory and data blocks into aligned memory. Build derived indexes on demand. |
+| `GeoData::open(path)` | Memory-map an existing v3 snapshot without the original inputs. |
+| `GeoData::from_snapshot_bytes(bytes)` | Copy the v3 directory and data blocks into aligned memory. Build derived indexes on demand. |
 
-Wind maps one v2 file. `open` validates only the header and directory. Each GeoSite tag and GeoIP country has its own offset, length and SHA-256 checksum. On first use, Wind checks the block checksum, validates the `rkyv` archive and checks its names, offsets and ordering. Subsequent bindings share the validated block.
+Wind maps one v3 file. `open` validates only the header and directory. GeoSite tags, GeoIP countries, ASN buckets and the domain and IP parts of named sets have independent offsets, lengths and SHA-256 checksums. Each ASN bucket covers up to 256 consecutive numbers. On first use, Wind checks the block checksum, validates the `rkyv` archive and checks its names, offsets and ordering. Subsequent bindings share the validated block.
 
-The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite` and `try_bind_geoip` report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup` and `try_geoip_lookup` for fallible direct queries. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
+The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite`, `try_bind_geoip`, `try_bind_asn` and `try_bind_rule_set` report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup`, `try_geoip_lookup`, `try_asn_lookup` and `try_rule_set_lookup` for fallible direct queries. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
 
 Wind appends per-category DFA tables and ordered ACL indexes on demand. Each appended block has its own directory record and checksum. Wind rebuilds damaged indexes and uses memory for missing tables when the file is read-only or the 128 MiB append budget is full. Never overwrite or truncate mapped bytes.
 
-Use a cache path separate from the input files. Pass both original `.dat` inputs to `open_or_build` to replace a v1 cache, refresh stale data or repair a damaged header or directory. If binding reports a damaged category or country, use `build_and_open` to rebuild the file from those inputs.
+Use a cache path separate from the input files. Pass the original sources to `open_or_build` to replace a v1 or v2 cache, refresh stale data or repair a damaged header or directory. If binding reports a damaged data block, use `build_and_open` to rebuild the file from those inputs.
 
 ## QUIC backends
 

@@ -1,6 +1,6 @@
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
-use std::{io::ErrorKind, net::IpAddr, path::Path};
+use std::{net::IpAddr, path::Path};
 
 use rkyv::util::AlignedVec;
 
@@ -15,9 +15,10 @@ mod query;
 mod ranges;
 pub mod snapshot;
 
+pub use builder::{GeoDataBuilder, RuleSet};
 pub use error::GeoDataError;
 pub use query::{
-	GeoIp, GeoSite, GeoSiteDomain,
+	BoundRuleSet, GeoIp, GeoSite, GeoSiteDomain,
 	ordered::{GeoIpMap, GeoSiteMap},
 };
 
@@ -30,12 +31,12 @@ fn compile_regex(pattern: &str) -> Result<regex::Regex, GeoDataError> {
 	regex::Regex::new(pattern).map_err(|e| GeoDataError::Validate(format!("invalid GeoSite regex: {e}")))
 }
 
-fn build_payload(geosite: &[u8], geoip: &[u8], source: &cache::Fingerprint) -> Result<AlignedVec, GeoDataError> {
-	blocks::encode(builder::build_snapshot(geosite, geoip)?, source)
-}
-
 impl GeoData {
-	/// Map a v2 snapshot and validate its header and directory. Binding
+	pub fn builder<'a>() -> GeoDataBuilder<'a> {
+		GeoDataBuilder::default()
+	}
+
+	/// Map a v3 snapshot and validate its header and directory. Binding
 	/// validates the selected data blocks and may append DFA and ACL records.
 	/// Replace by rename, never modify or truncate existing mapped bytes.
 	pub fn open(cache_path: &Path) -> Result<Self, GeoDataError> {
@@ -45,8 +46,7 @@ impl GeoData {
 	/// Compile the two .dat inputs into an owned, aligned archive without file
 	/// I/O.
 	pub fn from_bytes(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<Self, GeoDataError> {
-		let source = cache::fingerprint(geosite_bytes, geoip_bytes);
-		Self::memory(build_payload(geosite_bytes, geoip_bytes, &source)?)
+		Self::builder().geosite_dat(geosite_bytes).geoip_dat(geoip_bytes).build()
 	}
 
 	/// Copy the directory and data blocks into owned, aligned storage.
@@ -68,24 +68,22 @@ impl GeoData {
 	/// data blocks surface at first use. Rebuild those with build_and_open.
 	/// Use a dedicated cache path, separate from the source files.
 	pub fn open_or_build(geosite_bytes: &[u8], geoip_bytes: &[u8], cache_path: &Path) -> Result<Self, GeoDataError> {
-		let source = cache::fingerprint(geosite_bytes, geoip_bytes);
-		match Archive::open(cache_path, Some(&source)) {
-			Ok(geo) => Ok(geo),
-			Err(GeoDataError::Io(e)) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-			Err(_) => cache::publish(cache_path, &source, build_payload(geosite_bytes, geoip_bytes, &source)?),
-		}
+		Self::builder()
+			.geosite_dat(geosite_bytes)
+			.geoip_dat(geoip_bytes)
+			.open_or_build(cache_path)
 	}
 
 	/// Always rebuild and atomically replace the cache, even when inputs match.
 	pub fn build_and_open(geosite_bytes: &[u8], geoip_bytes: &[u8], cache_path: &Path) -> Result<Self, GeoDataError> {
-		let source = cache::fingerprint(geosite_bytes, geoip_bytes);
-		cache::publish(cache_path, &source, build_payload(geosite_bytes, geoip_bytes, &source)?)
+		Self::builder()
+			.geosite_dat(geosite_bytes)
+			.geoip_dat(geoip_bytes)
+			.build_and_open(cache_path)
 	}
 
 	pub fn try_geoip_lookup(&self, country: &str, ip: IpAddr) -> Result<bool, GeoDataError> {
-		Ok(self
-			.country(country)?
-			.is_some_and(|(_, block)| block.index().contains_at(0, ip)))
+		Ok(self.country(country)?.is_some_and(|selection| selection.contains(ip)))
 	}
 
 	pub fn try_geosite_lookup(&self, selector: &str, domain: &str) -> Result<bool, GeoDataError> {
@@ -667,7 +665,7 @@ mod tests {
 		let rebuilt = GeoData::open_or_build(&gs, &gi, &path).unwrap();
 		assert!(rebuilt.geosite_lookup()("google", "mail.google.com"));
 		let bytes = std::fs::read(&path).unwrap();
-		assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+		assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
 		assert_eq!(&bytes[12..16], b"SHA2");
 		assert!(GeoData::from_snapshot_bytes(&bytes).unwrap().geosite_lookup()(
 			"google",
@@ -1180,14 +1178,17 @@ mod tests {
 				.map(|_| {
 					scope.spawn(|| {
 						barrier.wait();
-						(db.site("GOOGLE").unwrap().unwrap().1, db.country("us").unwrap().unwrap().1)
+						(
+							db.site("GOOGLE").unwrap().unwrap().1,
+							db.country("us").unwrap().unwrap().block,
+						)
 					})
 				})
 				.collect();
 			for reader in readers {
 				let (site, ip) = reader.join().unwrap();
 				assert!(std::sync::Arc::ptr_eq(site, db.site("google").unwrap().unwrap().1));
-				assert!(std::sync::Arc::ptr_eq(ip, db.country("US").unwrap().unwrap().1));
+				assert!(std::sync::Arc::ptr_eq(ip, db.country("US").unwrap().unwrap().block));
 			}
 		});
 		assert_eq!(db.blocks.loaded(), (1, 1));

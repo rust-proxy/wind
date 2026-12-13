@@ -266,8 +266,23 @@ pub struct GeoSite {
 	groups: Box<[usize]>,
 }
 
-/// A country index kept together with the snapshot that owns it.
+/// Both sides of a named set use the same indexes as DAT selectors.
+#[derive(Clone, Debug)]
+pub struct BoundRuleSet {
+	pub domains: Option<Arc<GeoSite>>,
+	pub networks: Option<Arc<GeoIp>>,
+}
+
+impl BoundRuleSet {
+	pub fn contains(&self, domain: Option<&GeoSiteDomain<'_>>, ip: Option<IpAddr>) -> bool {
+		self.domains.as_ref().zip(domain).is_some_and(|(site, d)| site.contains(d))
+			|| self.networks.as_ref().zip(ip).is_some_and(|(net, ip)| net.contains(ip))
+	}
+}
+
+/// A country or ASN index kept together with the snapshot that owns it.
 pub struct GeoIp {
+	row: usize,
 	block: Arc<crate::blocks::IpBlock>,
 	db: Arc<GeoData>,
 	index: usize,
@@ -285,7 +300,10 @@ impl std::fmt::Debug for GeoSite {
 
 impl std::fmt::Debug for GeoIp {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("GeoIp").field("index", &self.index).finish_non_exhaustive()
+		f.debug_struct("GeoIp")
+			.field("index", &self.index)
+			.field("row", &self.row)
+			.finish_non_exhaustive()
 	}
 }
 
@@ -309,11 +327,45 @@ impl GeoData {
 	}
 
 	pub fn try_bind_geoip(self: &Arc<Self>, tag: &str) -> Result<Option<GeoIp>, GeoDataError> {
-		Ok(self.country(tag)?.map(|(index, block)| GeoIp {
-			db: self.clone(),
-			index,
-			block: block.clone(),
-		}))
+		Ok(self.country(tag)?.map(|selected| GeoIp::bind(self, selected)))
+	}
+
+	pub fn try_bind_asn(self: &Arc<Self>, number: u32) -> Result<Option<GeoIp>, GeoDataError> {
+		Ok(self.asn(number)?.map(|selected| GeoIp::bind(self, selected)))
+	}
+
+	pub fn try_asn_lookup(&self, number: u32, ip: IpAddr) -> Result<bool, GeoDataError> {
+		Ok(self.asn(number)?.is_some_and(|selection| selection.contains(ip)))
+	}
+
+	pub fn asn_lookup(&self) -> impl Fn(u32, IpAddr) -> bool + '_ {
+		|number, ip| self.try_asn_lookup(number, ip).unwrap_or(false)
+	}
+
+	pub fn try_bind_rule_set(self: &Arc<Self>, name: &str) -> Result<Option<BoundRuleSet>, GeoDataError> {
+		let domains = self.set_site(name)?.map(|(index, block)| {
+			Arc::new(GeoSite {
+				db: self.clone(),
+				block: block.clone(),
+				index,
+				groups: (0..block.index().categories.len()).collect(),
+			})
+		});
+		let networks = self.set_ip(name)?.map(|selected| Arc::new(GeoIp::bind(self, selected)));
+		Ok((domains.is_some() || networks.is_some()).then_some(BoundRuleSet { domains, networks }))
+	}
+
+	pub fn try_rule_set_lookup(&self, name: &str, domain: Option<&str>, ip: Option<IpAddr>) -> Result<bool, GeoDataError> {
+		let site = self.set_site(name)?;
+		let net = self.set_ip(name)?;
+		Ok(site
+			.zip(domain)
+			.is_some_and(|((_, block), host)| block.index().contains_with(name, host, |r, h| block.regex_matches(r, h)))
+			|| net.zip(ip).is_some_and(|(selection, ip)| selection.contains(ip)))
+	}
+
+	pub fn rule_set_lookup(&self) -> impl Fn(&str, Option<&str>, Option<IpAddr>) -> bool + '_ {
+		|name, domain, ip| self.try_rule_set_lookup(name, domain, ip).unwrap_or(false)
 	}
 
 	/// Returns None for missing or invalid data. Policy compilers should use
@@ -340,8 +392,17 @@ impl GeoSite {
 }
 
 impl GeoIp {
+	fn bind(db: &Arc<GeoData>, selection: crate::blocks::IpSelection<'_>) -> Self {
+		Self {
+			db: db.clone(),
+			index: selection.index,
+			block: selection.block.clone(),
+			row: selection.row,
+		}
+	}
+
 	pub fn contains(&self, ip: IpAddr) -> bool {
-		self.block.index().contains_at(0, ip)
+		self.block.index().contains_at(self.row, ip)
 	}
 }
 

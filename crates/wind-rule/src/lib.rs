@@ -48,7 +48,7 @@
 //! - `DSCP` — DSCP value matching
 //!
 //! ## Advanced Rules
-//! - `RULE-SET` — external rule set reference (placeholder)
+//! - `RULE-SET` — external rule set reference
 //! - `AND` — logical AND of multiple rules
 //! - `OR` — logical OR of multiple rules
 //! - `NOT` — logical NOT of a rule
@@ -199,7 +199,7 @@ pub enum RuleType {
 	/// DSCP value match.
 	Dscp(u8),
 
-	/// External rule set reference (placeholder — always `false`).
+	/// Named rule set supplied by the caller.
 	RuleSet(String),
 	/// Logical AND of sub-rules.
 	And(Vec<Rule>),
@@ -225,6 +225,7 @@ pub enum RuleType {
 
 pub type GeoIpLookup<'a> = &'a dyn Fn(&str, IpAddr) -> bool;
 pub type AsnLookup<'a> = &'a dyn Fn(u32, IpAddr) -> bool;
+pub type RuleSetLookup<'a> = &'a dyn Fn(&str, Option<&str>, Option<IpAddr>) -> bool;
 pub type GeoSiteLookup<'a> = &'a dyn Fn(&str, &str) -> bool;
 
 /// Context supplied to [`Rule::matches`].
@@ -254,6 +255,7 @@ pub struct MatchContext<'a> {
 	// -- External lookup functions (provided by caller) --
 	pub geoip_lookup: Option<GeoIpLookup<'a>>,
 	pub asn_lookup: Option<AsnLookup<'a>>,
+	pub rule_set_lookup: Option<RuleSetLookup<'a>>,
 	pub geosite_lookup: Option<GeoSiteLookup<'a>>,
 }
 
@@ -277,6 +279,7 @@ impl<'a> Clone for MatchContext<'a> {
 			uid: self.uid,
 			geoip_lookup: self.geoip_lookup,
 			asn_lookup: self.asn_lookup,
+			rule_set_lookup: self.rule_set_lookup,
 			geosite_lookup: self.geosite_lookup,
 		}
 	}
@@ -301,6 +304,7 @@ impl fmt::Debug for MatchContext<'_> {
 			.field("uid", &self.uid)
 			.field("geoip_lookup", &self.geoip_lookup.is_some())
 			.field("asn_lookup", &self.asn_lookup.is_some())
+			.field("rule_set_lookup", &self.rule_set_lookup.is_some())
 			.field("geosite_lookup", &self.geosite_lookup.is_some())
 			.finish()
 	}
@@ -394,7 +398,7 @@ impl Rule {
 			RuleType::Network(n) => ctx.network.is_some_and(|nn| nn == *n),
 			RuleType::Dscp(d) => ctx.dscp.is_some_and(|dd| dd == *d),
 
-			RuleType::RuleSet(_) => false, // placeholder
+			RuleType::RuleSet(name) => ctx.rule_set_lookup.is_some_and(|lookup| lookup(name, ctx.domain, ctx.dst_ip)),
 			RuleType::And(rules) => rules.iter().all(|r| r.matches(ctx)),
 			RuleType::Or(rules) => rules.iter().any(|r| r.matches(ctx)),
 			RuleType::Not(rule) => !rule.matches(ctx),
@@ -1696,8 +1700,14 @@ mod tests {
 	}
 
 	#[test]
-	fn rule_set_always_false() {
+	fn rule_set_uses_external_lookup() {
 		let rule = Rule::parse("RULE-SET,my-set,PROXY").unwrap();
+		let ctx = MatchContext {
+			domain: Some("example.org"),
+			rule_set_lookup: Some(&|name, domain, ip| name == "my-set" && domain == Some("example.org") && ip.is_none()),
+			..Default::default()
+		};
+		assert!(rule.matches(&ctx.clone()));
 		assert!(!rule.matches(&MatchContext::default()));
 	}
 

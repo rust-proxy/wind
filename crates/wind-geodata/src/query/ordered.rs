@@ -296,13 +296,13 @@ impl GeoIpMap {
 			)));
 		}
 		let mut seen = HashSet::new();
-		countries.retain(|&(_, country)| seen.insert((Arc::as_ptr(&country.db), country.index)));
+		countries.retain(|&(_, country)| seen.insert((Arc::as_ptr(&country.db), country.index, country.row)));
 		// Mixed snapshots have no single cache owner.
 		let key = countries
 			.first()
 			.filter(|(_, first)| countries.iter().all(|(_, c)| Arc::ptr_eq(&first.db, &c.db)))
 			.and_then(|(_, first)| first.db.indexes.as_ref())
-			.map(|cache| cache.key(b"ACLIP001", countries.iter().map(|&(rank, c)| (rank, c.index, 0))));
+			.map(|cache| cache.key(b"ACLIP001", countries.iter().map(|&(rank, c)| (rank, c.index, c.row))));
 		let archive = cache::acl_index(
 			key,
 			|| IpIndex::build(&countries),
@@ -355,7 +355,7 @@ impl IpIndex {
 		for &(rank, country) in countries {
 			let rank = rank as u32;
 			let index = country.block.index();
-			let c = &index.countries[0];
+			let c = &index.countries[country.row];
 			let start = c.v4_start.to_native() as usize;
 			for range in &index.v4_ranges[start..start + c.v4_len.to_native() as usize] {
 				let (lo, hi) = range.bounds();

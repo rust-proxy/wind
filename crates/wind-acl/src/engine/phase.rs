@@ -4,9 +4,9 @@
 
 use wind_core::RouteAction;
 use wind_geodata::{GeoIpMap, GeoSiteDomain, GeoSiteMap};
-use wind_rule::{MatchContext, Rule};
+use wind_rule::MatchContext;
 
-use crate::{IrRule, Match, Ruleset, Side, Verdict, compile, embed::rule_to_ir};
+use crate::{IrRule, Match, Ruleset, Side, Verdict, compile};
 
 pub(super) struct Phase {
 	steps: Vec<Step>,
@@ -19,14 +19,9 @@ enum Step {
 }
 
 impl Phase {
-	pub(super) fn build(
-		rules: impl IntoIterator<Item = Rule>,
-		fallback: Option<String>,
-		mut lower: impl FnMut(Rule) -> Match,
-	) -> Self {
+	pub(super) fn build(rules: impl IntoIterator<Item = IrRule>, fallback: Option<String>) -> Self {
 		let mut rules = rules
 			.into_iter()
-			.map(|r| rule_to_ir(r, &mut lower))
 			// DNS splitting has already happened. Only top-level false
 			// selectors can be discarded, never those nested under NOT.
 			.filter(|rule| !matches!(rule.matches, Match::Never))

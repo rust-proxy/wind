@@ -35,7 +35,7 @@
 //!
 //! * [`Ruleset::from_rules`] keeps external lookups and compound rules in
 //!   [`Match::Predicate`] so callers control their callbacks. [`AclEngine`]
-//!   binds GeoSite and GeoIP leaves directly to its snapshot and lowers
+//!   binds GeoSite, GeoIP, ASN and named rule sets to its snapshot and lowers
 //!   compound rules to ordered boolean expressions. Within each DNS phase, it
 //!   indexes consecutive GeoSite and GeoIP rules by original position. Keywords
 //!   and regular expressions retain their ordered tests.

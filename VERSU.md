@@ -25,7 +25,7 @@ This index links each Verus guarantee to the code that implements it and identif
 
 ## Routing and GeoIP
 
-The GeoData proofs cover interval and search operations. GeoIP complement construction for `reverse_match`, GeoSite attribute grouping and filtering, [regex compilation and matching](crates/wind-geodata/src/automata.rs), [block validation](crates/wind-geodata/src/blocks.rs) and [snapshot and index storage](crates/wind-geodata/src/cache.rs) are outside these proofs. See also the [builder](crates/wind-geodata/src/builder.rs) and [query adapter](crates/wind-geodata/src/query.rs).
+The GeoData proofs cover interval and search operations. [MMDB import](crates/wind-geodata/src/builder/mmdb.rs), [source grouping and fingerprints](crates/wind-geodata/src/builder/sources.rs), GeoIP complement construction for `reverse_match`, GeoSite attribute grouping and filtering, [regex compilation and matching](crates/wind-geodata/src/automata.rs), [block validation](crates/wind-geodata/src/blocks.rs) and [snapshot and index storage](crates/wind-geodata/src/cache.rs) are outside these proofs. See also the [builder](crates/wind-geodata/src/builder.rs) and [query adapter](crates/wind-geodata/src/query.rs).
 
 | Component | Verified behavior | Scope |
 | --- | --- | --- |

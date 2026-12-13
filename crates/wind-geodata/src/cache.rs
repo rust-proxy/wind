@@ -1,4 +1,4 @@
-//! v2 starts with a checksummed directory and independent data blocks, followed
+//! v3 starts with a checksummed directory and independent data blocks, followed
 //! by append-only index records. All payloads start at 16-byte boundaries.
 use std::{
 	fs::File,
@@ -18,23 +18,13 @@ use sha2::{Digest, Sha256};
 use crate::{GeoData, GeoDataError};
 
 const MAGIC: [u8; 8] = *b"WINDGEO\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const PREFIX_LEN: usize = 16;
 const SOURCE_END: usize = PREFIX_LEN + 32;
 const HEADER_LEN: usize = 96;
 const CHECKSUM_MARKER: &[u8; 4] = b"SHA2";
 
 pub(super) type Fingerprint = [u8; 32];
-
-pub(super) fn fingerprint(geosite: &[u8], geoip: &[u8]) -> Fingerprint {
-	let mut hash = Sha256::new();
-	// Delimit the two protobuf streams even when one is empty.
-	for input in [geosite, geoip] {
-		hash.update((input.len() as u64).to_le_bytes());
-		hash.update(input);
-	}
-	hash.finalize().into()
-}
 
 fn checksum(prefix: &[u8], payload: &[u8]) -> Fingerprint {
 	Sha256::new().chain_update(prefix).chain_update(payload).finalize().into()

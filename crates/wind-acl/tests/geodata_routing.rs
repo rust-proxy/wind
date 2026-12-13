@@ -52,6 +52,230 @@ fn build_geodata() -> (tempfile::TempPath, Arc<GeoData>) {
 	(tmp, Arc::new(geo))
 }
 
+// A one-node MaxMind DB with a record per half of the address space.
+// Keep fixtures synthetic so these tests need no database files or network.
+fn mmdb(kind: &str, family: u8, left: &[u8], right: &[u8]) -> Vec<u8> {
+	fn string(s: &str) -> Vec<u8> {
+		assert!(s.len() < 29);
+		[&[0x40 + s.len() as u8][..], s.as_bytes()].concat()
+	}
+	let mut bytes = vec![0, 0, 17, 0, 0, 17 + left.len() as u8];
+	bytes.extend([0; 16]);
+	bytes.extend(left);
+	bytes.extend(right);
+	bytes.extend(b"\xab\xcd\xefMaxMind.com\xe9");
+	for (key, value) in [
+		("binary_format_major_version", vec![0xa1, 2]),
+		("binary_format_minor_version", vec![0xa0]),
+		("build_epoch", vec![1, 2, 1]),
+		("database_type", string(kind)),
+		("description", vec![0xe0]),
+		("ip_version", vec![0xa1, family]),
+		("languages", vec![0, 4]),
+		("node_count", vec![0xc1, 1]),
+		("record_size", vec![0xa1, 24]),
+	] {
+		bytes.extend(string(key));
+		bytes.extend(value);
+	}
+	bytes
+}
+
+fn asn_record(number: u32) -> Vec<u8> {
+	let mut bytes = b"\xe1\x58autonomous_system_number\xc4".to_vec();
+	bytes.extend(number.to_be_bytes());
+	bytes
+}
+
+#[tokio::test]
+async fn mmdb_sources_bind_in_both_directions_and_preserve_bucket_rows() {
+	let country = mmdb(
+		"GeoLite2-Country",
+		4,
+		b"\xe1\x47country\xe1\x48iso_code\x42US",
+		b"\xe1\x47country\xe1\x48iso_code\x42JP",
+	);
+	let asn = mmdb("GeoLite2-ASN", 4, &asn_record(64512), &asn_record(64513));
+	let asn6 = mmdb("GeoLite2-ASN", 6, &asn_record(65536), &asn_record(u32::MAX));
+	assert!(GeoData::builder().asn_mmdb(&country).build().is_err());
+	assert!(GeoData::builder().geoip_mmdb(&asn).build().is_err());
+	let tmp = tempfile::tempdir().unwrap();
+	let path = tmp.path().join("geo.rkyv");
+	let db = Arc::new(
+		GeoData::builder()
+			.geoip_mmdb(&country)
+			.asn_mmdb(&asn)
+			.asn_mmdb(&asn6)
+			.open_or_build(&path)
+			.unwrap(),
+	);
+	let low = "1.1.1.1".parse().unwrap();
+	let high = "192.0.2.1".parse().unwrap();
+	assert!(db.geoip_lookup()("us", low));
+	assert!(db.geoip_lookup()("JP", high));
+	assert!(db.asn_lookup()(64512, low));
+	assert!(!db.asn_lookup()(64513, low));
+	assert!(db.asn_lookup()(64513, "::ffff:192.0.2.1".parse().unwrap()));
+	assert!(db.asn_lookup()(65536, "2001:db8::1".parse().unwrap()));
+	assert!(db.asn_lookup()(u32::MAX, "ffff::1".parse().unwrap()));
+	assert!(db.try_bind_asn(64514).unwrap().is_none());
+	let asn_lookup = db.asn_lookup();
+	assert!(Rule::parse("IP-ASN,64513,hit").unwrap().matches(&MatchContext {
+		dst_ip: Some(high),
+		asn_lookup: Some(&asn_lookup),
+		..Default::default()
+	}));
+	for db in [db.clone(), Arc::new(GeoData::open(&path).unwrap())] {
+		let engine = AclEngine::builder("miss")
+			.geodata(db)
+			.clash_rules([
+				"SRC-IP-ASN,64512,src",
+				"IP-ASN,64512,low",
+				"IP-ASN,64513,high",
+				"GEOIP,JP,country",
+			])
+			.unwrap()
+			.build()
+			.unwrap();
+		let mut flow = fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443));
+		assert_eq!(engine.route(&flow).await.unwrap(), RouteAction::Forward("high".into()));
+		flow.source = Some("1.1.1.1:5000".parse().unwrap());
+		assert_eq!(engine.route(&flow).await.unwrap(), RouteAction::Forward("src".into()));
+	}
+	let db = Arc::new(GeoData::open(&path).unwrap());
+	let engine = AclEngine::builder("miss")
+		.geodata(db)
+		.clash_rules(["GEOIP,US,low", "IP-ASN,64513,high", "IP-ASN,64512,other", "GEOIP,JP,last"])
+		.unwrap()
+		.build()
+		.unwrap();
+	assert_eq!(
+		engine
+			.route(&fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443)))
+			.await
+			.unwrap(),
+		RouteAction::Forward("high".into())
+	);
+}
+
+#[test]
+fn meta_and_sing_country_encodings_allow_multiple_tags() {
+	let meta = mmdb("Meta-geoip0", 4, b"\x02\x04\x42cn\x43ads", b"\x42jp");
+	let sing = mmdb("sing-geoip", 4, b"\x42us", b"\x42ca");
+	let db = GeoData::builder().geoip_mmdb(&meta).geoip_mmdb(&sing).build().unwrap();
+	for tag in ["CN", "ADS", "US"] {
+		assert!(db.geoip_lookup()(tag, "10.0.0.1".parse().unwrap()));
+	}
+	assert!(db.geoip_lookup()("jp", "192.0.2.1".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn rule_sets_bind_before_dns_respect_no_resolve_and_preserve_negation() {
+	use wind_geodata::RuleSet;
+	let db = Arc::new(
+		GeoData::builder()
+			.rule_set("early", RuleSet::new().domain("first.example"))
+			.rule_set("net", RuleSet::new().ip_cidr("10.0.0.0/8".parse().unwrap()))
+			.rule_set(
+				"mixed",
+				RuleSet::new()
+					.domain_suffix("example.org")
+					.ip_cidr("192.0.2.0/24".parse().unwrap()),
+			)
+			.build()
+			.unwrap(),
+	);
+	let engine = AclEngine::builder("miss")
+		.geodata(db.clone())
+		.clash_rules([
+			"RULE-SET,early,first",
+			"RULE-SET,net,skip,no-resolve",
+			"RULE-SET,Mixed,middle",
+			"DOMAIN,other.test,late",
+		])
+		.unwrap()
+		.build()
+		.unwrap();
+	let domain = |s: &str| fc(&TargetAddr::Domain(s.into(), 443));
+	assert_eq!(
+		engine.route(&domain("FIRST.example.")).await.unwrap(),
+		RouteAction::Forward("first".into())
+	);
+	assert_eq!(
+		engine.route(&domain("www.example.org")).await.unwrap(),
+		RouteAction::Forward("middle".into())
+	);
+	assert!(
+		engine
+			.route(&domain("other.test"))
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("resolver")
+	);
+	let ip = fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443));
+	assert_eq!(engine.route(&ip).await.unwrap(), RouteAction::Forward("middle".into()));
+	let neg = AclEngine::builder("hit")
+		.geodata(db.clone())
+		.clash_rules(["NOT,((RULE-SET,mixed)),REJECT"])
+		.unwrap()
+		.build()
+		.unwrap();
+	assert_eq!(neg.route(&ip).await.unwrap(), RouteAction::Forward("hit".into()));
+	assert!(matches!(
+		neg.route(&fc(&TargetAddr::IPv4("203.0.113.1".parse().unwrap(), 443)))
+			.await
+			.unwrap(),
+		RouteAction::Reject(_)
+	));
+	let lookup = db.rule_set_lookup();
+	assert!(Rule::parse("RULE-SET,mixed,hit").unwrap().matches(&MatchContext {
+		domain: Some("example.org"),
+		rule_set_lookup: Some(&lookup),
+		..Default::default()
+	}));
+	assert!(
+		AclEngine::builder("miss")
+			.geodata(db.clone())
+			.clash_rules(["NOT,((RULE-SET,missing)),REJECT"])
+			.unwrap()
+			.build()
+			.is_err()
+	);
+}
+
+#[test]
+fn damaged_asn_and_set_are_rejected_only_when_referenced() {
+	let tmp = tempfile::tempdir().unwrap();
+	let path = tmp.path().join("geo.rkyv");
+	let asn = mmdb("GeoLite2-ASN", 4, &asn_record(64512), &asn_record(65536));
+	drop(
+		GeoData::builder()
+			.asn_mmdb(&asn)
+			.rule_set("bad", wind_geodata::RuleSet::new().domain("bad.example"))
+			.build_and_open(&path)
+			.unwrap(),
+	);
+	let mut bytes = std::fs::read(&path).unwrap();
+	for key in [b"bad.example".as_slice(), b"0000FC00".as_slice()] {
+		let at = bytes.windows(key.len()).position(|w| w == key).unwrap();
+		bytes[at] ^= 1;
+	}
+	std::fs::write(&path, bytes).unwrap();
+	let db = Arc::new(GeoData::open(&path).unwrap());
+	let compile = |line| {
+		AclEngine::builder("miss")
+			.geodata(db.clone())
+			.clash_rules([line])
+			.unwrap()
+			.build()
+	};
+	assert!(compile("IP-ASN,65536,REJECT").is_ok());
+	for line in ["NOT,((RULE-SET,bad)),REJECT", "SRC-IP-ASN,64512,REJECT"] {
+		assert!(compile(line).err().unwrap().to_string().contains("checksum mismatch"));
+	}
+}
+
 #[test]
 fn corrupt_blocks_fail_policy_compilation_even_under_negation() {
 	let (path, db) = build_geodata();

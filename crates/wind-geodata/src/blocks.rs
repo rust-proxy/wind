@@ -20,8 +20,15 @@ struct Directory {
 	ips: Vec<Entry>,
 }
 
+// Directory order is (namespace, name). A set may have one domain block
+// and one IP block, independent of DAT tags.
+const TAG: u8 = 0;
+const SET: u8 = 1;
+const ASN: u8 = 2;
+
 #[derive(Archive, Serialize)]
 struct Entry {
+	kind: u8,
 	name: String,
 	offset: u64,
 	length: u64,
@@ -35,13 +42,14 @@ struct Writer {
 }
 
 impl Writer {
-	fn push(&mut self, name: String, bytes: AlignedVec, site: bool) {
+	fn push(&mut self, name: String, bytes: AlignedVec, site: bool, kind: u8) {
 		let entries = if site {
 			&mut self.directory.sites
 		} else {
 			&mut self.directory.ips
 		};
 		entries.push(Entry {
+			kind,
 			name,
 			offset: self.body.len() as u64,
 			length: bytes.len() as u64,
@@ -51,16 +59,22 @@ impl Writer {
 		self.body.resize(self.body.len().next_multiple_of(16), 0);
 	}
 
-	fn site(&mut self, name: String, site: GeoSiteIndex) -> Result<(), GeoDataError> {
-		self.push(name, rkyv::to_bytes::<rkyv::rancor::Error>(&site).map_err(serialize)?, true);
+	fn site(&mut self, kind: u8, name: String, site: GeoSiteIndex) -> Result<(), GeoDataError> {
+		self.push(
+			name,
+			rkyv::to_bytes::<rkyv::rancor::Error>(&site).map_err(serialize)?,
+			true,
+			kind,
+		);
 		Ok(())
 	}
 
-	fn country(&mut self, name: String, country: GeoIpIndex) -> Result<(), GeoDataError> {
+	fn country(&mut self, kind: u8, name: String, country: GeoIpIndex) -> Result<(), GeoDataError> {
 		self.push(
 			name,
 			rkyv::to_bytes::<rkyv::rancor::Error>(&country).map_err(serialize)?,
 			false,
+			kind,
 		);
 		Ok(())
 	}
@@ -77,9 +91,25 @@ fn serialize(err: rkyv::rancor::Error) -> GeoDataError {
 
 // The builder emits contiguous slices in category order. Move each
 // string/range once and rebase offsets to its own block.
-pub(super) fn encode(snapshot: GeoDataSnapshot, source: &Fingerprint) -> Result<AlignedVec, GeoDataError> {
+pub(super) fn encode(
+	data: GeoDataSnapshot,
+	sets: GeoDataSnapshot,
+	asns: impl Iterator<Item = Result<(String, GeoIpIndex), GeoDataError>>,
+	source: &Fingerprint,
+) -> Result<AlignedVec, GeoDataError> {
 	let mut writer = Writer::default();
-	let site = snapshot.geosite;
+	encode_sites(&mut writer, TAG, data.geosite)?;
+	encode_sites(&mut writer, SET, sets.geosite)?;
+	encode_ips(&mut writer, TAG, data.geoip)?;
+	encode_ips(&mut writer, SET, sets.geoip)?;
+	for bucket in asns {
+		let (key, index) = bucket?;
+		writer.country(ASN, key, index)?;
+	}
+	writer.finish(source)
+}
+
+fn encode_sites(writer: &mut Writer, kind: u8, site: GeoSiteIndex) -> Result<(), GeoDataError> {
 	let mut exact = site.exact_domains.into_iter();
 	let mut suffix = site.suffix_domains.into_iter();
 	let mut keywords = site.keyword_domains.into_iter();
@@ -101,14 +131,19 @@ pub(super) fn encode(snapshot: GeoDataSnapshot, source: &Fingerprint) -> Result<
 			local.regex_domains.extend(regex.by_ref().take(group.regex_len as usize));
 			local.categories.push(group);
 		}
-		writer.site(name, local)?;
+		writer.site(kind, name, local)?;
 	}
-	let mut v4 = snapshot.geoip.v4_ranges.into_iter();
-	let mut v6 = snapshot.geoip.v6_ranges.into_iter();
-	for mut country in snapshot.geoip.countries {
+	Ok(())
+}
+
+fn encode_ips(writer: &mut Writer, kind: u8, geoip: GeoIpIndex) -> Result<(), GeoDataError> {
+	let mut v4 = geoip.v4_ranges.into_iter();
+	let mut v6 = geoip.v6_ranges.into_iter();
+	for mut country in geoip.countries {
 		country.v4_start = 0;
 		country.v6_start = 0;
 		writer.country(
+			kind,
 			country.name.clone(),
 			GeoIpIndex {
 				v4_ranges: v4.by_ref().take(country.v4_len as usize).collect(),
@@ -117,7 +152,7 @@ pub(super) fn encode(snapshot: GeoDataSnapshot, source: &Fingerprint) -> Result<
 			},
 		)?;
 	}
-	writer.finish(source)
+	Ok(())
 }
 
 fn invalid(msg: impl ToString) -> GeoDataError {
@@ -170,6 +205,20 @@ impl SiteBlock {
 	}
 }
 
+/// A bound IP selector is identified by both the directory slot and
+/// the row within the block. ASN selectors may share a slot.
+pub(crate) struct IpSelection<'a> {
+	pub index: usize,
+	pub block: &'a Arc<IpBlock>,
+	pub row: usize,
+}
+
+impl IpSelection<'_> {
+	pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+		self.block.index().contains_at(self.row, ip)
+	}
+}
+
 impl IpBlock {
 	#[inline]
 	pub fn index(&self) -> &ArchivedGeoIpIndex {
@@ -201,12 +250,23 @@ impl Blocks {
 		let catalog = Catalog::try_new(Arc::new(archive), |owner| {
 			let dir = rkyv::access::<ArchivedDirectory, rkyv::rancor::Error>(&owner.payload()[range]).map_err(invalid)?;
 			let mut next = 0;
-			for entries in [&dir.sites, &dir.ips] {
-				if !entries.windows(2).all(|w| w[0].name.as_str() < w[1].name.as_str()) {
+			for (entries, max_kind) in [(&dir.sites, SET), (&dir.ips, ASN)] {
+				if !entries
+					.windows(2)
+					.all(|w| (w[0].kind, w[0].name.as_str()) < (w[1].kind, w[1].name.as_str()))
+				{
 					return Err(invalid("duplicate or unordered directory entries"));
 				}
 				for entry in entries.iter() {
 					let len = entry.length.to_native();
+					if entry.kind == SET && !crate::builder::valid_set_name(entry.name.as_str()) {
+						return Err(invalid("invalid RULE-SET name"));
+					}
+					if entry.kind > max_kind
+						|| (entry.kind == ASN && (entry.name.len() != 6 || !entry.name.bytes().all(|b| b.is_ascii_hexdigit())))
+					{
+						return Err(invalid("invalid block kind or ASN bucket"));
+					}
 					if entry.offset.to_native() != next || len == 0 || entry.name.bytes().any(|b| b.is_ascii_lowercase()) {
 						return Err(invalid("invalid category name, offset or length"));
 					}
@@ -238,9 +298,9 @@ impl Blocks {
 		))
 	}
 
-	fn find(entries: &[ArchivedEntry], name: &str) -> Option<usize> {
+	fn find(entries: &[ArchivedEntry], kind: u8, name: &str) -> Option<usize> {
 		entries
-			.binary_search_by(|e| crate::query::cmp_tag(e.name.as_str(), name))
+			.binary_search_by(|e| e.kind.cmp(&kind).then_with(|| crate::query::cmp_tag(e.name.as_str(), name)))
 			.ok()
 	}
 
@@ -264,7 +324,7 @@ impl Blocks {
 			};
 			result.map(Arc::new).map_err(|e| {
 				format!(
-					"{kind} {}: {e}. Rebuild with GeoData::build_and_open using the original .dat files",
+					"{kind} {}: {e}. Rebuild with GeoDataBuilder::build_and_open using the original sources",
 					entry.name.as_str()
 				)
 				.into_boxed_str()
@@ -277,49 +337,110 @@ impl Blocks {
 
 impl GeoData {
 	pub(crate) fn site(&self, selector: &str) -> Result<Option<(usize, &Arc<SiteBlock>)>, GeoDataError> {
+		self.site_block(TAG, selector.split('@').next().unwrap_or_default().trim())
+	}
+
+	pub(crate) fn set_site(&self, name: &str) -> Result<Option<(usize, &Arc<SiteBlock>)>, GeoDataError> {
+		self.site_block(SET, name)
+	}
+
+	fn site_block(&self, kind: u8, tag: &str) -> Result<Option<(usize, &Arc<SiteBlock>)>, GeoDataError> {
 		let entries = &self.blocks.catalog.borrow_dependent().sites;
-		let tag = selector.split('@').next().unwrap_or_default().trim();
-		let Some(i) = Blocks::find(entries, tag) else {
+		let Some(i) = Blocks::find(entries, kind, tag) else {
 			return Ok(None);
 		};
 		let entry = &entries[i];
-		let block = self.blocks.load(entry, &self.blocks.sites[i], "GeoSite", |owner, range| {
-			SiteBlock::try_new(owner, |archive| {
-				let index =
-					rkyv::access::<ArchivedGeoSiteIndex, rkyv::rancor::Error>(&archive.payload()[range]).map_err(invalid)?;
-				index.validate_offsets().map_err(invalid)?;
-				if index.categories.is_empty() || index.categories.iter().any(|c| c.name.as_str() != entry.name.as_str()) {
-					return Err(invalid("GeoSite directory name mismatch"));
-				}
-				let regexes = if index.regex_domains.is_empty() {
-					None
-				} else {
-					Some(Regexes::load(index, self.indexes.as_ref(), i)?)
-				};
-				Ok(SiteView { index, regexes })
-			})
-		})?;
+		let block = self.blocks.load(
+			entry,
+			&self.blocks.sites[i],
+			if kind == SET { "RULE-SET domains" } else { "GeoSite" },
+			|owner, range| {
+				SiteBlock::try_new(owner, |archive| {
+					let index = rkyv::access::<ArchivedGeoSiteIndex, rkyv::rancor::Error>(&archive.payload()[range])
+						.map_err(invalid)?;
+					index.validate_offsets().map_err(invalid)?;
+					if index.categories.is_empty() || index.categories.iter().any(|c| c.name.as_str() != entry.name.as_str()) {
+						return Err(invalid("GeoSite directory name mismatch"));
+					}
+					let regexes = if index.regex_domains.is_empty() {
+						None
+					} else {
+						Some(Regexes::load(index, self.indexes.as_ref(), i)?)
+					};
+					Ok(SiteView { index, regexes })
+				})
+			},
+		)?;
 		Ok(Some((i, block)))
 	}
 
-	pub(crate) fn country(&self, tag: &str) -> Result<Option<(usize, &Arc<IpBlock>)>, GeoDataError> {
+	pub(crate) fn country(&self, tag: &str) -> Result<Option<IpSelection<'_>>, GeoDataError> {
+		self.ip_block(TAG, tag)
+	}
+
+	/// Inspect only directory metadata when planning the ACL DNS boundary.
+	pub fn rule_set_has_ip(&self, name: &str) -> bool {
+		Blocks::find(&self.blocks.catalog.borrow_dependent().ips, SET, name).is_some()
+	}
+
+	pub(crate) fn set_ip(&self, name: &str) -> Result<Option<IpSelection<'_>>, GeoDataError> {
+		self.ip_block(SET, name)
+	}
+
+	pub(crate) fn asn(&self, number: u32) -> Result<Option<IpSelection<'_>>, GeoDataError> {
+		use std::fmt::Write;
+		let mut key = arrayvec::ArrayString::<8>::new();
+		write!(key, "{number:08X}").expect("eight hex digits fit a u32");
+		let Some(selection) = self.ip_block(ASN, &key[..6])? else {
+			return Ok(None);
+		};
+		Ok(selection
+			.block
+			.index()
+			.countries
+			.binary_search_by(|row| row.name.as_str().cmp(key.as_str()))
+			.ok()
+			.map(|row| IpSelection { row, ..selection }))
+	}
+
+	fn ip_block(&self, kind: u8, tag: &str) -> Result<Option<IpSelection<'_>>, GeoDataError> {
 		let entries = &self.blocks.catalog.borrow_dependent().ips;
-		let Some(i) = Blocks::find(entries, tag) else {
+		let Some(i) = Blocks::find(entries, kind, tag) else {
 			return Ok(None);
 		};
 		let entry = &entries[i];
-		let block = self.blocks.load(entry, &self.blocks.ips[i], "GeoIP", |owner, range| {
-			IpBlock::try_new(owner, |archive| {
-				let index =
-					rkyv::access::<ArchivedGeoIpIndex, rkyv::rancor::Error>(&archive.payload()[range]).map_err(invalid)?;
-				index.validate_offsets().map_err(invalid)?;
-				if index.countries.len() != 1 || index.countries[0].name.as_str() != entry.name.as_str() {
-					return Err(invalid("GeoIP directory name mismatch"));
-				}
-				Ok(index)
-			})
-		})?;
-		Ok(Some((i, block)))
+		let block = self.blocks.load(
+			entry,
+			&self.blocks.ips[i],
+			match kind {
+				ASN => "ASN bucket",
+				SET => "RULE-SET IP",
+				_ => "GeoIP",
+			},
+			|owner, range| {
+				IpBlock::try_new(owner, |archive| {
+					let index =
+						rkyv::access::<ArchivedGeoIpIndex, rkyv::rancor::Error>(&archive.payload()[range]).map_err(invalid)?;
+					index.validate_offsets().map_err(invalid)?;
+					if kind == ASN {
+						if index.countries.is_empty()
+							|| !index.countries.windows(2).all(|w| w[0].name.as_str() < w[1].name.as_str())
+							|| index.countries.iter().any(|c| {
+								let name = c.name.as_str();
+								name.len() != 8
+									|| !name.starts_with(entry.name.as_str())
+									|| !name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+							}) {
+							return Err(invalid("invalid ASN bucket rows"));
+						}
+					} else if index.countries.len() != 1 || index.countries[0].name.as_str() != entry.name.as_str() {
+						return Err(invalid("GeoIP directory name mismatch"));
+					}
+					Ok(index)
+				})
+			},
+		)?;
+		Ok(Some(IpSelection { index: i, block, row: 0 }))
 	}
 }
 
@@ -331,6 +452,7 @@ pub(super) fn write_cache(snapshot: &GeoDataSnapshot) -> tempfile::NamedTempFile
 			tag.name.clone(),
 			rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot.geosite).unwrap(),
 			true,
+			TAG,
 		);
 	}
 	if let Some(tag) = snapshot.geoip.countries.first() {
@@ -338,9 +460,10 @@ pub(super) fn write_cache(snapshot: &GeoDataSnapshot) -> tempfile::NamedTempFile
 			tag.name.clone(),
 			rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot.geoip).unwrap(),
 			false,
+			TAG,
 		);
 	}
-	let bytes = writer.finish(&cache::fingerprint(&[], &[])).unwrap();
+	let bytes = writer.finish(&[0; 32]).unwrap();
 	let tmp = tempfile::NamedTempFile::new().unwrap();
 	std::fs::write(tmp.path(), &bytes).unwrap();
 	tmp
@@ -352,18 +475,44 @@ mod tests {
 
 	#[test]
 	fn valid_checksums_do_not_bypass_structural_validation() {
-		let source = cache::fingerprint(&[], &[]);
+		let source = [0; 32];
 		let invalid_dir = cache::frame(&source, &[0xff; 8], &[]);
 		assert!(GeoData::from_snapshot_bytes(&invalid_dir).is_err());
 
 		let mut writer = Writer::default();
 		let mut bad = AlignedVec::new();
 		bad.extend_from_slice(&[0xff; 4]);
-		writer.push("EVIL".into(), bad, true);
+		writer.push("EVIL".into(), bad, true, TAG);
 		let bytes = writer.finish(&source).unwrap();
 		let db = GeoData::from_snapshot_bytes(&bytes).unwrap();
 		assert_eq!(db.blocks.loaded(), (0, 0));
 		assert!(matches!(db.site("EVIL"), Err(GeoDataError::Validate(_))));
+	}
+
+	#[test]
+	fn valid_checksum_does_not_allow_asn_rows_in_the_wrong_bucket() {
+		let mut writer = Writer::default();
+		writer
+			.country(
+				ASN,
+				"000001".into(),
+				GeoIpIndex {
+					countries: vec![crate::snapshot::CountryInfo {
+						name: "00000200".into(),
+						v4_start: 0,
+						v4_len: 0,
+						v6_start: 0,
+						v6_len: 0,
+					}],
+					v4_ranges: vec![],
+					v6_ranges: vec![],
+				},
+			)
+			.unwrap();
+		let bytes = writer.finish(&[0; 32]).unwrap();
+		let db = GeoData::from_snapshot_bytes(&bytes).unwrap();
+		assert_eq!(db.blocks.loaded(), (0, 0));
+		assert!(matches!(db.asn(256), Err(GeoDataError::Validate(msg)) if msg.contains("invalid ASN bucket")));
 	}
 
 	#[test]
@@ -372,12 +521,13 @@ mod tests {
 			let mut writer = Writer::default();
 			writer.body.resize(16, 0);
 			writer.directory.ips.push(Entry {
+				kind: TAG,
 				name: "US".into(),
 				offset,
 				length,
 				checksum: [0; 32],
 			});
-			let bytes = writer.finish(&cache::fingerprint(&[], &[])).unwrap();
+			let bytes = writer.finish(&[0; 32]).unwrap();
 			assert!(GeoData::from_snapshot_bytes(&bytes).is_err());
 		}
 	}

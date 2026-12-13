@@ -2,19 +2,32 @@ use std::collections::BTreeMap;
 
 use geosite_rs::{GeoIpList, GeoSiteList, decode_geoip, decode_geosite, domain::Type};
 
+mod mmdb;
+mod sources;
+pub(crate) use sources::valid_set_name;
+pub use sources::{GeoDataBuilder, RuleSet};
+
 use crate::{error::GeoDataError, snapshot::*};
 
 pub fn build_snapshot(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<GeoDataSnapshot, GeoDataError> {
 	let geosite_list = decode_geosite(geosite_bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
 	let geoip_list = decode_geoip(geoip_bytes).map_err(|e| GeoDataError::Decode(e.to_string()))?;
 
-	let geosite = build_geosite(&geosite_list)?;
+	build_indexes(&geosite_list, &geoip_list, BTreeMap::new())
+}
+
+fn build_indexes(
+	geosite_list: &GeoSiteList,
+	geoip_list: &GeoIpList,
+	countries: BTreeMap<String, IpRanges>,
+) -> Result<GeoDataSnapshot, GeoDataError> {
+	let geosite = build_geosite(geosite_list)?;
 	// Reject invalid inputs before publication. DFA construction is deferred
 	// until the corresponding category is bound.
 	for pattern in &geosite.regex_domains {
 		crate::compile_regex(pattern)?;
 	}
-	let geoip = build_geoip(&geoip_list)?;
+	let geoip = build_geoip(geoip_list, countries)?;
 
 	Ok(GeoDataSnapshot { geosite, geoip })
 }
@@ -133,8 +146,7 @@ where
 	gaps
 }
 
-fn build_geoip(list: &GeoIpList) -> Result<GeoIpIndex, GeoDataError> {
-	let mut by_country: BTreeMap<String, IpRanges> = BTreeMap::new();
+fn build_geoip(list: &GeoIpList, mut by_country: BTreeMap<String, IpRanges>) -> Result<GeoIpIndex, GeoDataError> {
 	for geoip in &list.entry {
 		let country = by_country.entry(geoip.country_code.to_ascii_uppercase()).or_default();
 		// Invert each reverse entry before unioning duplicate country tags.
@@ -164,6 +176,10 @@ fn build_geoip(list: &GeoIpList) -> Result<GeoIpIndex, GeoDataError> {
 		}
 	}
 
+	finish_ips(by_country)
+}
+
+fn finish_ips(by_country: BTreeMap<String, IpRanges>) -> Result<GeoIpIndex, GeoDataError> {
 	let mut countries: Vec<CountryInfo> = Vec::with_capacity(by_country.len());
 	let mut v4_ranges: Vec<RangeV4> = Vec::new();
 	let mut v6_ranges: Vec<RangeV6> = Vec::new();

@@ -25,8 +25,15 @@ impl Ruleset {
 	/// Consumes `rules` (legacy `Rule` is not `Clone`); rules without a bespoke
 	/// typed match are moved into [`Match::Predicate`].
 	pub fn from_rules(rules: Vec<Rule>, default_outbound: impl Into<String>) -> Self {
-		let mut lower = |rule| Match::Predicate(Arc::new(rule));
-		let rules = rules.into_iter().map(|rule| rule_to_ir(rule, &mut lower)).collect();
+		let rules = rules
+			.into_iter()
+			.map(|rule| {
+				let Ok(ir) = try_rule_to_ir(rule, |rule| {
+					Ok::<_, std::convert::Infallible>(Match::Predicate(Arc::new(rule)))
+				});
+				ir
+			})
+			.collect();
 		Self::from_ir(rules, Verdict::Forward(default_outbound.into()))
 	}
 
@@ -53,7 +60,7 @@ pub(crate) fn verdict_of(target: &str) -> Verdict {
 	}
 }
 
-pub(crate) fn rule_to_ir(rule: Rule, predicate: &mut impl FnMut(Rule) -> Match) -> IrRule {
+pub(crate) fn try_rule_to_ir<E>(rule: Rule, predicate: impl FnOnce(Rule) -> Result<Match, E>) -> Result<IrRule, E> {
 	let verdict = verdict_of(&rule.target);
 	// Decide the typed match by *reading* the rule type; small values are
 	// cloned. The caller lowers any remaining rule, including compounds.
@@ -106,10 +113,13 @@ pub(crate) fn rule_to_ir(rule: Rule, predicate: &mut impl FnMut(Rule) -> Match) 
 		_ => None,
 	};
 
-	let matches = typed.unwrap_or_else(|| predicate(rule));
-	IrRule {
+	let matches = match typed {
+		Some(m) => m,
+		None => predicate(rule)?,
+	};
+	Ok(IrRule {
 		matches,
 		stmts: Vec::new(),
 		verdict,
-	}
+	})
 }
