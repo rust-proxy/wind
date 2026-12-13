@@ -32,11 +32,6 @@ Wind is organized as a layered Cargo workspace:
 
 Normal builds resolve external dependencies from crates.io without Python or submodules. See [Maintaining Wind's crates.io forks](patches/README.md) for the pinned upstream sources, patches and packaging tools.
 
-Two Git submodules remain as historical references:
-
-- `forks/quiche`: previous implementation of the Quiche patches.
-- `forks/rustls-acme`: historical implementation of the resolver cache format supported by `wind-acme`.
-
 ## Quick start (CLI)
 
 Generate a starter configuration in YAML (default) or TOML and run `wind`:
@@ -164,12 +159,6 @@ Building the full workspace, including `wind-acme`, requires Rust 1.99.1 or late
 cargo +nightly fmt --all --check
 cargo clippy --workspace --all-targets
 cargo test --workspace
-```
-
-Initialize submodules only when working inside `forks/quiche` or `forks/rustls-acme`:
-
-```sh
-git submodule update --init --recursive
 ```
 
 AI-assisted contributions must include the `Assisted-by:` commit trailer described in [LLM.md](LLM.md).

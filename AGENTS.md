@@ -8,8 +8,7 @@ directory rather than from `rust-proxy/`.
 
 Read `README.md`, `LLM.md`, the root `Cargo.toml`, and the relevant crate
 manifest before changing code. More specific `AGENTS.md` files override this
-guide. In particular, `forks/quiche/` is a separate Git submodule with its own
-root and nested instructions.
+guide.
 
 ## Repository layout
 
@@ -31,8 +30,6 @@ Wind is a Rust 2024 workspace. Its crates are intentionally split by layer:
 | `crates/wind-acme/` | ACME resolvers, HTTP-01 provisioning, and self-signed certificate support |
 | `crates/wind-test/` | Shared protocol tests and benchmarks |
 | `patches/` | Upstream pins, source patches and packaging tools for the crates.io forks |
-| `forks/quiche/` | Historical reference for the Quiche patches |
-| `forks/rustls-acme/` | Historical reference for resolver cache compatibility |
 
 Search for an existing abstraction, configuration type, test helper, or backend
 implementation before adding one. Keep protocol-neutral behavior in
@@ -41,10 +38,10 @@ application wiring in `crates/wind`.
 
 ## Working rules
 
-1. Check `git status --short` before editing. Preserve unrelated changes,
-   including dirty submodules, and never reset or clean user work.
-2. Keep changes narrow. Do not update dependencies, rewrite `Cargo.lock`, or
-   alter a submodule pointer unless the task requires it.
+1. Check `git status --short` before editing. Preserve unrelated changes
+   and never reset or clean user work.
+2. Keep changes narrow. Do not update dependencies or rewrite `Cargo.lock`
+   unless the task requires it.
 3. Add focused tests close to the behavior under test. Run the smallest relevant
    package or test target first, then expand validation in proportion to the
    change.
@@ -87,25 +84,12 @@ application wiring in `crates/wind`.
 - Never weaken certificate or hostname verification as a convenience. Any
   insecure mode must remain explicit and opt-in.
 
-## Forks and submodules
-
-`forks/quiche/` and `forks/rustls-acme/` are independent repositories. Before
-editing either one, inspect its own status and instructions and validate it from
-its own root. Do not treat an uncommitted submodule checkout as an ordinary
-directory change.
+## Patched dependencies
 
 Wind consumes the forks from crates.io. Maintain the source changes in
 [`patches/`](patches/README.md) and verify them with
 `uv run patches/publish.py --locked`. Keep internal dependency versions in
 `[workspace.dependencies]` aligned with `workspace.package.version` at release.
-Initialize reference submodules only when the task requires their contents:
-
-```sh
-git submodule update --init --recursive
-```
-
-Do not advance a submodule pointer merely because the local checkout is at a
-different commit. A parent pointer update is a separate, reviewable change.
 
 ## Validation
 

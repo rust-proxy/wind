@@ -5,12 +5,6 @@ members = [
     "crates/*",
 ]
 
-exclude = [
-    "forks/quiche",
-    # Historical reference for the resolver cache format.
-    "forks/rustls-acme",
-]
-
 [workspace.package]
 version = "0.3.1"
 authors = ["proxy-rs"]
