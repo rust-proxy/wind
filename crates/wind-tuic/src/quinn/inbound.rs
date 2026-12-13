@@ -288,6 +288,17 @@ impl TuicInbound {
 		let stream_window = VarInt::from_u64(stream_window).map_err(|_| eyre::eyre!("stream receive window out of range"))?;
 
 		let mut transport = TransportConfig::default();
+		#[cfg(wind_quinn_early_auth)]
+		if self.opts.early_auth
+			&& self.opts.zero_rtt
+			&& let Some(delay) = std::env::var_os("WIND_TUIC_HANDSHAKE_COPY_MS")
+		{
+			let delay = delay
+				.to_str()
+				.and_then(|s| s.parse::<u16>().ok())
+				.ok_or_else(|| eyre::eyre!("WIND_TUIC_HANDSHAKE_COPY_MS must be an unsigned 16-bit integer"))?;
+			transport.handshake_copy_delay(Some(Duration::from_millis(u64::from(delay))));
+		}
 		transport
 			.max_concurrent_bidi_streams(VarInt::from(self.opts.max_concurrent_bi_streams))
 			.max_concurrent_uni_streams(VarInt::from(self.opts.max_concurrent_uni_streams))

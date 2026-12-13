@@ -67,15 +67,16 @@ index 84f797e..8357e63 100644
 diff --git a/src/config/transport.rs b/src/config/transport.rs
 --- a/src/config/transport.rs
 +++ b/src/config/transport.rs
-@@ -45,6 +45,7 @@
+@@ -45,6 +45,8 @@
 
      pub(crate) persistent_congestion_threshold: u32,
      pub(crate) keep_alive_interval: Option<Duration>,
 +    pub(crate) idle_padding_interval: Option<Duration>,
++    pub(crate) handshake_copy_delay: Option<Duration>,
      pub(crate) crypto_buffer_size: usize,
      pub(crate) allow_spin: bool,
      pub(crate) datagram_receive_buffer_size: Option<usize>,
-@@ -274,6 +275,13 @@
+@@ -274,6 +276,21 @@
      /// peers to be effective.
      pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
          self.keep_alive_interval = value;
@@ -86,37 +87,76 @@ diff --git a/src/config/transport.rs b/src/config/transport.rs
 +    /// least 1200 bytes. Never schedules traffic. None (default) or zero disables it.
 +    pub fn idle_padding_interval(&mut self, value: Option<Duration>) -> &mut Self {
 +        self.idle_padding_interval = value.filter(|v| !v.is_zero());
++        self
++    }
++
++    /// On 0-RTT resumption the server can repeat up to 2400 bytes of
++    /// unacknowledged Initial and Handshake CRYPTO once after this delay.
++    /// Disabled by default. Zero schedules a separate immediate transmission.
++    pub fn handshake_copy_delay(&mut self, delay: Option<Duration>) -> &mut Self {
++        self.handshake_copy_delay = delay;
          self
      }
 
-@@ -400,6 +408,7 @@
+@@ -400,6 +417,8 @@
 
              persistent_congestion_threshold: 3,
              keep_alive_interval: None,
 +            idle_padding_interval: None,
++            handshake_copy_delay: None,
              crypto_buffer_size: 16 * 1024,
              allow_spin: true,
              datagram_receive_buffer_size: Some(STREAM_RWND as usize),
-@@ -437,6 +446,7 @@
+@@ -437,6 +456,8 @@
              max_outgoing_bytes_per_second,
              persistent_congestion_threshold,
              keep_alive_interval,
 +            idle_padding_interval,
++            handshake_copy_delay,
              crypto_buffer_size,
              allow_spin,
              datagram_receive_buffer_size,
-@@ -473,6 +483,7 @@
+@@ -473,6 +494,8 @@
                  persistent_congestion_threshold,
              )
              .field("keep_alive_interval", keep_alive_interval)
 +            .field("idle_padding_interval", idle_padding_interval)
++            .field("handshake_copy_delay", handshake_copy_delay)
              .field("crypto_buffer_size", crypto_buffer_size)
              .field("allow_spin", allow_spin)
              .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+diff --git a/src/connection/sent_packets.rs b/src/connection/sent_packets.rs
+--- a/src/connection/sent_packets.rs
++++ b/src/connection/sent_packets.rs
+@@ -53,6 +53,10 @@
+         range: impl RangeBounds<u64>,
+     ) -> impl Iterator<Item = (u64, &SentPacket)> + '_ {
+         self.packets.range(range).map(|(&pn, packet)| (pn, packet))
++    }
++
++    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut SentPacket)> {
++        self.packets.iter_mut().map(|(&pn, packet)| (pn, packet))
+     }
+
+     /// Mutably iterate present entries in increasing packet-number order.
 diff --git a/src/connection/mod.rs b/src/connection/mod.rs
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
-@@ -189,6 +189,8 @@
+@@ -157,6 +157,13 @@
+     zero_rtt_enabled: bool,
+     /// Set if 0-RTT is supported, then cleared when no longer needed.
+     zero_rtt_crypto: Option<ZeroRttCrypto>,
++    /// Encrypted packets from the original peer awaiting a higher encryption level.
++    pending_keys: Vec<(PartialDecode, Option<EcnCodepoint>)>,
++    /// Reactive recovery and the optional timer share one budget per connection.
++    crypto_repeated: bool,
++    /// Original packet numbers and CRYPTO ranges whose retransmission ownership
++    /// moved to the copy. An ACK of the original can still cancel recovery.
++    repeated_ranges: Vec<(SpaceId, u64, std::ops::Range<u64>)>,
+     key_phase: bool,
+     /// How many packets are in the current key phase. Used only for `Data` space.
+     key_phase_size: u64,
+@@ -189,6 +196,8 @@
      accepted_0rtt: bool,
      /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
      permit_idle_reset: bool,
@@ -125,7 +165,17 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
      /// Negotiated idle timeout
      idle_timeout: Option<Duration>,
      /// The time we send next bundled ACK
-@@ -325,6 +327,7 @@
+@@ -303,6 +312,9 @@
+             side: connection_side,
+             zero_rtt_enabled: false,
+             zero_rtt_crypto: None,
++            pending_keys: Vec::new(),
++            crypto_repeated: false,
++            repeated_ranges: Vec::new(),
+             key_phase: false,
+             // A small initial key phase size ensures peers that don't handle key updates correctly
+             // fail sooner rather than later. It's okay for both peers to do this, as the first one
+@@ -325,6 +337,7 @@
              next_crypto: None,
              accepted_0rtt: false,
              permit_idle_reset: true,
@@ -133,7 +183,7 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
              idle_timeout: match config.max_idle_timeout {
                  None | Some(VarInt(0)) => None,
                  Some(dur) => Some(Duration::from_millis(dur.0)),
-@@ -954,6 +957,22 @@
+@@ -954,6 +967,22 @@
              );
              pad_datagram |= sent.requires_padding;
 
@@ -156,7 +206,136 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
              if sent.largest_acked.is_some() {
                  self.spaces[space_id].pending_acks.acks_sent();
                  self.timers.stop(Timer::MaxAckDelay);
-@@ -2087,6 +2106,7 @@
+@@ -994,6 +1023,21 @@
+                 now,
+                 self.orig_rem_cid,
+             );
++        }
++
++        // Arm only after packet tracking, including when delay is zero.
++        if self.side.is_server()
++            && self.has_0rtt()
++            && self.is_handshaking()
++            && !self.crypto_repeated
++            && self.pto_count == 0
++            && self.timers.get(Timer::HandshakeCopy).is_none()
++            && let Some(delay) = self.config.handshake_copy_delay
++            && self.spaces[SpaceId::Initial].crypto.is_some()
++            && self.spaces[SpaceId::Handshake].sent_packets.has_in_flight()
++            && let Some(deadline) = now.checked_add(delay)
++        {
++            self.timers.set(Timer::HandshakeCopy, deadline);
+         }
+
+         self.app_limited = buf.is_empty() && !send_blocked;
+@@ -1258,6 +1302,8 @@
+             self.timers.stop(timer);
+             trace!(timer = ?timer, "timeout");
+             match timer {
++                Timer::KeyWait => self.pending_keys = Vec::new(),
++                Timer::HandshakeCopy => self.repeat_handshake_crypto(),
+                 Timer::Close => {
+                     self.state = State::Drained;
+                     self.endpoint_events.push_back(EndpointEventInner::Drained);
+@@ -1750,6 +1796,24 @@
+             );
+         }
+
++        if space != SpaceId::Data && !self.repeated_ranges.is_empty() {
++            let state = &mut self.spaces[space];
++            self.repeated_ranges.retain(|(id, original, range)| {
++                if *id != space || *original != pn {
++                    return true;
++                }
++                // Packet assembly can split a frame, but never merges ranges.
++                let keep = |f: &frame::Crypto| !range.contains(&f.offset);
++                state.pending.crypto.retain(keep);
++                for packet in state.sent_packets.values_mut() {
++                    if packet.retransmits.get().is_some() {
++                        packet.retransmits.get_or_create().crypto.retain(keep);
++                    }
++                }
++                false
++            });
++        }
++
+         // Update state for confirmed delivery of frames
+         if let Some(retransmits) = info.retransmits.get() {
+             for (id, _) in retransmits.reset_stream.iter() {
+@@ -1778,6 +1842,45 @@
+             .set(Timer::KeyDiscard, start + self.pto(space) * 3);
+     }
+
++    // RFC 9002 §6.2.3. Use normal packet assembly, pacing and amplification
++    // accounting. Never enqueue STREAM, DATAGRAM or application-space CRYPTO.
++    fn repeat_handshake_crypto(&mut self) {
++        if self.crypto_repeated || !self.has_0rtt() || !self.is_handshaking() || self.pto_count != 0
++        {
++            return;
++        }
++        self.crypto_repeated = true;
++        self.timers.stop(Timer::HandshakeCopy);
++        let mut budget = 2400;
++        for id in [SpaceId::Initial, SpaceId::Handshake] {
++            let space = &mut self.spaces[id];
++            if space.crypto.is_none() || !space.pending.crypto.is_empty() {
++                continue;
++            }
++            // As for PTO probes, transfer retransmission responsibility so
++            // losing both copies cannot multiply the recovery queue.
++            for (pn, packet) in space.sent_packets.iter_mut() {
++                if packet.retransmits.get().is_none() {
++                    continue;
++                }
++                let tx = packet.retransmits.get_or_create();
++                tx.crypto.retain(|frame| {
++                    if frame.data.len() > budget || self.repeated_ranges.len() >= 8 {
++                        return true;
++                    }
++                    budget -= frame.data.len();
++                    self.repeated_ranges.push((
++                        id,
++                        pn,
++                        frame.offset..frame.offset + frame.data.len() as u64,
++                    ));
++                    space.pending.crypto.push_back(frame.clone());
++                    false
++                });
++            }
++        }
++    }
++
+     fn on_loss_detection_timeout(&mut self, now: Instant) {
+         if let Some((_, pn_space)) = self.loss_time_and_space() {
+             // Time threshold loss Detection
+@@ -1807,6 +1910,26 @@
+             // Conventional loss probe
+             _ => 2,
+         };
++        // RFC 9002 §6.2.4: share the two probes between encryption levels
++        // when both carry outstanding handshake data.
++        let mut count = count;
++        if count == 2 && self.has_0rtt() && self.is_handshaking() && space != SpaceId::Data {
++            let other = if space == SpaceId::Initial {
++                SpaceId::Handshake
++            } else {
++                SpaceId::Initial
++            };
++            let peer_space = &mut self.spaces[other];
++            if peer_space.crypto.is_some()
++                && peer_space
++                    .sent_packets
++                    .range(..)
++                    .any(|(_, p)| p.ack_eliciting)
++            {
++                peer_space.loss_probes = peer_space.loss_probes.saturating_add(1);
++                count -= 1;
++            }
++        }
+         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
+         self.pto_count = self.pto_count.saturating_add(1);
+         self.set_loss_detection_timer(now);
+@@ -2087,6 +2210,7 @@
          is_1rtt: bool,
      ) {
          self.total_authed_packets += 1;
@@ -164,7 +343,177 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          self.reset_keep_alive(now);
          self.reset_idle_timeout(now, space_id);
          self.permit_idle_reset = true;
-@@ -3608,6 +3628,7 @@
+@@ -2361,6 +2485,11 @@
+     fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
+         debug_assert!(space_id != SpaceId::Data);
+         trace!("discarding {:?} keys", space_id);
++        self.timers.stop(Timer::HandshakeCopy);
++        self.repeated_ranges.retain(|(id, ..)| *id != space_id);
++        if self.repeated_ranges.is_empty() {
++            self.repeated_ranges = Vec::new();
++        }
+         if space_id == SpaceId::Initial {
+             // No longer needed
+             if let ConnectionSide::Client { token, .. } = &mut self.side {
+@@ -2412,6 +2541,117 @@
+     }
+
+     fn handle_decode(
++        &mut self,
++        now: Instant,
++        remote: SocketAddr,
++        ecn: Option<EcnCodepoint>,
++        partial_decode: PartialDecode,
++    ) {
++        if self.is_handshaking() && remote == self.path.remote {
++            // A separate 0-RTT packet can overtake the last Initial carrying
++            // ClientHello. On resumption the server's Handshake and 1-RTT
++            // replies can likewise overtake fragments of ServerHello.
++            if self.side.is_server()
++                && self.highest_space == SpaceId::Initial
++                && partial_decode.is_0rtt()
++            {
++                self.defer_packet(now, ecn, partial_decode, 4, Duration::from_millis(5));
++                return;
++            }
++            if self.side.is_client()
++                && self.has_0rtt()
++                && !partial_decode.is_0rtt()
++                && let Some(space) = partial_decode.space()
++                && space > self.highest_space
++            {
++                // Reserve four slots for Handshake packets even if short
++                // headers arrive first. These limits cover ciphertext only.
++                if space != SpaceId::Data
++                    || self
++                        .pending_keys
++                        .iter()
++                        .filter(|(p, _)| !p.has_long_header())
++                        .count()
++                        < 8
++                {
++                    self.defer_packet(now, ecn, partial_decode, 12, Duration::from_millis(1500));
++                }
++                return;
++            }
++        }
++
++        let previous = self.highest_space;
++        self.decode_received(now, remote, ecn, partial_decode);
++        if self.highest_space > previous && !self.pending_keys.is_empty() {
++            self.process_pending_keys(now);
++        }
++    }
++
++    fn defer_packet(
++        &mut self,
++        now: Instant,
++        ecn: Option<EcnCodepoint>,
++        packet: PartialDecode,
++        limit: usize,
++        timeout: Duration,
++    ) {
++        if packet.len() > 1500
++            || self.pending_keys.len() >= limit
++            || self.timers.is_expired(Timer::KeyWait, now)
++        {
++            return;
++        }
++        if self.pending_keys.is_empty() {
++            self.timers.set(Timer::KeyWait, now + timeout);
++            if self.side.is_client() && self.highest_space == SpaceId::Initial {
++                self.repeat_handshake_crypto();
++            }
++        }
++        self.pending_keys.push((packet.into_compact(), ecn));
++    }
++
++    #[cfg(test)]
++    pub(crate) fn pending_key_count(&self) -> usize {
++        assert_eq!(
++            self.timers.get(Timer::KeyWait).is_some(),
++            !self.pending_keys.is_empty()
++        );
++        self.pending_keys.len()
++    }
++
++    fn process_pending_keys(&mut self, now: Instant) {
++        if self.timers.is_expired(Timer::KeyWait, now)
++            || (self.side.is_server() && self.zero_rtt_crypto.is_none())
++        {
++            self.pending_keys = Vec::new();
++            self.timers.stop(Timer::KeyWait);
++            return;
++        }
++
++        // Handshake packets can unlock Data keys during this very pass.
++        // Preserve arrival order within each space and the original deadline
++        // if only Handshake keys are ready. Never count UDP/path credit twice.
++        for space in [SpaceId::Handshake, SpaceId::Data] {
++            if self.side.is_client() && self.spaces[space].crypto.is_none() {
++                continue;
++            }
++            while let Some(i) = self
++                .pending_keys
++                .iter()
++                .position(|(p, _)| p.space() == Some(space))
++            {
++                let (packet, ecn) = self.pending_keys.remove(i);
++                self.decode_received(now, self.path.remote, ecn, packet);
++                // close_common clears any remaining packets on failure.
++            }
++        }
++        if self.pending_keys.is_empty() {
++            self.pending_keys = Vec::new();
++            self.timers.stop(Timer::KeyWait);
++        }
++    }
++
++    fn decode_received(
+         &mut self,
+         now: Instant,
+         remote: SocketAddr,
+@@ -2723,6 +2963,8 @@
+                 }
+
+                 trace!("retrying with CID {}", rem_cid);
++                self.pending_keys = Vec::new();
++                self.timers.stop(Timer::KeyWait);
+                 let client_hello = state.client_hello.take().unwrap();
+                 self.retry_src_cid = Some(rem_cid);
+                 self.rem_cids.update_initial_cid(rem_cid);
+@@ -2930,6 +3172,7 @@
+         debug_assert_ne!(packet.header.space(), SpaceId::Data);
+         let payload_len = packet.payload.len();
+         let mut ack_eliciting = false;
++        let mut duplicate_initial = false;
+         for result in frame::Iter::new(packet.payload.freeze())? {
+             let frame = result?;
+             let span = match frame {
+@@ -2946,6 +3189,11 @@
+             match frame {
+                 Frame::Padding | Frame::Ping => {}
+                 Frame::Crypto(frame) => {
++                    duplicate_initial |= self.side.is_server()
++                        && packet.header.space() == SpaceId::Initial
++                        && !frame.data.is_empty()
++                        && frame.offset + frame.data.len() as u64
++                            <= self.spaces[SpaceId::Initial].crypto_stream.bytes_read();
+                     self.read_crypto(packet.header.space(), &frame, payload_len)?;
+                 }
+                 Frame::Ack(ack) => {
+@@ -2975,6 +3223,10 @@
+                 .set_immediate_ack_required();
+         }
+
++        // Apply all ACK frames first, even when they follow CRYPTO.
++        if duplicate_initial {
++            self.repeat_handshake_crypto();
++        }
+         self.write_crypto();
+         Ok(())
+     }
+@@ -3608,6 +3860,7 @@
                  false => break,
              }
          }
@@ -172,7 +521,15 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
          if self.datagrams.send_blocked && sent_datagrams {
              self.events.push_back(Event::DatagramsUnblocked);
              self.datagrams.send_blocked = false;
-@@ -4376,6 +4397,7 @@
+@@ -3735,6 +3988,7 @@
+
+     fn close_common(&mut self) {
+         trace!("connection closed");
++        self.pending_keys = Vec::new();
+         for &timer in &Timer::VALUES {
+             self.timers.stop(timer);
+         }
+@@ -4376,6 +4630,7 @@
      /// Whether the packet contains non-retransmittable frames (like datagrams)
      non_retransmits: bool,
      requires_padding: bool,
@@ -180,3 +537,526 @@ diff --git a/src/connection/mod.rs b/src/connection/mod.rs
  }
 
  impl SentFrames {
+diff --git a/src/connection/timer.rs b/src/connection/timer.rs
+--- a/src/connection/timer.rs
++++ b/src/connection/timer.rs
+@@ -20,10 +20,14 @@
+     PushNewCid = 7,
+     /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
+     MaxAckDelay = 8,
++    /// Expire ciphertext waiting for handshake or application keys.
++    KeyWait = 9,
++    /// Optional one-shot server handshake redundancy on resumption.
++    HandshakeCopy = 10,
+ }
+
+ impl Timer {
+-    pub(crate) const VALUES: [Self; 9] = [
++    pub(crate) const VALUES: [Self; 11] = [
+         Self::LossDetection,
+         Self::Idle,
+         Self::Close,
+@@ -33,13 +37,15 @@
+         Self::Pacing,
+         Self::PushNewCid,
+         Self::MaxAckDelay,
++        Self::KeyWait,
++        Self::HandshakeCopy,
+     ];
+ }
+
+ /// A table of data associated with each distinct kind of `Timer`
+ #[derive(Debug, Copy, Clone, Default)]
+ pub(crate) struct TimerTable {
+-    data: [Option<Instant>; 10],
++    data: [Option<Instant>; 11],
+ }
+
+ impl TimerTable {
+diff --git a/src/packet.rs b/src/packet.rs
+--- a/src/packet.rs
++++ b/src/packet.rs
+@@ -60,6 +60,12 @@
+     /// The underlying partially-decoded packet data
+     pub(crate) fn data(&self) -> &[u8] {
+         self.buf.get_ref()
++    }
++
++    /// Detach a retained packet from a potentially much larger receive batch.
++    pub(crate) fn into_compact(mut self) -> Self {
++        *self.buf.get_mut() = BytesMut::from(self.data());
++        self
+     }
+
+     pub(crate) fn initial_header(&self) -> Option<&ProtectedInitialHeader> {
+diff --git a/src/tests/mod.rs b/src/tests/mod.rs
+--- a/src/tests/mod.rs
++++ b/src/tests/mod.rs
+@@ -839,6 +839,467 @@
+     assert_eq!(pair.server_conn_mut(server_ch).bytes_in_flight(), 0);
+     assert!(pair.client_conn_mut(client_ch).using_ecn());
+     assert!(pair.server_conn_mut(server_ch).using_ecn());
++}
++
++/// Force a fragmented ClientHello under both ring and AWS-LC, then deliver
++/// standalone 0-RTT packets before the remaining Initial datagrams.
++fn reordered_zero_rtt(bytes: usize, wait_ms: u64, expire_timer: bool) -> u64 {
++    let alpn = vec![b"test".to_vec()];
++    let server = ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(alpn.clone())));
++    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server);
++    let mut protocols = alpn;
++    protocols.extend((1..=6).map(|i| vec![i; 200]));
++    let mut config = ClientConfig::new(Arc::new(client_crypto_with_alpn(protocols)));
++    let mut transport = TransportConfig::default();
++    transport.initial_rtt(Duration::from_millis(1));
++    config.transport_config(Arc::new(transport));
++    let (first, _) = pair.connect_with(config.clone());
++    let now = pair.time;
++    pair.client_conn_mut(first)
++        .close(now, VarInt(0), Bytes::new());
++    pair.drive();
++
++    let client = pair.begin_connect(config);
++    assert!(pair.client_conn_mut(client).has_0rtt());
++    pair.drive_client();
++    assert!(pair.server.inbound.len() >= 2);
++    let mut rest = pair.server.inbound.split_off(1);
++    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
++    assert_eq!(
++        pair.client_send(client, stream).write(&vec![42; bytes]),
++        Ok(bytes)
++    );
++    pair.drive_client();
++    assert!(pair.server.inbound.len() >= 2);
++    let duplicate = pair.server.inbound[1].clone();
++    // The endpoint consumes the first Initial before the Connection exists.
++    let received = pair.server.inbound.len() - 1 + rest.len() + 1;
++    pair.drive_server();
++    let server = pair.server.assert_accept();
++    assert_eq!(pair.server_conn_mut(server).stats().frame_rx.stream, 0);
++
++    pair.time += Duration::from_millis(wait_ms);
++    if expire_timer {
++        let now = pair.time;
++        pair.server_conn_mut(server).handle_timeout(now);
++    }
++    for packet in &mut rest {
++        packet.0 = pair.time;
++    }
++    pair.server.inbound.append(&mut rest);
++    pair.drive_server();
++    let stats = pair.server_conn_mut(server).stats();
++    assert!(pair.server_conn_mut(server).is_handshaking());
++
++    // A duplicate after keys arrive must not deliver a stream frame twice.
++    pair.server
++        .inbound
++        .push_back((pair.time, duplicate.1, duplicate.2));
++    pair.drive_server();
++    let after = pair.server_conn_mut(server).stats();
++    assert_eq!(after.udp_rx.datagrams, received as u64);
++    assert_eq!(after.frame_rx.stream, stats.frame_rx.stream.max(1));
++    stats.frame_rx.stream
++}
++
++#[test]
++fn zero_rtt_overtakes_client_hello() {
++    assert_eq!(reordered_zero_rtt(1, 1, false), 1);
++    assert_eq!(reordered_zero_rtt(7000, 1, false), 4);
++}
++
++#[test]
++fn zero_rtt_buffer_expires() {
++    // The Initial may be processed before the runtime dispatches the timer.
++    for fire in [false, true] {
++        assert_eq!(reordered_zero_rtt(1, 5, fire), 0);
++    }
++}
++
++/// Deliver an actual resumed server flight in reverse encryption-level
++/// order. No packets can be retransmitted while this test drives the client.
++fn reordered_server_flight(wait_ms: u64, fire_timer: bool) {
++    let mut transport = TransportConfig::default();
++    transport.initial_rtt(Duration::from_millis(1));
++    let transport = Arc::new(transport);
++    let mut server = server_config();
++    server.transport_config(transport.clone());
++    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server);
++    let mut config = client_config();
++    config.transport_config(transport);
++    let (first, _) = pair.connect_with(config.clone());
++    let now = pair.time;
++    pair.client_conn_mut(first)
++        .close(now, VarInt(0), Bytes::new());
++    pair.drive();
++
++    let client = pair.begin_connect(config);
++    assert!(pair.client_conn_mut(client).has_0rtt());
++    pair.drive_client();
++    pair.drive_server();
++    let server = pair.server.assert_accept();
++    let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
++    pair.server_send(server, stream).write(b"reply").unwrap();
++    pair.drive_server();
++
++    // Separate coalesced packets without changing the protected bytes.
++    let cid_len = (pair
++        .client
++        .endpoint
++        .config()
++        .connection_id_generator_factory)()
++    .cid_len();
++    let mut initial = Vec::new();
++    let mut handshake = Vec::new();
++    let mut data = Vec::new();
++    while let Some((_, _, datagram)) = pair.client.inbound.pop_front() {
++        let mut rest = Some(datagram);
++        while let Some(bytes) = rest {
++            let (packet, tail) = PartialDecode::new(
++                bytes,
++                &FixedLengthConnectionIdParser::new(cid_len),
++                DEFAULT_SUPPORTED_VERSIONS,
++                true,
++            )
++            .unwrap();
++            match packet.space().unwrap() {
++                SpaceId::Initial => initial.push(packet),
++                SpaceId::Handshake => handshake.push(packet),
++                SpaceId::Data => data.push(packet),
++            }
++            rest = tail;
++        }
++    }
++    assert!(!initial.is_empty() && !handshake.is_empty() && !data.is_empty());
++    let remote = pair.server.addr;
++    let now = pair.time;
++    let conn = pair.client_conn_mut(client);
++    let deliver = |conn: &mut Connection, now, first_decode| {
++        conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
++            DatagramConnectionEvent {
++                now,
++                remote,
++                ecn: None,
++                first_decode,
++                remaining: None,
++            },
++        )));
++    };
++    // Fill the short-header quota. Later Handshake packets still need room.
++    for packet in data.iter().cycle().take(16) {
++        deliver(conn, now, packet.clone());
++    }
++    assert_eq!(conn.pending_key_count(), 8);
++    let later = now + Duration::from_millis(wait_ms);
++    for packet in &handshake {
++        deliver(
++            conn,
++            now + Duration::from_millis(wait_ms / 2),
++            packet.clone(),
++        );
++    }
++    assert!(conn.is_handshaking());
++    assert_eq!(conn.stats().frame_rx.stream, 0);
++    assert!(conn.pending_key_count() > 8);
++    if fire_timer {
++        conn.handle_timeout(later);
++        assert_eq!(conn.pending_key_count(), 0);
++    }
++    let datagrams = conn.stats().udp_rx.datagrams + initial.len() as u64;
++    for packet in initial {
++        deliver(conn, later, packet);
++    }
++    assert_eq!(conn.stats().udp_rx.datagrams, datagrams);
++    assert_eq!(conn.pending_key_count(), 0);
++    if wait_ms >= 1500 {
++        assert!(conn.is_handshaking());
++        for packet in handshake {
++            deliver(conn, later, packet);
++        }
++        assert_eq!(conn.stats().frame_rx.stream, 0);
++    }
++    assert!(conn.accepted_0rtt());
++    assert!(!conn.is_handshaking());
++    assert_eq!(conn.stats().frame_rx.stream, u64::from(wait_ms < 1500));
++    for packet in data {
++        deliver(conn, later, packet);
++    }
++    assert_eq!(conn.stats().frame_rx.stream, 1);
++    let mut recv = pair.client_recv(client, stream);
++    let mut chunks = recv.read(true).unwrap();
++    assert_eq!(
++        chunks.next(usize::MAX).unwrap().unwrap().bytes,
++        b"reply"[..]
++    );
++    let _ = chunks.finalize();
++}
++
++fn resumed_flight(delay: Option<Duration>) -> (Pair, ConnectionHandle, ConnectionHandle) {
++    let mut transport = TransportConfig::default();
++    transport
++        .initial_rtt(Duration::from_millis(15))
++        .handshake_copy_delay(delay);
++    let mut server = server_config();
++    server.transport_config(Arc::new(transport));
++    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server);
++    let mut config = client_config();
++    let mut ct = TransportConfig::default();
++    ct.initial_rtt(Duration::from_millis(15));
++    config.transport_config(Arc::new(ct));
++    let (first, _) = pair.connect_with(config.clone());
++    let now = pair.time;
++    pair.client_conn_mut(first)
++        .close(now, VarInt(0), Bytes::new());
++    pair.drive();
++    let client = pair.begin_connect(config);
++    assert!(pair.client_conn_mut(client).has_0rtt());
++    pair.drive_client();
++    pair.drive_server();
++    let server = pair.server.assert_accept();
++    assert!(pair.server_conn_mut(server).has_0rtt());
++    (pair, client, server)
++}
++
++#[test]
++fn resumed_handshake_copy_recovers_lost_flight_once() {
++    let delay = Duration::from_millis(10);
++    let (mut pair, client, server) = resumed_flight(Some(delay));
++    let original = mem::take(&mut pair.client.inbound);
++    assert!(!original.is_empty());
++    let before = pair.server_conn_mut(server).stats().frame_tx;
++    pair.time += delay - Duration::from_millis(1);
++    pair.drive_server();
++    assert_eq!(
++        pair.server_conn_mut(server).stats().frame_tx.crypto,
++        before.crypto
++    );
++    pair.client.inbound.clear();
++    pair.time += Duration::from_millis(1);
++    pair.drive_server();
++    assert!(!pair.client.inbound.is_empty());
++    assert_ne!(pair.client.inbound[0].2, original[0].2);
++    let after = pair.server_conn_mut(server).stats().frame_tx;
++    assert!(after.crypto > before.crypto);
++    assert_eq!(after.stream, before.stream);
++    pair.time += delay;
++    pair.drive_server();
++    assert_eq!(
++        pair.server_conn_mut(server).stats().frame_tx.crypto,
++        after.crypto
++    );
++    pair.drive_client();
++    assert!(pair.client_conn_mut(client).accepted_0rtt());
++    pair.drive_server();
++    assert!(!pair.server_conn_mut(server).is_handshaking());
++}
++
++#[test]
++fn resumed_handshake_copy_disabled_or_cancelled_on_progress() {
++    for delay in [None, Some(Duration::from_millis(10))] {
++        let (mut pair, _, server) = resumed_flight(delay);
++
++        if delay.is_some() {
++            pair.drive_client();
++            pair.drive_server();
++            assert!(!pair.server_conn_mut(server).is_handshaking());
++        } else {
++            pair.client.inbound.clear();
++        }
++        let before = pair.server_conn_mut(server).stats().frame_tx.crypto;
++        pair.time += Duration::from_millis(15);
++        pair.drive_server();
++        assert_eq!(pair.server_conn_mut(server).stats().frame_tx.crypto, before);
++    }
++}
++
++#[test]
++fn resumed_handshake_recovers_on_early_short_header() {
++    let (mut pair, client, server) = resumed_flight(None);
++    // Lose the entire server flight. Only a later application packet arrives.
++    pair.client.inbound.clear();
++    let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
++    pair.server_send(server, stream).write(b"reply").unwrap();
++    pair.time += Duration::from_millis(5);
++    pair.drive_server();
++    let packet = pair.client.inbound.back().unwrap().clone();
++    assert_eq!(packet.2[0] & 0x80, 0);
++    let before = pair.client_conn_mut(client).stats().frame_tx.crypto;
++    pair.drive_client();
++    let repeated = pair.client_conn_mut(client).stats().frame_tx.crypto;
++    assert!(repeated > before);
++    pair.client.inbound.push_back(packet);
++    pair.drive_client();
++    assert_eq!(
++        pair.client_conn_mut(client).stats().frame_tx.crypto,
++        repeated
++    );
++    let server_before = pair.server_conn_mut(server).stats().frame_tx.crypto;
++    pair.drive_server();
++    assert!(pair.server_conn_mut(server).stats().frame_tx.crypto > server_before);
++    pair.drive_client();
++    assert!(pair.client_conn_mut(client).accepted_0rtt());
++    assert_eq!(pair.client_conn_mut(client).stats().frame_rx.stream, 1);
++}
++
++#[test]
++fn resumed_handshake_pto_probes_both_spaces() {
++    let (mut pair, client, server) = resumed_flight(None);
++    // Lose the datagram carrying Handshake, including any coalesced
++    // Initial fragment. A large ServerHello can span several datagrams.
++    let cid_len = (pair
++        .client
++        .endpoint
++        .config()
++        .connection_id_generator_factory)()
++    .cid_len();
++    let mut dropped = 0;
++    pair.client.inbound.retain(|(_, _, datagram)| {
++        let mut rest = Some(datagram.clone());
++        while let Some(bytes) = rest {
++            let (packet, tail) = PartialDecode::new(
++                bytes,
++                &FixedLengthConnectionIdParser::new(cid_len),
++                DEFAULT_SUPPORTED_VERSIONS,
++                true,
++            )
++            .unwrap();
++            if packet.space() == Some(SpaceId::Handshake) {
++                dropped += 1;
++                return false;
++            }
++            rest = tail;
++        }
++        true
++    });
++    assert_eq!(dropped, 1);
++    pair.drive_client();
++    pair.drive_server();
++    pair.client.inbound.clear();
++    let before = pair.server_conn_mut(server).stats().frame_tx.crypto;
++    // At most 3 times the configured initial RTT.
++    pair.time += Duration::from_millis(46);
++    pair.drive_server();
++    let after = pair.server_conn_mut(server).stats().frame_tx.crypto;
++    assert!(after >= before + 2);
++    pair.drive_client();
++    assert!(pair.client_conn_mut(client).accepted_0rtt());
++}
++
++#[test]
++fn resumed_handshake_ack_cancels_pending_copy() {
++    let delay = Duration::from_millis(10);
++    let (mut pair, client, server) = resumed_flight(Some(delay));
++    // Trigger the copy without polling for transmission. Deliver the original
++    // server Initial alone so its ACK races the queued Initial copy.
++    let cid_len = (pair
++        .client
++        .endpoint
++        .config()
++        .connection_id_generator_factory)()
++    .cid_len();
++    let mut delivered = 0;
++    while let Some((_, _, datagram)) = pair.client.inbound.pop_front() {
++        let mut rest = Some(datagram);
++        while let Some(bytes) = rest {
++            let (packet, tail) = PartialDecode::new(
++                bytes,
++                &FixedLengthConnectionIdParser::new(cid_len),
++                DEFAULT_SUPPORTED_VERSIONS,
++                true,
++            )
++            .unwrap();
++            if packet.space() == Some(SpaceId::Initial) {
++                let now = pair.time;
++                let remote = pair.server.addr;
++                pair.client_conn_mut(client).handle_event(ConnectionEvent(
++                    ConnectionEventInner::Datagram(DatagramConnectionEvent {
++                        now,
++                        remote,
++                        ecn: None,
++                        first_decode: packet,
++                        remaining: None,
++                    }),
++                ));
++                delivered += 1;
++            }
++            rest = tail;
++        }
++    }
++    assert!(delivered > 0);
++    pair.drive_client();
++    pair.time += delay;
++    let now = pair.time;
++    let conn = pair.server_conn_mut(server);
++    let before = conn.stats().frame_tx.crypto;
++    conn.handle_timeout(now);
++    pair.drive_server();
++    // Only Handshake CRYPTO remains, and the client can finish with it.
++    assert_eq!(
++        pair.server_conn_mut(server).stats().frame_tx.crypto,
++        before + 1
++    );
++    pair.drive_client();
++    assert!(pair.client_conn_mut(client).accepted_0rtt());
++}
++
++#[test]
++fn resumed_client_reorders_server_flight() {
++    reordered_server_flight(700, false);
++}
++
++#[test]
++fn resumed_client_expires_server_flight() {
++    for fire in [false, true] {
++        reordered_server_flight(1500, fire);
++    }
++}
++
++#[test]
++fn resumed_client_clears_pending_keys_on_retry_and_close() {
++    let mut server = server_config();
++    server.validation_token.sent(0);
++    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server);
++    let config = client_config();
++    let (first, _) = pair.connect_with(config.clone());
++    let now = pair.time;
++    pair.client_conn_mut(first)
++        .close(now, VarInt(0), Bytes::new());
++    pair.drive();
++    pair.server.handle_incoming = Box::new(validate_incoming);
++    let client = pair.begin_connect(config);
++    assert!(pair.client_conn_mut(client).has_0rtt());
++    pair.drive_client();
++    pair.drive_server();
++
++    let now = pair.time;
++    let remote = pair.server.addr;
++    let queue = |conn: &mut Connection| {
++        let (first_decode, remaining) = PartialDecode::new(
++            BytesMut::from(&[0x40; 40][..]),
++            &FixedLengthConnectionIdParser::new(8),
++            DEFAULT_SUPPORTED_VERSIONS,
++            true,
++        )
++        .unwrap();
++        conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
++            DatagramConnectionEvent {
++                now,
++                remote,
++                ecn: None,
++                first_decode,
++                remaining,
++            },
++        )));
++        assert_eq!(conn.pending_key_count(), 1);
++    };
++    queue(pair.client_conn_mut(client));
++    pair.drive_client();
++    let conn = pair.client_conn_mut(client);
++    assert_eq!(conn.stats().frame_rx.crypto, 0);
++    assert_eq!(conn.pending_key_count(), 0);
++    queue(conn);
++    conn.close(now, VarInt(0), Bytes::new());
++    assert_eq!(conn.pending_key_count(), 0);
+ }
+
+ #[test]

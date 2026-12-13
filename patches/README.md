@@ -11,6 +11,52 @@ Normal Wind builds use crates.io. Only maintainers rebuilding a fork need Git, [
 | `quinn` | The pinned Tipuch/quinn commit already includes BBRv3. | `0.1.0-<short SHA>.N` |
 | `rustls` | Experimental QUIC early exporter. Verify locally with `uv run patches/publish.py rustls`. The early-auth overlay applies this same patch under the original crate name for type compatibility. | `0.23.48-1` (unpublished) |
 
+## Experimental Quinn early authentication
+
+Run `uv run patches/early-auth/prepare.py` from the Wind root and pass
+`--config patches/early-auth.toml` to Cargo. If the patch changed, move the
+stale generated crate named by the script aside before preparing it again.
+
+In this overlay a server waiting for a fragmented ClientHello can hold up to
+four encrypted 0-RTT packets of at most 1,500 bytes each from the original
+peer. The first buffered packet starts a 5 ms timer. As soon as keys are
+available, Quinn processes the packets through its normal decryption and
+duplicate checks. Expiry, rejection or connection closure discards the queue.
+
+A client attempting 0-RTT resumption can also hold encrypted Handshake and
+1-RTT packets that arrive before their keys. The limit is 12 packets per
+connection, each at most 1,500 bytes, with at most eight 1-RTT packets.
+The first queued packet starts a 1,500 ms deadline. New keys release eligible
+packets immediately, in arrival order within each encryption level. Processing
+Handshake packets first can unlock 1-RTT packets in the same pass. A valid
+Retry, expiry or connection closure clears the queue.
+
+These buffers handle reordering within a connection. Early data remains
+replayable across connections.
+
+### Recovering a resumed handshake
+
+During 0-RTT resumption, the client can repeat unacknowledged Initial CRYPTO
+when it receives Handshake or 1-RTT packets before obtaining Handshake keys.
+The server can respond to duplicate Initial CRYPTO in the same way. When
+both encryption levels have ack-eliciting packets in flight, Quinn splits
+its two PTO probes between Initial and Handshake. See
+[RFC 9002 sections 6.2.3 and 6.2.4](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.3).
+
+The experimental Wind TUIC server also supports an optional proactive copy.
+With the overlay, Quinn, 0-RTT and early authentication enabled, set
+`WIND_TUIC_HANDSHAKE_COPY_MS=10` in the server environment to schedule it
+10 ms after sending the first handshake flight. The value is an unsigned
+16-bit millisecond count. Zero schedules an immediate copy. Unset the variable
+to disable the timer. Ordinary packet loss recovery remains active.
+
+The timer and the early loss signal share a single attempt per endpoint
+per connection, limited to eight CRYPTO frames and 2,400 bytes of CRYPTO
+payload. Packet headers and padding cost extra. The copy uses fresh packet
+numbers and the original offsets, subject to normal congestion control,
+pacing and amplification limits. It does not duplicate application frames
+or start another connection. Even a lossless path can incur the extra traffic.
+
 ## Check a change
 
 From the Wind root, run `uv run patches/publish.py` to check all groups or `uv run patches/publish.py quiche` to check one. The script fetches a temporary checkout, applies the patches in order, rewrites package names and sibling dependencies, then runs `cargo package --workspace` with build verification. Nothing is uploaded. CI adds `--locked` to compare the resulting versions with Wind's `Cargo.lock`.
