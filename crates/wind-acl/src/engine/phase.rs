@@ -87,7 +87,8 @@ struct IndexedRun {
 	dst: Option<GeoIpMap>,
 	src_ports: Option<PortMap>,
 	dst_ports: Option<PortMap>,
-	verdicts: Vec<Verdict>,
+	// A Vec collected in place can retain the much larger IrRule buffer.
+	verdicts: Box<[Verdict]>,
 }
 
 impl IndexedRun {
@@ -183,6 +184,23 @@ impl IndexedRun {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn indexed_verdicts_do_not_retain_spare_rule_capacity() {
+		let mut rules = Vec::with_capacity(128);
+		rules.extend((1..=5).map(|port| IrRule {
+			matches: Match::Port {
+				side: Side::Dst,
+				range: port..=port,
+			},
+			stmts: vec![],
+			verdict: Verdict::Forward(format!("out-{port}")),
+		}));
+		let run = IndexedRun::build(rules, None).unwrap();
+		let verdicts: Vec<_> = run.verdicts.into();
+		assert_eq!(verdicts.len(), 5);
+		assert_eq!(verdicts.capacity(), verdicts.len());
+	}
 
 	#[test]
 	fn standalone_port_run_agrees_with_ordered_rules_without_geodata() {
