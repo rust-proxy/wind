@@ -93,6 +93,81 @@ fn clash_yaml_preserves_behavior_and_rejects_wrong_schema() {
 	assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn mapped_classical_cidr_runs_match_individual_rules() {
+	use std::sync::Arc;
+
+	use wind_rule::{MatchContext, Rule};
+
+	let lines = [
+		"IP-CIDR,192.0.2.128/25,no-resolve",
+		"IP-CIDR6,2001:db8::/32,no-resolve",
+		"IP-CIDR,192.0.2.0/25,no-resolve",
+		"IP-CIDR6,::ffff:203.0.113.0/120,no-resolve",
+		"SRC-IP-CIDR,10.0.0.0/8",
+		"SRC-IP-CIDR,172.16.0.0/12",
+		"AND,((DST-PORT,443),(OR,((IP-CIDR,198.51.100.0/25),(IP-CIDR,198.51.100.128/25)))),no-resolve",
+		"IP-CIDR,127.0.0.1/32,no-resolve",
+	];
+	let rules: Vec<_> = lines
+		.iter()
+		.map(|line| {
+			let body = line.strip_suffix(",no-resolve").unwrap_or(line);
+			Rule::parse(&format!("{body},hit")).unwrap()
+		})
+		.collect();
+	for (format, input) in [
+		#[cfg(feature = "clash-text")]
+		(Format::ClashText(Behavior::Classical), lines.join("\n")),
+		#[cfg(feature = "clash-yaml")]
+		(
+			Format::ClashYaml(Behavior::Classical),
+			format!("payload:\n  - '{}'\n", lines.join("'\n  - '")),
+		),
+	] {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("geo.rkyv");
+		drop(
+			GeoData::builder()
+				.rule_set_bytes("net", format, input.as_bytes())
+				.open_or_build(&path)
+				.unwrap(),
+		);
+		let db = Arc::new(GeoData::open(&path).unwrap());
+		assert!(!db.rule_set_has_ip("net"));
+		let program = db.try_bind_rule_program("net").unwrap().unwrap();
+		for src in ["", "10.1.2.3", "::ffff:172.31.255.255", "192.0.2.1"] {
+			for dst in [
+				"",
+				"192.0.2.0",
+				"192.0.2.255",
+				"::ffff:192.0.2.128",
+				"2001:db8::1",
+				"203.0.113.1",
+				"::ffff:203.0.113.1",
+				"198.51.100.1",
+				"127.0.0.1",
+				"10.1.2.3",
+			] {
+				for port in [80, 443] {
+					let ctx = MatchContext {
+						src_ip: src.parse().ok(),
+						dst_ip: dst.parse().ok(),
+						dst_port: Some(port),
+						..Default::default()
+					};
+					assert_eq!(
+						program.matches(&ctx),
+						rules.iter().any(|r| r.matches(&ctx)),
+						"{format:?} {ctx:?}"
+					);
+				}
+			}
+		}
+	}
+}
+
 #[cfg(feature = "sing-box-json")]
 #[test]
 fn sing_json_unions_scalars_lists_and_nested_or() {

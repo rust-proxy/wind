@@ -30,6 +30,19 @@ impl SiteDomains {
 	}
 }
 
+impl IpRanges {
+	pub(super) fn add_network(&mut self, net: IpNet) {
+		match net {
+			IpNet::V4(net) => self
+				.v4
+				.push(crate::ranges::v4::cidr_range(net.addr().into(), net.prefix_len().into())),
+			IpNet::V6(net) => self
+				.v6
+				.push(crate::ranges::v6::cidr_range(net.addr().into(), net.prefix_len().into())),
+		}
+	}
+}
+
 impl RuleSet {
 	pub fn new() -> Self {
 		Self::default()
@@ -56,21 +69,8 @@ impl RuleSet {
 	}
 
 	pub fn ip_cidr(mut self, net: IpNet) -> Self {
-		self.add_network(net);
+		self.networks.add_network(net);
 		self
-	}
-
-	pub(super) fn add_network(&mut self, net: IpNet) {
-		match net {
-			IpNet::V4(net) => self
-				.networks
-				.v4
-				.push(crate::ranges::v4::cidr_range(net.addr().into(), net.prefix_len().into())),
-			IpNet::V6(net) => self
-				.networks
-				.v6
-				.push(crate::ranges::v6::cidr_range(net.addr().into(), net.prefix_len().into())),
-		}
 	}
 
 	pub fn has_networks(&self) -> bool {

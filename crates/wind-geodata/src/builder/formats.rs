@@ -45,13 +45,13 @@ impl RuleSetFormat {
 			Self::ClashYaml(kind) => match kind {
 				ClashBehavior::Domain => b"yaml:domain:1",
 				ClashBehavior::IpCidr => b"yaml:ip:1",
-				ClashBehavior::Classical => b"yaml:classical:1",
+				ClashBehavior::Classical => b"yaml:classical:2",
 			},
 			#[cfg(feature = "clash-text")]
 			Self::ClashText(kind) => match kind {
 				ClashBehavior::Domain => b"text:domain:1",
 				ClashBehavior::IpCidr => b"text:ip:1",
-				ClashBehavior::Classical => b"text:classical:1",
+				ClashBehavior::Classical => b"text:classical:2",
 			},
 			#[cfg(feature = "sing-box-json")]
 			Self::SingBoxJson => b"sing-json:1",
@@ -142,7 +142,7 @@ fn network(set: &mut RuleSet, raw: &str) -> Result<(), GeoDataError> {
 		.parse::<ipnet::IpNet>()
 		.or_else(|_| raw.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
 		.map_err(|_| invalid(format!("invalid CIDR {raw:?}")))?;
-	set.add_network(net);
+	set.networks.add_network(net);
 	Ok(())
 }
 

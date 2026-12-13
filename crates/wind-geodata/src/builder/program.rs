@@ -46,7 +46,7 @@ impl Exits {
 
 pub(super) fn compile(expr: Expr) -> Result<Program> {
 	let mut c = Compiler::default();
-	c.expr(expr, Exits { hit: 1, miss: 0 })?;
+	c.expr(expr, Exits { hit: 1, miss: 0 }, false)?;
 	let mut selectors: Vec<_> = c.selectors.into_iter().collect();
 	selectors.sort_unstable_by_key(|(_, id)| *id);
 	Ok(Program {
@@ -73,13 +73,17 @@ impl Compiler {
 		children: Vec<T>,
 		all: bool,
 		mut exits: Exits,
-		compile: impl Fn(&mut Self, T, Exits) -> Result<u32>,
+		compile: impl Fn(&mut Self, T, Exits, bool) -> Result<u32>,
 	) -> Result<u32> {
 		if children.is_empty() {
 			return Err(GeoDataError::Decode("empty rule group".into()));
 		}
+		// Only a preceding sibling in this OR can extend its successor.
+		// An inherited miss exit may also be reachable from outside the group.
+		let mut extend_or = false;
 		for child in children.into_iter().rev() {
-			let entry = compile(self, child, exits)?;
+			let entry = compile(self, child, exits, extend_or)?;
+			extend_or = !all;
 			if all {
 				exits.hit = entry;
 			} else {
@@ -89,16 +93,16 @@ impl Compiler {
 		Ok(if all { exits.hit } else { exits.miss })
 	}
 
-	fn expr(&mut self, expr: Expr, exits: Exits) -> Result<u32> {
+	fn expr(&mut self, expr: Expr, exits: Exits, extend_or: bool) -> Result<u32> {
 		match expr {
 			Expr::All(children) => self.group(children, true, exits, Self::expr),
 			Expr::Any(children) => self.group(children, false, exits, Self::expr),
-			Expr::Not(child) => self.expr(*child, exits.inverted()),
+			Expr::Not(child) => self.expr(*child, exits.inverted(), false),
 			Expr::Source(set) => self.rows(set, exits, Operand::Source),
 			Expr::Destination(set) => self.rows(set, exits, Operand::Destination),
 			Expr::Port { source, start, end } => self.emit(Test::Port { source, start, end }, exits, false),
 			Expr::Network(net) => self.emit(Test::Network { tcp: net == "tcp" }, exits, false),
-			Expr::Classical(line) => self.classical(parse(&line)?, exits, true),
+			Expr::Classical(line) => self.classical(parse(&line)?, exits, true, extend_or),
 		}
 	}
 
@@ -135,7 +139,28 @@ impl Compiler {
 		self.emit(Test::External(id), exits, resolve)
 	}
 
-	fn classical(&mut self, rule: Rule, exits: Exits, resolve: bool) -> Result<u32> {
+	fn cidr(&mut self, net: ipnet::IpNet, source: bool, resolve: bool, exits: Exits, extend_or: bool) -> Result<u32> {
+		// Emission is backwards. A compatible next test has the same true
+		// exit and owns the last IP row. finish_ips merges its intervals.
+		if extend_or
+			&& let Some(next) = self.steps.last()
+			&& next.hit == exits.hit
+			&& next.resolve == resolve
+			&& matches!(next.test, Test::Address { source: side, classical: true, .. } if side == source)
+			&& let Some(mut row) = self.ips.last_entry()
+		{
+			row.get_mut().add_network(net);
+			return Ok(exits.miss);
+		}
+		let operand = if source {
+			Operand::ClassicalSource
+		} else {
+			Operand::ClassicalDestination { resolve }
+		};
+		self.rows(RuleSet::new().ip_cidr(net), exits, operand)
+	}
+
+	fn classical(&mut self, rule: Rule, exits: Exits, resolve: bool, extend_or: bool) -> Result<u32> {
 		use RuleType::*;
 		if !rule.options.is_empty() && !(rule.options.len() == 1 && rule.no_resolve()) {
 			return Err(GeoDataError::Decode("unsupported classical rule options".into()));
@@ -146,9 +171,11 @@ impl Compiler {
 		let destination = Operand::ClassicalDestination { resolve };
 		let test = match rule.rule_type {
 			And(children) | Or(children) => {
-				return self.group(children, all, exits, |c, child, e| c.classical(child, e, resolve));
+				return self.group(children, all, exits, |c, child, e, extend| {
+					c.classical(child, e, resolve, extend)
+				});
 			}
-			Not(child) => return self.classical(*child, exits.inverted(), resolve),
+			Not(child) => return self.classical(*child, exits.inverted(), resolve, false),
 			GeoSite(tag) => return self.external(Selector::Site(tag), exits, false),
 			GeoIp(tag) => return self.external(Selector::Country(tag, false), exits, resolve),
 			SrcGeoIp(tag) => return self.external(Selector::Country(tag, true), exits, false),
@@ -159,9 +186,9 @@ impl Compiler {
 			DomainKeyword(d) => return self.rows(set.domain_keyword(d), exits, destination),
 			DomainRegex(re) => return self.rows(set.domain_regex(re.as_str()), exits, destination),
 			DomainWildcard(p) => return self.rows(set.domain_regex(p.re.as_str()), exits, destination),
-			IpCidr(net) | IpSuffix(net) => return self.rows(set.ip_cidr(net), exits, destination),
-			IpCidr6(net) => return self.rows(set.ip_cidr(net.into()), exits, destination),
-			SrcIpCidr(net) | SrcIpSuffix(net) => return self.rows(set.ip_cidr(net), exits, Operand::ClassicalSource),
+			IpCidr(net) | IpSuffix(net) => return self.cidr(net, false, resolve, exits, extend_or),
+			IpCidr6(net) => return self.cidr(net.into(), false, resolve, exits, extend_or),
+			SrcIpCidr(net) | SrcIpSuffix(net) => return self.cidr(net, true, false, exits, extend_or),
 			DstPort(p) => Test::Port {
 				source: false,
 				start: p,
@@ -220,4 +247,49 @@ fn parse(line: &str) -> Result<Rule> {
 		return Err(GeoDataError::Decode("invalid classical rule or embedded action".into()));
 	}
 	Ok(rule)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn classical(lines: &[&str]) -> Program {
+		compile(Expr::Any(lines.iter().map(|line| Expr::Classical((*line).into())).collect())).unwrap()
+	}
+
+	#[test]
+	fn classical_cidr_runs_share_one_index_per_side_and_dns_policy() {
+		let p = classical(&[
+			"IP-CIDR,192.0.2.128/25,no-resolve",
+			"IP-CIDR6,2001:db8::/32,no-resolve",
+			"IP-CIDR,192.0.2.0/25,no-resolve",
+			"IP-CIDR,192.0.2.64/26,no-resolve",
+			"SRC-IP-CIDR,10.0.0.0/8",
+			"SRC-IP-CIDR,172.16.0.0/12",
+			"IP-CIDR,203.0.113.0/24",
+			"IP-CIDR,198.51.100.0/24,no-resolve",
+		]);
+		assert_eq!(p.steps.len(), 4);
+		assert_eq!(p.data.geoip.countries.len(), 4);
+		assert_eq!(p.data.geoip.countries[3].v4_len, 1);
+		assert_eq!(p.data.geoip.countries[3].v6_len, 1);
+		assert_eq!(p.data.geoip.countries[2].v4_len, 2);
+		assert_eq!(
+			p.steps.iter().map(|s| s.resolve).collect::<Vec<_>>(),
+			[false, true, false, false]
+		);
+	}
+
+	#[test]
+	fn nested_or_keeps_its_own_miss_exit() {
+		let p = classical(&[
+			"AND,((DST-PORT,443),(OR,((IP-CIDR,192.0.2.0/24),(IP-CIDR,198.51.100.0/24))))",
+			"IP-CIDR,203.0.113.0/24",
+		]);
+		assert_eq!(p.steps.len(), 3);
+		assert_eq!(p.data.geoip.countries.len(), 2);
+		assert_eq!(p.data.geoip.countries[1].v4_len, 2);
+		assert_eq!(p.steps[2].miss, 2);
+		assert_eq!(p.steps[1].miss, 2);
+	}
 }
