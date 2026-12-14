@@ -128,6 +128,10 @@ enum HealthChecks {
 /// according to the configured [`LoadBalanceStrategy`], with optional
 /// periodic health checks.
 ///
+/// Each UDP session uses one child. The dispatcher supplies the first
+/// packet's routed destination in [`FlowContext::target`]. Direct callers
+/// must supply that target too, even if later packets change destinations.
+///
 /// # Health checking
 ///
 /// When not `lazy`, a background task periodically opens a TCP connection
@@ -289,29 +293,7 @@ impl Outbound for LoadBalanceOutbound {
 	}
 
 	async fn handle_udp(&self, ctx: FlowContext, stream: UdpStream) -> eyre::Result<()> {
-		// UDP sessions are routed once (by the dispatcher) and stick to one
-		// handler.  We sample the first packet's target for the selection so
-		// the session is pinned to a single child outbound — matching clash
-		// semantics where the proxy-group decision happens once per session.
-		//
-		// If the stream has no packets yet we can't select; defer to the
-		// first available proxy.  In practice the dispatcher always replays
-		// at least one packet before calling handle_udp.
-		let idx = {
-			// Try to peek the first packet's target without consuming it.
-			// We can't actually peek mpsc, so use a simple fallback: for UDP
-			// we use round-robin regardless of strategy, since the target
-			// for subsequent packets may differ anyway.
-			//
-			// This is a design trade-off — the dispatcher already made the
-			// routing decision based on the first packet's target, but we
-			// don't have access to it here.  Round-robin is a reasonable
-			// default for UDP.
-			let alive = self.alive_indices();
-			let c = self.round_robin_counter.fetch_add(1, Ordering::Relaxed);
-			alive[c % alive.len()]
-		};
-
+		let idx = self.select_index(&ctx.target).await;
 		let span = tracing::debug_span!("lb_udp", proxy_index = idx);
 		async move {
 			tracing::debug!("delegating UDP to proxy {idx}");
@@ -444,6 +426,8 @@ mod tests {
 	use std::sync::atomic::AtomicBool;
 
 	use super::*;
+
+	mod udp_dispatch;
 
 	struct DummyOutbound {
 		_called: AtomicBool,

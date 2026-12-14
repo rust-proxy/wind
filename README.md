@@ -66,6 +66,8 @@ Useful CLI flags:
 | `socks` | Upstream SOCKS5 proxy with optional `UDP ASSOCIATE` (`allow_udp`) |
 | `load-balance` | Proxy group with health checks (`consistent-hashing`, `round-robin`, or `sticky-sessions`) |
 
+Earlier versions always used round-robin for UDP. A `load-balance` group now applies its configured strategy once per UDP session, using the first packet’s destination after routing. Later packets keep the same child even if their destinations change. The default remains `consistent-hashing`, so UDP traffic may shift between nodes after an upgrade. Set `strategy = "round-robin"` in the group to keep the previous rotation.
+
 Every configured listener is required. The CLI logs `All inbounds ready` once every listener has signalled readiness. If a listener fails to start or exits unexpectedly, Wind shuts down the group, reports the inbound tag and cause, and exits with a nonzero status.
 
 HTTP Basic and SOCKS5 username/password authentication share the configured authenticator; listeners requiring a password reject SOCKS4/4a. The first declared outbound acts as the default route.
