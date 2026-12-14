@@ -1,5 +1,5 @@
 [build.env]
-passthrough = ["RUSTFLAGS"]
+passthrough = ["RUSTFLAGS", "RUSTC_BOOTSTRAP"]
 
 # BoringSSL's x86 assembly uses SSE2, also part of Rust's i686 baseline.
 [target.i686-unknown-linux-gnu.env]

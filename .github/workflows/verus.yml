@@ -22,7 +22,7 @@ jobs:
         target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
-      # Verus links against this exact rustc. Only verification needs the override.
+      # Verus links against this exact rustc and also enables verifier-only features.
       RUSTC_BOOTSTRAP: "1"
       CARGO_BUILD_TARGET: ${{ matrix.target }}
     runs-on: ubuntu-24.04

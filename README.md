@@ -34,7 +34,7 @@ Normal builds resolve external dependencies from crates.io without Python or sub
 
 ## Quick start (CLI)
 
-Use [rustup](https://rustup.rs/) to run Cargo from this checkout. It selects the nightly compiler pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
+Run Cargo from this checkout with [rustup](https://rustup.rs/). It selects stable Rust via [`rust-toolchain.toml`](rust-toolchain.toml), and Cargo loads the required build settings from [`.cargo/config.toml`](.cargo/config.toml).
 
 Generate a starter configuration in YAML (default) or TOML and run `wind`.
 
@@ -297,13 +297,20 @@ Wind documents its runtime state transitions and formally verifies core protocol
 
 ## Development
 
-Wind uses Rust 2024. The workspace pins nightly with Clippy and rustfmt. Formatting uses hard tabs as configured in [`rustfmt.toml`](rustfmt.toml).
+Wind uses Rust 2024 and stable Rust for builds, tests and Clippy. The workspace enables `trait_alias` and `default_field_values` for the crates that use them. These features are unstable and can change across compiler versions.
 
-Projects that depend on `wind-core` or `wind-quic`, even transitively, need nightly for `trait_alias` and `default_field_values`. Select the same toolchain in your own project or run `cargo +nightly-2026-11-30 build`. Normal builds need no `RUSTC_BOOTSTRAP` override.
+Cargo does not inherit a dependency's `.cargo/config.toml`. If your project uses the following Wind crates directly or transitively, add this setting to your own `.cargo/config.toml` when building on stable.
+
+```toml
+[env]
+RUSTC_BOOTSTRAP = "wind_core,wind_quic,wind_tuic,wind_socks,wind_naive"
+```
+
+Formatting uses nightly rustfmt with hard tabs as configured in [`rustfmt.toml`](rustfmt.toml).
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets
+cargo +nightly fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 

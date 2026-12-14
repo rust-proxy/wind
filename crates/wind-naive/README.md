@@ -156,7 +156,12 @@ UdpStream ◀─ decode datagram ─── async CONNECT read half
 
 ## Building
 
-Wind requires nightly Rust. In this checkout rustup selects the workspace toolchain. Downstream projects can use `cargo +nightly-2026-11-30 build`.
+Wind builds with stable Rust. This checkout configures `RUSTC_BOOTSTRAP` for crates that use unstable Rust features. If you depend on `wind-naive` from another workspace, add the same setting to your own `.cargo/config.toml` when using stable.
+
+```toml
+[env]
+RUSTC_BOOTSTRAP = "wind_core,wind_quic,wind_tuic,wind_socks,wind_naive"
+```
 
 ```bash
 # Default (dynamic loading; needs a system/installed libcronet)

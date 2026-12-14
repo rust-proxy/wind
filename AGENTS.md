@@ -58,9 +58,11 @@ application wiring in `crates/wind`.
 
 ## Rust and architecture conventions
 
-- Use the nightly toolchain in `rust-toolchain.toml` for building and formatting.
-  Follow edition 2024 idioms and `rustfmt.toml` with hard tabs, grouped imports,
-  and a 128-column limit. Verus uses the separate toolchain in its workflow.
+- Build and lint with stable Rust as selected by `rust-toolchain.toml`.
+  Keep `RUSTC_BOOTSTRAP` in `.cargo/config.toml` scoped to the crates using
+  unstable features. Verus uses the separate toolchain in its workflow.
+- Use edition 2024 idioms and nightly rustfmt with the repository's
+  `rustfmt.toml` for hard tabs, grouped imports, and a 128-column limit.
 - Prefer explicit error propagation with useful context. Avoid new panics in
   runtime paths; reserve `unwrap`/`expect` for tests or states whose invariant is
   locally proven.
@@ -105,8 +107,8 @@ cargo clippy -p <package> --all-targets
 The normal repository-level validation is:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets
+cargo +nightly fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 

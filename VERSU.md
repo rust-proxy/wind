@@ -52,7 +52,7 @@ The GeoData proofs cover interval and search operations. [MMDB import](crates/wi
 
 ## Running the verifier
 
-From the Wind root, use the Verus release, `RUSTUP_TOOLCHAIN` and `RUSTC_BOOTSTRAP` settings in the [verification workflow](.github/workflows/verus.yml). Scope these overrides to verification so normal builds use the workspace nightly. CI runs the following command once for each `CARGO_BUILD_TARGET`, `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu`.
+From the Wind root, use the Verus release, `RUSTUP_TOOLCHAIN` and `RUSTC_BOOTSTRAP` settings in the [verification workflow](.github/workflows/verus.yml). Scope these overrides to verification so normal builds use the workspace's stable toolchain and crate-specific settings. CI runs the following command once for each `CARGO_BUILD_TARGET`, `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu`.
 
 ```sh
 cargo verus verify --locked -p wind-tuic -p wind-hysteria2 -p wind-geodata -p wind-acl -p wind-naive -p wind-socks -p wind-core -p wind-base --no-default-features --fwd-verus-args-to roots -- --no-cheating

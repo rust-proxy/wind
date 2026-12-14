@@ -37,7 +37,7 @@ jobs:
     needs: [check-pins]
     uses: rust-proxy/workflows/.github/workflows/rust-build.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
     with:
-      rust-toolchain: "nightly-2026-11-30"
+      rust-toolchain: "stable"
       packages: "wind"
       build-release: ${{ github.event_name != 'push' || github.ref_type == 'tag' }}
       target-config-file: ".github/target.toml"
@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: nightly-2026-11-30
+          toolchain: stable
       - name: Build and verify all crate archives
         run: cargo package --workspace --locked --registry crates-io
       - name: Publish missing versions in dependency order

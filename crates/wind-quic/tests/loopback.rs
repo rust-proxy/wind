@@ -139,7 +139,7 @@ async fn run_bulk<C: QuicConnection>(server: C, client: C) {
 			reads += 1;
 			// Pause periodically so the inbound channel fills and the driver
 			// buffers overflow in `pending_in`, exercising the re-flush wakeup.
-			if reads % 16 == 0 {
+			if reads.is_multiple_of(16) {
 				tokio::time::sleep(Duration::from_millis(1)).await;
 			}
 		}
