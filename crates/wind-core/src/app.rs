@@ -44,6 +44,7 @@ type BindInbound = Box<dyn Fn(&Registry, Arc<AppContext>, Option<&str>) -> eyre:
 /// How long [`App::run`] waits for in-flight tasks after cancelling the context
 /// token, unless overridden with [`App::set_shutdown_timeout`].
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A startup step registered with [`App::add_plugin`]. The application keeps
 /// ownership of resources while this future performs asynchronous setup.
@@ -54,9 +55,31 @@ pub trait Plugin: Send + 'static {
 type BuildFuture<'a> = Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>>;
 type Configure = Box<dyn FnOnce(&mut Startup) -> eyre::Result<()> + Send>;
 
+type Build = Box<dyn for<'a> FnOnce(&'a mut Startup) -> BuildFuture<'a> + Send>;
+
+#[derive(Clone, Copy)]
+enum Interval {
+	Flush,
+	Sample,
+}
+
+impl Interval {
+	fn validate(self, period: Duration) -> eyre::Result<()> {
+		if period.is_zero() {
+			let field = match self {
+				Self::Flush => "flush_interval",
+				Self::Sample => "sample_interval",
+			};
+			eyre::bail!("{field} must be greater than zero");
+		}
+		Ok(())
+	}
+}
+
 enum Step {
 	Configure(Configure),
-	Plugin(Box<dyn for<'a> FnOnce(&'a mut Startup) -> BuildFuture<'a> + Send>),
+	Interval(Interval, Duration),
+	Plugin { name: &'static str, build: Build },
 }
 
 /// An ordered plan. Registration does not start listeners or poll plugins.
@@ -64,6 +87,7 @@ pub struct App {
 	handle: AppHandle,
 	_cancel: tokio_util::sync::DropGuard,
 	steps: Vec<Step>,
+	startup_timeout: Duration,
 }
 
 /// Registration state borrowed by plugins while starting the application.
@@ -97,6 +121,7 @@ impl App {
 			_cancel: handle.cancel_on_drop(),
 			handle,
 			steps: Vec::new(),
+			startup_timeout: DEFAULT_STARTUP_TIMEOUT,
 		}
 	}
 
@@ -107,9 +132,11 @@ impl App {
 
 	/// Register an asynchronous startup step. Its errors surface from
 	/// [`Self::run`].
-	pub fn add_plugin(mut self, plugin: impl Plugin) -> Self {
-		self.steps
-			.push(Step::Plugin(Box::new(move |startup| Box::pin(plugin.build(startup)))));
+	pub fn add_plugin<P: Plugin>(mut self, plugin: P) -> Self {
+		self.steps.push(Step::Plugin {
+			name: std::any::type_name::<P>(),
+			build: Box::new(move |startup| Box::pin(plugin.build(startup))),
+		});
 		self
 	}
 
@@ -158,14 +185,23 @@ impl App {
 		self.configure(move |startup| startup.set_stats_collector(stats))
 	}
 
-	/// Register [`Startup::set_flush_interval`] in declaration order.
-	pub fn set_flush_interval(self, interval: Duration) -> Self {
-		self.configure(move |startup| startup.set_flush_interval(interval))
+	/// Set the reporting period. Zero fails validation before any plugin runs.
+	pub fn set_flush_interval(mut self, interval: Duration) -> Self {
+		self.steps.push(Step::Interval(Interval::Flush, interval));
+		self
 	}
 
-	/// Register [`Startup::set_sample_interval`] in declaration order.
-	pub fn set_sample_interval(self, interval: Duration) -> Self {
-		self.configure(move |startup| startup.set_sample_interval(interval))
+	/// Set the sampling period. Zero fails validation before any plugin runs.
+	pub fn set_sample_interval(mut self, interval: Duration) -> Self {
+		self.steps.push(Step::Interval(Interval::Sample, interval));
+		self
+	}
+
+	/// One nonzero budget for all plugin builds and listener readiness
+	/// notifications (default 30s). Shutdown has its own independent deadline.
+	pub fn set_startup_timeout(mut self, timeout: Duration) -> Self {
+		self.startup_timeout = timeout;
+		self
 	}
 
 	/// Register [`Startup::set_shutdown_timeout`] in declaration order.
@@ -203,7 +239,21 @@ impl App {
 	/// Like [`Self::run`], invoking `on_ready` once every listener has called
 	/// [`InboundStart::ready`](crate::InboundStart::ready).
 	pub async fn run_with_ready(self, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
-		let Self { handle, _cancel, steps } = self;
+		let Self {
+			handle,
+			_cancel,
+			steps,
+			startup_timeout,
+		} = self;
+		eyre::ensure!(!startup_timeout.is_zero(), "startup_timeout must be greater than zero");
+		// Validate even the settings declared after an eager plugin without
+		// changing the order in which valid registrations take effect.
+		for step in &steps {
+			if let Step::Interval(kind, period) = step {
+				kind.validate(*period)?;
+			}
+		}
+		let deadline = tokio::time::sleep(startup_timeout).deadline();
 		let ctx = handle.context();
 		let mut signal = std::pin::pin!(crate::shutdown_signal());
 		let (tx, mut early) = mpsc::unbounded_channel();
@@ -211,7 +261,7 @@ impl App {
 		let mut running = Vec::new();
 		let mut result = Ok(());
 		for step in steps {
-			let build = match step {
+			let (name, build) = match step {
 				// Apply synchronous registrations before the first plugin even
 				// if already cancelled. They may supply the final traffic
 				// report.
@@ -222,7 +272,14 @@ impl App {
 					}
 					continue;
 				}
-				Step::Plugin(build) => build,
+				Step::Interval(kind, period) => {
+					match kind {
+						Interval::Flush => startup.flush_interval = period,
+						Interval::Sample => startup.sample_interval = period,
+					}
+					continue;
+				}
+				Step::Plugin { name, build } => (name, build),
 			};
 
 			// A plugin can start a tunnel and then block on a transport
@@ -240,6 +297,9 @@ impl App {
 						Some(listener) = early.recv() => running.push(listener),
 						exit = RunningInbound::wait_for_exit(&mut running) => break exit,
 						result = &mut build => break result,
+						_ = tokio::time::sleep_until(deadline) => {
+							break Err(RunningInbound::startup_timeout(&running, Some(name)));
+						}
 					}
 				}
 			};
@@ -260,7 +320,7 @@ impl App {
 			let drained = shutdown(&handle, timeout, &mut running, std::future::ready(()), traffic.as_ref()).await;
 			return finish(result, drained);
 		}
-		startup.run(handle, running, signal, on_ready).await
+		startup.run(handle, running, signal, deadline, on_ready).await
 	}
 }
 
@@ -340,14 +400,18 @@ impl Startup {
 	/// Cadence for the periodic traffic-stats flush to the sink (default 60s).
 	///
 	/// This does not change the frequency of per-connection sampling.
-	pub fn set_flush_interval(&mut self, interval: Duration) {
+	pub fn set_flush_interval(&mut self, interval: Duration) -> eyre::Result<()> {
+		Interval::Flush.validate(interval)?;
 		self.flush_interval = interval;
+		Ok(())
 	}
 
 	/// Cadence at which each inbound samples traffic into the shared
 	/// [`StatsCollector`] (default 60s), independently of periodic reports.
-	pub fn set_sample_interval(&mut self, interval: Duration) {
+	pub fn set_sample_interval(&mut self, interval: Duration) -> eyre::Result<()> {
+		Interval::Sample.validate(interval)?;
 		self.sample_interval = interval;
+		Ok(())
 	}
 
 	/// Total time for in-flight reports, connection handlers and the final
@@ -412,6 +476,7 @@ impl Startup {
 		handle: AppHandle,
 		mut running: Vec<RunningInbound>,
 		signal: impl Future<Output = ()> + Send,
+		deadline: Instant,
 		on_ready: impl FnOnce() + Send,
 	) -> eyre::Result<()> {
 		let ctx = self.ctx.clone();
@@ -438,7 +503,7 @@ impl Startup {
 				info!("shutdown signal received, stopping");
 				Ok(())
 			}
-			result = self.serve(&mut running, on_ready) => {
+			result = self.serve(&mut running, deadline, on_ready) => {
 				// Cancellation may race with a listener returning on another worker.
 				if ctx.is_cancelled() { Ok(()) } else { result }
 			}
@@ -459,7 +524,12 @@ impl Startup {
 		finish(result, drained)
 	}
 
-	async fn serve(self, running: &mut Vec<RunningInbound>, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
+	async fn serve(
+		self,
+		running: &mut Vec<RunningInbound>,
+		deadline: Instant,
+		on_ready: impl FnOnce() + Send,
+	) -> eyre::Result<()> {
 		let Self {
 			ctx,
 			bind_inbound,
@@ -494,11 +564,11 @@ impl Startup {
 			};
 			factories.push((callback, factory));
 		}
-		RunningInbound::wait_for_startup(running).await?;
+		RunningInbound::wait_for_startup(running, deadline).await?;
 		for (callback, factory) in factories {
 			let inbound = factory(hooks.clone(), ctx.clone());
 			running.push(RunningInbound::spawn(&ctx, inbound, callback, None));
-			RunningInbound::wait_for_startup(running).await?;
+			RunningInbound::wait_for_startup(running, deadline).await?;
 		}
 
 		if !ctx.is_cancelled() {
@@ -546,6 +616,9 @@ async fn shutdown(
 	// Match Tokio's handling of durations too large to add to an Instant.
 	let deadline = tokio::time::sleep(timeout).deadline();
 	handle.cancel();
+	for listener in &mut *running {
+		listener.abort_unready();
+	}
 	let phase = if timeout_at(deadline, periodic).await.is_err() {
 		"during periodic traffic submission"
 	} else if timeout_at(deadline, handle.wait()).await.is_err() {

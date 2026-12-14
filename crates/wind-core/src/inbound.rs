@@ -8,7 +8,11 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::{
+	sync::oneshot,
+	task::JoinHandle,
+	time::{Instant, timeout_at},
+};
 use tokio_util::sync::DropGuard;
 
 use crate::InboundCallback;
@@ -82,16 +86,41 @@ impl RunningInbound {
 	}
 
 	/// Keep watching earlier listeners while another one is binding.
-	pub(crate) async fn wait_for_startup(all: &mut [Self]) -> eyre::Result<()> {
-		poll_fn(|cx| {
+	pub(crate) async fn wait_for_startup(all: &mut [Self], deadline: Instant) -> eyre::Result<()> {
+		let ready = poll_fn(|cx| {
 			let mut started = true;
 			for listener in &mut *all {
 				listener.check_exit(cx)?;
 				started &= matches!(listener.startup, Startup::Ready);
 			}
 			if started { Poll::Ready(Ok(())) } else { Poll::Pending }
-		})
-		.await
+		});
+		timeout_at(deadline, ready)
+			.await
+			.map_err(|_| Self::startup_timeout(all, None))?
+	}
+
+	pub(crate) fn startup_timeout(all: &[Self], plugin: Option<&str>) -> eyre::Report {
+		let mut message = String::from("startup timed out");
+		if let Some(name) = plugin {
+			message.push_str(&format!(" building plugin '{name}'"));
+		}
+		if let Some(listener) = all.iter().find(|l| matches!(l.startup, Startup::Waiting(_))) {
+			message.push_str(&format!(" waiting for inbound '{}' to report readiness", listener.tag));
+		}
+		eyre::eyre!(message)
+	}
+
+	/// A listener stalled before ready cannot accept connections yet. Check
+	/// for a queued notification before aborting so live sessions still drain.
+	pub(crate) fn abort_unready(&mut self) {
+		if let Startup::Waiting(rx) = &mut self.startup {
+			if rx.try_recv().is_ok() {
+				self.startup = Startup::Ready;
+			} else {
+				self.task.abort();
+			}
+		}
 	}
 
 	pub(crate) async fn wait_for_exit(all: &mut [Self]) -> eyre::Result<()> {

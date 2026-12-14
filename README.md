@@ -68,6 +68,8 @@ Useful CLI flags:
 
 Earlier versions always used round-robin for UDP. A `load-balance` group now applies its configured strategy once per UDP session, using the first packet’s destination after routing. Later packets keep the same child even if their destinations change. The default remains `consistent-hashing`, so UDP traffic may shift between nodes after an upgrade. Set `strategy = "round-robin"` in the group to keep the previous rotation.
 
+Plugin setup and listener readiness share a 30-second startup deadline. On timeout, Wind reports the stalled plugin or listener and rolls back startup. Shutdown has a separate 10-second deadline by default.
+
 Every configured listener is required. The CLI logs `All inbounds ready` once every listener has signalled readiness. If a listener fails to start or exits unexpectedly, Wind shuts down the group, reports the inbound tag and cause, and exits with a nonzero status.
 
 HTTP Basic and SOCKS5 username/password authentication share the configured authenticator; listeners requiring a password reject SOCKS4/4a. The first declared outbound acts as the default route.
@@ -130,6 +132,8 @@ To start a transport dependency during plugin setup, register its router and out
 Use `RouteDecision::forward(name)` for exact lookup. Unknown names return an error, and the name `"default"` has no special meaning. Use `RouteDecision::forward_default()` to select the first registered outbound. The CLI selects the first **declared** outbound by name even when dependencies change the registration order. Handle duplicate names with `?` on `Dispatcher::add_handler` and `Startup::add_outbound`. For `App::add_outbound`, duplicates surface from `run`.
 
 Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy. For [routed TCP dials](crates/wind-core/src/connector.rs), set `ConnectRequest.destination` to `ConnectTarget::Routed(&flow)` and dial `request.target()`. Use `RoutedFlow::direct(ctx)` only when deliberately bypassing routing.
+
+Library callers can change the startup deadline with `App::set_startup_timeout`. A zero startup timeout, sampling interval or reporting interval on `App` fails before plugins run. Inside plugins, propagate errors from `Startup::set_flush_interval` and `Startup::set_sample_interval` with `?`.
 
 [`App::set_flush_interval` and `App::set_sample_interval`](crates/wind-core/src/app.rs) now operate independently. Both default to 60 seconds. Set both to keep the same custom interval. `App::run` and `run_with_ready` return an error if shutdown times out or the final traffic report exhausts its retries. Earlier application errors take precedence.
 
