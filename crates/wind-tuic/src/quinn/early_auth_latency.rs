@@ -168,9 +168,11 @@ async fn measure() {
 				established = Some(conn.clone());
 				Ok(conn)
 			};
-			let (mut app, mut local) = tokio::io::duplex(64);
-			app.write_u8(i).await.unwrap();
-			app.shutdown().await.unwrap();
+			let request = ConnectRequest {
+				mode: ConnectMode::AllowEarlyData,
+				initial_data: &[i],
+				..ConnectRequest::new(&target)
+			};
 			let (arrival, reply) = tokio::join!(
 				async {
 					let (mut tcp, _) = echo.accept().await.unwrap();
@@ -180,9 +182,8 @@ async fn measure() {
 					arrival
 				},
 				async {
-					let (mut send, mut recv) = mode.open_with_data(&target, ready, Some(&mut local)).await.unwrap();
-					tokio::io::copy(&mut local, &mut send).await.unwrap();
-					let byte = recv.read_u8().await.unwrap();
+					let mut stream = mode.connect(&request, ready).await.unwrap();
+					let byte = stream.read_u8().await.unwrap();
 					let reply = start.elapsed();
 					assert_eq!(byte, i);
 					reply

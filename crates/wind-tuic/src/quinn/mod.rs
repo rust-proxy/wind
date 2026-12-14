@@ -11,5 +11,8 @@ pub mod inbound;
 #[cfg(feature = "client")]
 pub mod outbound;
 
+#[cfg(feature = "client")]
+mod early_stream;
+
 pub type Error = eyre::Report;
 pub type Result<T> = eyre::Result<T>;

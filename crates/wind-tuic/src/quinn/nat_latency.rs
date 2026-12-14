@@ -3,12 +3,7 @@ use std::{net::UdpSocket as Socket, sync::mpsc as channel};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::quinn::{
-	CongestionControl, UdpRelayMode,
-	outbound::{TuicOutbound, TuicOutboundOpts},
-};
 
-const IDLE: Duration = Duration::from_secs(600);
 const DELAY: Duration = Duration::from_millis(50);
 
 struct Packet(Instant, Arc<Socket>, SocketAddr, Vec<u8>);
@@ -101,32 +96,6 @@ fn mapping(server: SocketAddr, tx: channel::Sender<Packet>) -> Mapping {
 	}
 }
 
-fn options(peer_addr: SocketAddr, id: Uuid, config: Arc<rustls::ClientConfig>) -> TuicOutboundOpts {
-	TuicOutboundOpts {
-		peer_addr,
-		peer_resolver: None,
-		sni: "localhost".into(),
-		auth: (id, Arc::from(&b"test-secret"[..])),
-		zero_rtt_handshake: true,
-		heartbeat: Duration::from_secs(1),
-		gc_interval: Duration::from_secs(10),
-		gc_lifetime: Duration::from_secs(10),
-		skip_cert_verify: false,
-		alpn: vec!["h3".into()],
-		reconnect: Default::default(),
-		client_config: Some(config),
-		congestion_control: CongestionControl::Bbr,
-		max_concurrent_bi_streams: None,
-		max_concurrent_uni_streams: None,
-		send_window: None,
-		stream_receive_window: None,
-		max_idle_time: Some(IDLE),
-		udp_relay_mode: UdpRelayMode::Native,
-		socket_factory: None,
-		socket_wrapper: None,
-		crypto_wrapper: None,
-	}
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual TUIC idle NAT rebinding benchmark at 100 ms RTT"]
@@ -136,19 +105,6 @@ async fn nat_first_byte_latency() {
 		.expect("NAT experiment stalled");
 }
 
-fn client_crypto(tls: &TlsProvider) -> Arc<rustls::ClientConfig> {
-	let TlsProvider::Files { certificate, .. } = tls else {
-		unreachable!()
-	};
-	let mut roots = rustls::RootCertStore::empty();
-	roots.add(certificate[0].clone()).unwrap();
-	let mut crypto = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-		.with_root_certificates(roots)
-		.with_no_client_auth();
-	crypto.alpn_protocols = vec![b"h3".to_vec()];
-	crypto.enable_early_data = true;
-	Arc::new(crypto)
-}
 
 #[tokio::test]
 async fn idle_padding_once_per_quiet_period() {

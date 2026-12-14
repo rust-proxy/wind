@@ -9,6 +9,11 @@ use crate::{flow::FlowContext, tcp::AbstractTcpStream, udp::UdpStream};
 /// handlers can be stored in a `HashMap` and shared behind `Arc<dyn Outbound>`.
 #[async_trait]
 pub trait Outbound: Send + Sync + 'static {
+	/// Independent dialing, when supported by this outbound.
+	fn tcp_connector(&self) -> Option<&dyn crate::TcpConnector> {
+		None
+	}
+
 	/// Handle an inbound TCP stream.
 	///
 	/// The stream is boxed and `'static` so it can be stored or sent across

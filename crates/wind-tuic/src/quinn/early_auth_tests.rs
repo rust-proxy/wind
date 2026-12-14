@@ -1,11 +1,14 @@
 // Real QUIC, including the production TUIC dialer, decoder and admission hooks.
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
-use wind_core::{ConnInfo, ConnectDecision, ConnectionHooks, TuicAuthenticator, UserId};
+use wind_core::{ConnInfo, ConnectDecision, ConnectMode, ConnectRequest, ConnectionHooks, TuicAuthenticator, UserId};
 
 use super::*;
 use crate::{
 	proto::ClientProtoExt,
-	quinn::outbound::{Resumption, connect_and_auth},
+	quinn::{
+		CongestionControl, UdpRelayMode,
+		outbound::{Resumption, TuicOutbound, TuicOutboundOpts, connect_and_auth},
+	},
 };
 
 #[derive(Debug, PartialEq)]
@@ -42,28 +45,74 @@ async fn forward(from: &UdpSocket, via: &UdpSocket, dest: SocketAddr) {
 
 #[tokio::test]
 async fn zero_rtt_auth() {
-	timeout(Duration::from_secs(15), run()).await.expect("0-RTT auth stalled");
+	timeout(Duration::from_secs(15), run(false))
+		.await
+		.expect("0-RTT auth stalled");
 }
 
-fn test_client(tls: &TlsProvider, local: SocketAddr) -> Endpoint {
-	let mut roots = rustls::RootCertStore::empty();
+#[tokio::test]
+async fn initial_data_is_delivered_once_on_accept_and_rejection() {
+	timeout(Duration::from_secs(15), run(true))
+		.await
+		.expect("initial data stalled");
+}
+
+const IDLE: Duration = Duration::from_secs(600);
+
+fn options(peer_addr: SocketAddr, id: Uuid, config: Arc<rustls::ClientConfig>) -> TuicOutboundOpts {
+	TuicOutboundOpts {
+		peer_addr,
+		peer_resolver: None,
+		sni: "localhost".into(),
+		auth: (id, Arc::from(&b"test-secret"[..])),
+		zero_rtt_handshake: true,
+		heartbeat: Duration::from_secs(1),
+		gc_interval: Duration::from_secs(10),
+		gc_lifetime: Duration::from_secs(10),
+		skip_cert_verify: false,
+		alpn: vec!["h3".into()],
+		reconnect: Default::default(),
+		client_config: Some(config),
+		congestion_control: CongestionControl::Bbr,
+		max_concurrent_bi_streams: None,
+		max_concurrent_uni_streams: None,
+		send_window: None,
+		stream_receive_window: None,
+		max_idle_time: Some(IDLE),
+		udp_relay_mode: UdpRelayMode::Native,
+		socket_factory: None,
+		socket_wrapper: None,
+		crypto_wrapper: None,
+	}
+}
+
+fn client_crypto(tls: &TlsProvider) -> Arc<rustls::ClientConfig> {
 	let TlsProvider::Files { certificate, .. } = tls else {
 		unreachable!()
 	};
+	let mut roots = rustls::RootCertStore::empty();
 	roots.add(certificate[0].clone()).unwrap();
 	let mut crypto = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
 		.with_root_certificates(roots)
 		.with_no_client_auth();
-	crypto.enable_early_data = true;
 	crypto.alpn_protocols = vec![b"h3".to_vec()];
+	crypto.enable_early_data = true;
+	Arc::new(crypto)
+}
+
+fn client_config(tls: &TlsProvider) -> quinn::ClientConfig {
+	quinn::ClientConfig::new(Arc::new(
+		quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto(tls)).unwrap(),
+	))
+}
+
+fn test_client(tls: &TlsProvider, local: SocketAddr) -> Endpoint {
 	let client = Endpoint::client(local).unwrap();
-	client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-		quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
-	)));
+	client.set_default_client_config(client_config(tls));
 	client
 }
 
-async fn run() {
+async fn run(with_initial: bool) {
 	ensure_crypto_provider();
 	let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
 	let id = Uuid::new_v4();
@@ -71,7 +120,9 @@ async fn run() {
 	let (tx, mut events) = mpsc::unbounded_channel();
 	let observer = Arc::new(Observer(id, tx));
 	let tls = self_signed_tls();
-	let client = test_client(&tls, local);
+	let client = Endpoint::client(local).unwrap();
+	let config = client_config(&tls);
+	client.set_default_client_config(config.clone());
 	let ctx = Arc::new(AppContext::default());
 	let (bound, mut address) = watch::channel(None);
 	let inbound = TuicInbound::new(
@@ -112,43 +163,53 @@ async fn run() {
 		let back = UdpSocket::bind(local).await.unwrap();
 		let target = wind_core::types::TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, dest.port());
 		let mut prefixes = crate::server::CONNECT_PREFIX.subscribe();
+		let request = ConnectRequest {
+			mode: ConnectMode::AllowEarlyData,
+			..ConnectRequest::new(&target)
+		};
 		let gated = async {
-			let dial = async {
-				let mut resumed = None;
-				let ready = async {
-					let conn =
-						Arc::new(connect_and_auth(&client, front.local_addr().unwrap(), "localhost", &auth, &mode).await?);
-					resumed = Some(conn.clone());
-					Ok(conn)
-				};
-				let (mut app, mut src) = tokio::io::duplex(64);
-				app.write_all(b"early").await.unwrap();
-				let streams = mode.open_with_data(&target, ready, Some(&mut src)).await.unwrap();
-				(resumed.unwrap(), streams)
+			let (published, resumed) = tokio::sync::oneshot::channel();
+			let ready = async {
+				let conn = Arc::new(connect_and_auth(&client, front.local_addr().unwrap(), "localhost", &auth, &mode).await?);
+				assert!(published.send(conn.clone()).is_ok());
+				Ok(conn)
 			};
-			tokio::pin!(dial);
-			tokio::select! {
-				_ = &mut dial => panic!("connection published before handshake"),
-				event = events.recv() => assert_eq!(event, Some(Event::Lookup)),
+			// Both input paths must deliver exactly one prefix before ANY
+			// server packet is allowed back to the client.
+			let dial = ConnectRequest {
+				initial_data: if with_initial { b"early" } else { &[] },
+				..request
+			};
+			let mut stream = mode.connect(&dial, ready).await.unwrap();
+			if !with_initial {
+				stream.write_all(b"early").await.unwrap();
 			}
-			loop {
-				tokio::select! {
-					_ = &mut dial => panic!("released TCP before Finished"),
-					header = prefixes.recv() => if header.unwrap().0 == back.local_addr().unwrap() {break},
-				}
-			}
-			// The opted-in server must admit this user before it is
-			// possible for the client to send Finished.
-			tokio::select! {
-				_ = &mut dial => panic!("client published an unconfirmed connection"),
-				event = events.recv() => assert_eq!(event, Some(Event::Admitted(id.into()))),
-			}
+			assert!(futures_util::poll!(std::pin::pin!(stream.flush())).is_pending());
+			assert!(futures_util::poll!(std::pin::pin!(stream.write(b"next"))).is_pending());
+			assert_eq!(events.recv().await, Some(Event::Lookup));
+			while prefixes.recv().await.unwrap().0 != back.local_addr().unwrap() {}
+			assert_eq!(events.recv().await, Some(Event::Admitted(id.into())));
 			let (mut peer, _) = target_tcp.accept().await.unwrap();
 			let mut buf = [0; 5];
 			peer.read_exact(&mut buf).await.unwrap();
 			assert_eq!(&buf, b"early");
 			let complete = async {
-				let (resumed, _streams) = dial.await;
+				stream.flush().await.unwrap();
+				stream.write_all(b"next").await.unwrap();
+				stream.shutdown().await.unwrap();
+				stream.shutdown().await.unwrap();
+				assert_eq!(
+					stream.write(b"after FIN").await.unwrap_err().kind(),
+					std::io::ErrorKind::BrokenPipe
+				);
+				let mut tail = Vec::new();
+				peer.read_to_end(&mut tail).await.unwrap();
+				assert_eq!(tail, b"next");
+				peer.write_all(b"reply").await.unwrap();
+				stream.read_exact(&mut buf).await.unwrap();
+				assert_eq!(&buf, b"reply");
+				drop(stream);
+				let resumed = resumed.await.unwrap();
 				assert!(resumed.inner().accepted_0rtt());
 				assert!(events.try_recv().is_err());
 				resumed.inner().handshake_confirmed().await.unwrap();
@@ -177,59 +238,118 @@ async fn run() {
 
 		// Same certificate, fresh ticket store. The server must reject the
 		// actual early stream, then receive exactly one ordinary Authenticate.
-		let fresh = Endpoint::server(inbound.create_server_config().unwrap(), local).unwrap();
-		let outgoing = client
-			.connect(fresh.local_addr().unwrap(), "localhost")
-			.unwrap()
-			.into_0rtt()
-			.expect("cached ticket");
-		let fallback = async {
-			let mut established = None;
-			let ready = async {
-				let conn = Arc::new(crate::quinn::outbound::authenticate_resuming(outgoing, &auth, &mode).await?);
-				established = Some(conn.clone());
-				Ok(conn)
+		for limited in [false, true] {
+			if limited {
+				// Keep the same ticket cache but cap unacknowledged bytes below
+				// the early allowance, including the Authenticate and CONNECT.
+				let mut transport = quinn::TransportConfig::default();
+				transport.send_window(1024);
+				let mut limited_config = config.clone();
+				limited_config.transport_config(Arc::new(transport));
+				client.set_default_client_config(limited_config);
+			}
+			let fresh = Endpoint::server(inbound.create_server_config().unwrap(), local).unwrap();
+			let outgoing = client
+				.connect(fresh.local_addr().unwrap(), "localhost")
+				.unwrap()
+				.into_0rtt()
+				.expect("cached ticket");
+			let fallback = async {
+				let mut established = None;
+				let ready = async {
+					let conn = Arc::new(crate::quinn::outbound::authenticate_resuming(outgoing, &auth, &mode).await?);
+					established = Some(conn.clone());
+					Ok(conn)
+				};
+				let data: Vec<_> = (0..16385).map(|i| (i % 251) as u8).collect();
+				let mut stream = if with_initial {
+					// The limited window forces a partially enqueued combined
+					// frame at rejection. Byte 16385 is never eligible for
+					// 0-RTT.
+					let dial = ConnectRequest {
+						initial_data: &data,
+						..request
+					};
+					mode.connect(&dial, ready).await.unwrap()
+				} else {
+					let mut stream = mode.connect(&request, ready).await.unwrap();
+					let n = stream.write(&data).await.unwrap();
+					if limited {
+						assert!((1..=1024).contains(&n), "expected a short write, got {n}");
+					} else {
+						assert_eq!(n, 16384);
+					}
+					stream.write_all(&data[n..]).await.unwrap();
+					stream
+				};
+				stream.write_all(b"tail").await.unwrap();
+				stream.shutdown().await.unwrap();
+				drop(stream);
+				let (mut peer, _) = target_tcp.accept().await.unwrap();
+				let mut buf = Vec::new();
+				peer.read_to_end(&mut buf).await.unwrap();
+				assert_eq!(buf, [data.as_slice(), b"tail"].concat());
+				let conn = established.unwrap();
+				assert!(!conn.inner().accepted_0rtt());
+				while prefixes.recv().await.unwrap().0 != client.local_addr().unwrap() {}
+				assert_eq!(events.recv().await, Some(Event::Lookup));
+				assert_eq!(events.recv().await, Some(Event::Admitted(id.into())));
+				conn.inner().handshake_confirmed().await.unwrap();
+				conn.inner().close(0u32.into(), b"done");
 			};
-			let (mut app, mut src) = tokio::io::duplex(32768);
-			let data = vec![42; 16385];
-			app.write_all(&data).await.unwrap();
-			app.shutdown().await.unwrap();
-			let (mut send, _recv) = mode.open_with_data(&target, ready, Some(&mut src)).await.unwrap();
-			// Exactly 16 KiB went through the rejected stream and was
-			// resubmitted once. The final byte still belongs to normal relay.
-			assert_eq!(tokio::io::copy(&mut src, &mut send).await.unwrap(), 1);
-			send.shutdown().await.unwrap();
-			let (mut peer, _) = target_tcp.accept().await.unwrap();
-			let mut buf = Vec::new();
-			peer.read_to_end(&mut buf).await.unwrap();
-			assert_eq!(buf, data);
-			let conn = established.unwrap();
-			assert!(!conn.inner().accepted_0rtt());
-			while prefixes.recv().await.unwrap().0 != client.local_addr().unwrap() {}
-			assert_eq!(events.recv().await, Some(Event::Lookup));
-			assert_eq!(events.recv().await, Some(Event::Admitted(id.into())));
-			conn.inner().close(0u32.into(), b"done");
-		};
-		let accept = async {
-			handle_connection(
-				fresh.accept().await.unwrap(),
-				Arc::new(HashMap::new()),
-				Duration::from_secs(3),
-				true,
-				true,
-				None,
-				dispatcher.clone(),
-				ctx.token.child_token(),
-				inbound.opts.hooks.clone(),
-				None,
-				Arc::from("test"),
-				Default::default(),
-			)
+			let accept = async {
+				handle_connection(
+					fresh.accept().await.unwrap(),
+					Arc::new(HashMap::new()),
+					Duration::from_secs(3),
+					true,
+					true,
+					None,
+					dispatcher.clone(),
+					ctx.token.child_token(),
+					inbound.opts.hooks.clone(),
+					None,
+					Arc::from("test"),
+					Default::default(),
+				)
+				.await
+				.unwrap();
+			};
+			tokio::join!(fallback, accept);
+			assert!(events.try_recv().is_err());
+		}
+
+		// Simulate stream credit arriving after the handshake. The first
+		// connection did not accept 0-RTT, but this ordinary stream must not be
+		// opened twice.
+		use crate::quinn::early_stream::Opening;
+		let (publish, published) = tokio::sync::oneshot::channel();
+		let initial: &[u8] = if with_initial { b"first" } else { &[] };
+		let mut ordinary = Opening::resume(first.clone(), &target, Box::pin(async { Ok(published.await?) }), initial)
 			.await
-			.unwrap();
-		};
-		tokio::join!(fallback, accept);
-		assert!(events.try_recv().is_err());
+			.unwrap()
+			.into_stream();
+		let (mut peer, _) = target_tcp.accept().await.unwrap();
+		assert!(futures_util::poll!(std::pin::pin!(ordinary.shutdown())).is_pending());
+		assert!(publish.send(Arc::new(first.clone())).is_ok());
+		ordinary.shutdown().await.unwrap();
+		let mut received = Vec::new();
+		peer.read_to_end(&mut received).await.unwrap();
+		assert_eq!(received, initial);
+		peer.write_u8(7).await.unwrap();
+		assert_eq!(ordinary.read_u8().await.unwrap(), 7);
+
+		// A later publication from another dial cannot authorize a retry.
+		let (publish, published) = tokio::sync::oneshot::channel();
+		let mut replaced = Opening::resume(first, &target, Box::pin(async { Ok(published.await?) }), initial)
+			.await
+			.unwrap()
+			.into_stream();
+		assert!(publish.send(Arc::new(retry)).is_ok());
+		let err = replaced.flush().await.unwrap_err();
+		assert!(err.to_string().contains("resumed connection was replaced"));
+		assert!(replaced.write(b"late").await.is_err());
+		assert!(replaced.read_u8().await.is_err());
 		ctx.token.cancel();
 	};
 	let (result, ()) = tokio::join!(inbound.listen(&dispatcher), exercise);
@@ -238,6 +358,204 @@ async fn run() {
 	ctx.tasks.wait().await;
 }
 
+
+fn tcp_flow(target: &wind_core::types::TargetAddr) -> FlowContext {
+	FlowContext {
+		target: target.clone(),
+		network: wind_core::rule::NetworkType::Tcp,
+		source: None,
+		inbound_tag: "test".into(),
+		protocol: wind_core::Protocol::Tunnel,
+		user: None,
+		inbound_port: None,
+		inbound_type: None,
+	}
+}
+
+async fn check_live_relay(client: &TuicOutbound, echo: &tokio::net::TcpListener) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use wind_core::Outbound;
+
+	let target = wind_core::types::TargetAddr::from(echo.local_addr().unwrap());
+	let data = vec![42; 16385];
+	let request = ConnectRequest {
+		initial_data: &data,
+		..ConnectRequest::new(&target)
+	};
+	let mut conn = client.tcp_connector().unwrap().connect_tcp(&request).await.unwrap();
+	conn.write_all(b"tail").await.unwrap();
+	conn.shutdown().await.unwrap();
+	let (mut peer, _) = echo.accept().await.unwrap();
+	let mut received = Vec::new();
+	peer.read_to_end(&mut received).await.unwrap();
+	assert_eq!(received, [data.as_slice(), b"tail"].concat());
+
+	// Exercise both a pending first read and an already half-closed input.
+	for eof in [false, true] {
+		let (mut app, local) = tokio::io::duplex(64);
+		if eof {
+			app.shutdown().await.unwrap();
+		}
+		let (relay, ()) = tokio::join!(client.handle_tcp(tcp_flow(&target), Box::new(local)), async {
+			let (mut peer, _) = echo.accept().await.unwrap();
+			peer.write_u8(7).await.unwrap();
+			assert_eq!(app.read_u8().await.unwrap(), 7);
+			if !eof {
+				app.write_u8(8).await.unwrap();
+				app.shutdown().await.unwrap();
+				assert_eq!(peer.read_u8().await.unwrap(), 8);
+			}
+			assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+			peer.shutdown().await.unwrap();
+		});
+		relay.unwrap();
+	}
+}
+
+// Exercise the public connector and the real, demand-driven supervisor. Only
+// the reconnect goes through the sockets whose return path we can hold shut.
+#[tokio::test]
+async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
+	use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+	use wind_core::Outbound;
+
+	ensure_crypto_provider();
+	let local = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+	let id = Uuid::new_v4();
+	let tls = self_signed_tls();
+	let crypto = client_crypto(&tls);
+	let ctx = Arc::new(AppContext::default());
+	let (bound, mut address) = watch::channel(None);
+	let (events, mut auth) = mpsc::unbounded_channel();
+	let observer = Arc::new(Observer(id, events));
+	let inbound = TuicInbound::new(
+		ctx.clone(),
+		TuicInboundOpts {
+			listen_addr: local,
+			tls,
+			zero_rtt: true,
+			early_auth: true,
+			bound_addr: Some(bound),
+			hooks: InboundHooks {
+				tuic_auth: Some(observer.clone()),
+				connection: Some(observer),
+				..Default::default()
+			},
+			..Default::default()
+		},
+	);
+	let echo = tokio::net::TcpListener::bind(local).await.unwrap();
+	let dest = echo.local_addr().unwrap();
+	let target = wind_core::types::TargetAddr::from(dest);
+	let mut dispatcher = Dispatcher::new(TestRouter).context(ctx.clone());
+	dispatcher.add_handler("default", Arc::new(latency::Forwarder(dest)));
+	let exercise = async {
+		address.changed().await.unwrap();
+		let server = address.borrow().unwrap();
+		let front = UdpSocket::bind(local).await.unwrap();
+		let back = UdpSocket::bind(local).await.unwrap();
+		let relay = front.local_addr().unwrap();
+		let mut opts = options(server, id, crypto);
+		opts.peer_resolver = Some(Arc::new(move || Box::pin(async move { Ok(relay) })));
+		let client = TuicOutbound::new_with_transport_and_auth(ctx.clone(), opts, Default::default(), true)
+			.await
+			.unwrap();
+		client.start_on_demand(Duration::from_secs(5)).unwrap();
+		let old = client.connection.load_full();
+		old.inner().handshake_confirmed().await.unwrap();
+		assert_eq!(auth.recv().await, Some(Event::Lookup));
+		assert_eq!(auth.recv().await, Some(Event::Admitted(id.into())));
+		let endpoint = SocketAddr::new(local.ip(), client.endpoint.local_addr().unwrap().port());
+		check_live_relay(&client, &echo).await;
+		old.inner().close(0u32.into(), b"reconnect");
+		let connector = client.tcp_connector().unwrap();
+		let request = ConnectRequest {
+			mode: ConnectMode::AllowEarlyData,
+			..ConnectRequest::new(&target)
+		};
+		let run = async {
+			// Start with the production Outbound -> TcpConnector -> copy_io
+			// path. Even FIN on the downstream side must leave the early bytes
+			// readable.
+			let (mut app, local) = tokio::io::duplex(64);
+			app.write_all(b"hello").await.unwrap();
+			app.shutdown().await.unwrap();
+			let mut first = client.handle_tcp(tcp_flow(&target), Box::new(local));
+			let peer = tokio::select! {
+				result = &mut first => panic!("relay ended before confirmation: {result:?}"),
+				peer = async {
+					let (mut peer, _) = echo.accept().await.unwrap();
+					let mut buf = [0; 5];
+					peer.read_exact(&mut buf).await.unwrap();
+					assert_eq!(&buf, b"hello");
+					peer
+				} => peer,
+			};
+			assert_eq!(auth.recv().await, Some(Event::Lookup));
+			assert_eq!(auth.recv().await, Some(Event::Admitted(id.into())));
+			assert!(Arc::ptr_eq(&old, &client.connection.load_full()));
+
+			// Join an existing offer, then drop the original waiter. Without
+			// its own demand subscription the second stream loses the
+			// connection.
+			let second = connector.connect_tcp(&request).await.unwrap();
+			let (mut greeting, _) = echo.accept().await.unwrap();
+			// A default request must still wait for publication on the same
+			// offer.
+			let default = ConnectRequest {
+				initial_data: b"held",
+				..ConnectRequest::new(&target)
+			};
+			let mut held = connector.connect_tcp(&default);
+			assert!(futures_util::poll!(&mut held).is_pending());
+			let (mut other, _) = echo.accept().await.unwrap();
+			assert!(futures_util::poll!(std::pin::pin!(other.read_u8())).is_pending());
+			drop(held);
+			drop(other);
+			drop(first);
+			drop(peer);
+			greeting.write_all(b"ready").await.unwrap();
+			let (mut reader, mut writer) = tokio::io::split(second);
+			let (registered, polled) = tokio::sync::oneshot::channel();
+			let read = tokio::spawn(async move {
+				let mut bytes = [0; 5];
+				let mut read = std::pin::pin!(reader.read_exact(&mut bytes));
+				assert!(futures_util::poll!(&mut read).is_pending());
+				registered.send(()).unwrap();
+				read.await.unwrap();
+				assert_eq!(&bytes, b"ready");
+			});
+			polled.await.unwrap();
+			// A different writer task polls last and then goes away. A no-op
+			// waker makes failure to retain the reader's waker deterministic.
+			let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+			assert!(std::pin::Pin::new(&mut writer).poll_flush(&mut cx).is_pending());
+			drop(writer);
+			let complete = async {
+				read.await.unwrap();
+				assert!(client.connection.load_full().inner().accepted_0rtt());
+				assert_ne!(client.connection.load().inner().stable_id(), old.inner().stable_id());
+			};
+			tokio::select! {
+				_ = forward(&back, &front, endpoint) => unreachable!(),
+				_ = complete => {}
+			}
+		};
+		tokio::select! {
+			_ = forward(&front, &back, server) => unreachable!(),
+			_ = run => {}
+		}
+		ctx.token.cancel();
+	};
+	timeout(Duration::from_secs(12), async {
+		let (result, ()) = tokio::join!(inbound.listen(&dispatcher), exercise);
+		result.unwrap();
+		ctx.tasks.close();
+		ctx.tasks.wait().await;
+	})
+	.await
+	.expect("on-demand connector stalled");
+}
 
 // A live connection survives NAT port rebinding without a second Authenticate.
 #[tokio::test]

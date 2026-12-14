@@ -10,11 +10,14 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use moka::future::Cache;
 use quinn::TokioRuntime;
-use tokio::net::UdpSocket;
+use tokio::{io::AsyncWriteExt as _, net::UdpSocket};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use uuid::Uuid;
-use wind_core::{AppContext, FlowContext, Outbound, tcp::AbstractTcpStream, types::TargetAddr};
+use wind_core::{
+	AppContext, BoxTcpStream, ConnectMode, ConnectRequest, FlowContext, Outbound, TcpConnector, tcp::AbstractTcpStream,
+	types::TargetAddr,
+};
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
 
 use crate::{
@@ -23,7 +26,7 @@ use crate::{
 		association::{self, AssociationOptions},
 		session::{Demand, SessionTransition, reconnect as on_reconnect, redial, run_session},
 	},
-	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream, open_connect_stream},
+	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream},
 	quinn::utils::{CongestionControl, congestion_controller_factory},
 };
 
@@ -204,7 +207,7 @@ pub struct TuicOutbound {
 	/// replace it after a drop without callers holding a stale handle. Read
 	/// sites `load_full()` the current connection per operation.
 	pub connection: Arc<ArcSwap<QuinnConnection>>,
-	demand: Demand,
+	demand: Arc<Demand>,
 	resumption: Resumption,
 	pub udp_assoc_counter: AtomicU16,
 	pub token: CancellationToken,
@@ -361,7 +364,7 @@ impl TuicOutbound {
 			sni: server_name,
 			opts,
 			connection: Arc::new(ArcSwap::from_pointee(connection)),
-			demand: Demand::default(),
+			demand: Arc::default(),
 			resumption,
 			udp_assoc_counter: AtomicU16::new(0),
 			udp_session: Cache::new(u64::from(u16::MAX) + 1),
@@ -459,12 +462,16 @@ impl TuicOutbound {
 	///
 	/// Opens a bidirectional QUIC stream, writes the `Connect` command header,
 	/// and returns the joined stream for the caller to relay. This is the raw
-	/// half of [`Outbound::handle_tcp`], exposed so a consumer that owns its
-	/// own dispatcher (e.g. clash-rs) can reuse the connection supervisor
-	/// without adopting wind's `Outbound` control flow.
+	/// half of [`Outbound::handle_tcp`]. This method always waits for transport
+	/// setup. For an owned stream that permits replayable early writes, call
+	/// [`TcpConnector::connect_tcp`] with [`ConnectMode::AllowEarlyData`] on a
+	/// client configured via [`Self::new_with_transport_and_auth`].
 	pub async fn connect_tcp(&self, target: &TargetAddr) -> Result<tokio::io::Join<QuinnRecv, QuinnSend>, Error> {
-		let (send, recv) = self.resumption.open(target, self.demand.current(&self.connection)).await?;
-		Ok(tokio::io::join(recv, send))
+		self.resumption
+			.open(&ConnectRequest::new(target), self.demand.current(&self.connection))
+			.await?
+			.established()
+			.await
 	}
 }
 
@@ -539,16 +546,6 @@ impl Resumption {
 		Some(Offer(tx))
 	}
 
-	/// Keep polling the supervisor while the provisional connection is in use.
-	/// Otherwise on-demand redial would be cancelled with its last waiter.
-	pub(super) async fn open(
-		&self,
-		target: &TargetAddr,
-		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>>,
-	) -> eyre::Result<(QuinnSend, QuinnRecv)> {
-		self.open_with_data(target, ready, None).await
-	}
-
 	/// The flag indicates a provisional handle. A provisional
 	/// connection must be matched against the final connection before reuse.
 	async fn provisional(
@@ -559,8 +556,10 @@ impl Resumption {
 			let mut rx = tx.subscribe();
 			if let Some(conn) = tokio::select! {
 				biased;
-				result = async { rx.wait_for(Option::is_some).await.map(|r| r.clone()) } => result?,
+				// Subscribe to demand even when another caller already has a provisional
+				// connection. Otherwise cancelling that caller can cancel our dial too.
 				conn = &mut ready => return Ok((conn?.as_ref().clone(), false)),
+				result = async { rx.wait_for(Option::is_some).await.map(|r| r.clone()) } => result?,
 			} {
 				return Ok((conn, true));
 			}
@@ -568,81 +567,46 @@ impl Resumption {
 		Ok((ready.await?.as_ref().clone(), false))
 	}
 
-	pub(super) async fn open_with_data(
+	async fn open<'a>(
 		&self,
-		target: &TargetAddr,
-		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>>,
-		local: Option<&mut dyn AbstractTcpStream>,
-	) -> eyre::Result<(QuinnSend, QuinnRecv)> {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		request: &ConnectRequest<'_>,
+		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a,
+	) -> eyre::Result<super::early_stream::Opening<'a>> {
+		use super::early_stream::{EARLY_LIMIT, Opening};
 
-		tokio::pin!(ready);
+		let target = request.target();
+		if self.offer.is_none() {
+			let conn = ready.await?;
+			return Opening::connected(&conn, target, request.initial_data).await;
+		}
+		// Move the same pinned waiter into the stream. Dropping and
+		// resubscribing would briefly release the last on-demand reconnect
+		// request.
+		let mut ready = Box::pin(ready);
 		let (pending, provisional) = self.provisional(ready.as_mut()).await?;
 		if !provisional {
-			return open_connect_stream(&pending, target).await;
+			return Opening::connected(&pending, target, request.initial_data).await;
 		}
+		let early = self.early_auth && request.mode == ConnectMode::AllowEarlyData;
+		let limit = if early { EARLY_LIMIT } else { 0 };
+		let (prefix, tail) = request.initial_data.split_at(request.initial_data.len().min(limit));
+		let opening = Opening::resume(pending, target, ready, prefix).await?;
+		if early && tail.is_empty() {
+			return Ok(opening);
+		}
+		// A non-replayable request may still send CONNECT early. Its bytes,
+		// and any suffix beyond the early limit, must wait for confirmation.
+		let mut stream = opening.established().await?;
+		stream.write_all(tail).await?;
+		Ok(Opening::Established(stream))
+	}
 
-		// Read at most one chunk. Keep a copy until the peer's decision.
-		// Server-first protocols never wait for an application write.
-		let mut replay = Vec::new();
-		// If the handshake wins a race for stream credit, Quinn can give
-		// us an ordinary stream. Only a rejection of THIS stream permits
-		// retrying the CONNECT header.
-		let send_header = async {
-			let mut scratch = [0; 2 + crate::wire::MAX_ADDRESS_LEN];
-			let prefix = crate::proto::encode_connect(target, &mut scratch)?;
-			let (mut send, recv) = pending.inner().open_bi().await?;
-			if let Err(error) = send.write_all(prefix).await {
-				return match error {
-					quinn::WriteError::ZeroRttRejected => Ok(None),
-					e => Err(eyre::Report::from(e)),
-				};
-			}
-			if self.early_auth
-				&& let Some(local) = local
-			{
-				replay.resize(16 * 1024, 0);
-				let n = tokio::select! {
-					biased;
-					result = pending.inner().authenticated() => { result?; 0 }
-					read = local.read(&mut replay) => read?,
-				};
-				replay.truncate(n);
-				if n != 0
-					&& let Err(error) = send.write_all(&replay).await
-				{
-					return match error {
-						quinn::WriteError::ZeroRttRejected => Ok(None),
-						e => Err(e.into()),
-					};
-				}
-			}
-			Ok(Some((send, recv)))
-		};
-		let confirm = async {
-			let conn = ready.await?;
-			eyre::ensure!(
-				conn.inner().stable_id() == pending.inner().stable_id(),
-				"resumed connection was replaced"
-			);
-			Ok::<_, eyre::Report>(conn)
-		};
-		let (stream, conn) = tokio::try_join!(send_header, confirm)?;
-		if let Some((send, recv)) = stream {
-			// After authenticated(), stopped() reports a 0-RTT rejection
-			// immediately. Never wait for the peer to finish a live TCP stream.
-			let rejected = tokio::select! {
-				biased;
-				status = send.stopped() => matches!(status, Err(quinn::StoppedError::ZeroRttRejected)),
-				_ = std::future::ready(()) => false,
-			};
-			if !rejected {
-				return Ok((send.into(), recv.into()));
-			}
-		}
-		let (mut send, recv) = open_connect_stream(conn.as_ref(), target).await?;
-		send.write_all(&replay).await?;
-		Ok((send, recv))
+	pub(super) async fn connect<'a>(
+		&self,
+		request: &ConnectRequest<'_>,
+		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a,
+	) -> eyre::Result<Box<dyn AbstractTcpStream + 'a>> {
+		Ok(self.open(request, ready).await?.into_stream())
 	}
 }
 
@@ -820,14 +784,37 @@ async fn reconnect_loop(
 pub struct TuicTcpStream;
 
 #[async_trait]
+impl TcpConnector for TuicOutbound {
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+		let demand = self.demand.clone();
+		let connection = self.connection.clone();
+		self.resumption
+			.connect(request, async move { demand.current(&connection).await })
+			.await
+	}
+}
+
+#[async_trait]
 impl Outbound for TuicOutbound {
+	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
+		Some(self)
+	}
+
 	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let (send, recv) = self
-			.resumption
-			.open_with_data(&ctx.target, self.demand.current(&self.connection), Some(stream.as_mut()))
-			.await?;
-		let mut tcp = tokio::io::join(recv, send);
-		let (_, _, err) = wind_core::io::copy_io(&mut stream, &mut tcp).await;
+		let mut tcp = {
+			let initial = super::early_stream::read_initial(stream.as_mut()).await?;
+			if initial.is_none() {
+				// Preserve the downstream write half without polling past EOF.
+				stream = Box::new(tokio::io::join(tokio::io::empty(), stream));
+			}
+			let request = ConnectRequest {
+				destination: wind_core::ConnectTarget::Routed(&ctx),
+				mode: ConnectMode::AllowEarlyData,
+				initial_data: initial.as_deref().unwrap_or_default(),
+			};
+			TcpConnector::connect_tcp(self, &request).await?
+		};
+		let (_, _, err) = wind_core::io::copy_io(stream.as_mut(), tcp.as_mut()).await;
 		if let Some(e) = err {
 			return Err(e.into());
 		}
