@@ -21,7 +21,7 @@ use eyre::Context as _;
 use moka::future::Cache;
 use tokio::{
 	io::{AsyncRead, AsyncReadExt as _},
-	sync::{mpsc, watch},
+	sync::{Semaphore, mpsc, watch},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument as _, error, info, warn};
@@ -343,6 +343,9 @@ impl<C: QuicConnection> Clone for UdpSession<C> {
 /// would let one authenticated peer pin a large amount of background work.
 const MAX_UDP_SESSIONS_PER_CONN: u64 = 1024;
 
+/// Bound pending native UDP work even when an association's queues are full.
+const MAX_DATAGRAM_TASKS_PER_CONN: usize = 256;
+
 /// How often a UDP session sweeps its fragment reassembly buffer.
 ///
 /// The server has no GC configuration knob (unlike both client outbounds), so
@@ -634,12 +637,13 @@ pub async fn serve_connection_with_gc<C>(
 	// Datagram acceptor. Classify each datagram by its first two bytes: TUIC
 	// datagrams (heartbeat / native-mode UDP) are handled inline pre-auth (so
 	// an unauthenticated peer can't spawn unbounded tasks waiting for
-	// authentication) and spawned post-auth; non-TUIC datagrams are dropped —
-	// the masquerade serves no QUIC datagrams.
+	// authentication) and spawned within a per-connection limit post-auth.
+	// The masquerade serves no QUIC datagrams, so drop non-TUIC traffic.
 	{
 		let request = shared.clone();
 		let dg_cancel = acceptor_cancel.clone();
 		let dg_task_cancel = dg_cancel.clone();
+		let slots = Arc::new(Semaphore::new(MAX_DATAGRAM_TASKS_PER_CONN));
 		let children = requests.clone();
 		requests.spawn(
 			async move {
@@ -647,24 +651,25 @@ pub async fn serve_connection_with_gc<C>(
 					dg_cancel,
 					"Read datagram",
 					|| request.connection.conn.read_datagram(),
-					|datagram| {
-						let request = request.clone();
-						let children = &children;
-						let task_cancel = dg_task_cancel.clone();
-						async move {
-							if datagram.len() < 2 || !is_tuic_prefix([datagram[0], datagram[1]]) {
-								return;
-							}
-							if request.connection.is_authenticated() {
-								spawn_connection_child(
-									children,
-									task_cancel,
-									spawn_logged("Datagram", handle_datagram(request, datagram)),
-								);
-							} else if let Err(e) = handle_datagram(request, datagram).await {
-								error!("Datagram error: {e:?}");
-							}
+					|datagram| async {
+						if datagram.len() < 2 || !is_tuic_prefix([datagram[0], datagram[1]]) {
+							return;
 						}
+						if !request.connection.is_authenticated() {
+							spawn_logged("Datagram", handle_datagram(request.clone(), datagram)).await;
+							return;
+						}
+						// DATAGRAM is unreliable. Drop on overload before
+						// spawning so waiting senders cannot accumulate behind
+						// a full queue.
+						let Ok(permit) = slots.clone().try_acquire_owned() else {
+							return;
+						};
+						let request = request.clone();
+						spawn_connection_child(&children, dg_task_cancel.clone(), async move {
+							let _permit = permit;
+							spawn_logged("Datagram", handle_datagram(request, datagram)).await;
+						});
 					},
 				)
 				.await;
@@ -1414,6 +1419,7 @@ pub(super) mod tests {
 		blocked_uni: Option<CancellationToken>,
 		obs: Option<Arc<ConnObservations>>,
 		traffic: Option<Arc<TestTraffic>>,
+		datagrams: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>>>,
 	}
 
 	impl DummyConn {
@@ -1487,6 +1493,9 @@ pub(super) mod tests {
 		}
 
 		async fn read_datagram(&self) -> Result<bytes::Bytes, QuicError> {
+			if let Some(datagrams) = &self.datagrams {
+				return datagrams.lock().await.recv().await.ok_or(QuicError::LocallyClosed);
+			}
 			future::pending().await
 		}
 
@@ -2078,10 +2087,9 @@ pub(super) mod tests {
 		assert_eq!(read_prefix(&mut empty).await, None);
 	}
 
-	/// [`UdpPacket`] sink that records what the uni-stream packet path handed
-	/// to the callback's outbound stream.
+	/// A bounded sink so tests can stall the outbound by pausing reads.
 	struct RecordingUdp {
-		tx: tokio::sync::mpsc::UnboundedSender<UdpPacket>,
+		tx: mpsc::Sender<UdpPacket>,
 	}
 
 	impl Outbound for RecordingUdp {
@@ -2091,7 +2099,7 @@ pub(super) mod tests {
 
 		async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, mut stream: CoreUdpStream<R>) -> eyre::Result<()> {
 			while let Some(packet) = stream.rx.recv().await {
-				if self.tx.send(packet).is_err() {
+				if self.tx.send(packet).await.is_err() {
 					break;
 				}
 			}
@@ -2099,11 +2107,89 @@ pub(super) mod tests {
 		}
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn stalled_udp_outbound_bounds_authenticated_datagram_tasks() {
+		let traffic = Arc::new(TestTraffic::default());
+		let (input, datagrams) = mpsc::unbounded_channel();
+		let (tx, mut output) = mpsc::channel(1);
+		let cancel = CancellationToken::new();
+		let task = tokio::spawn(serve_connection(
+			DummyConn {
+				traffic: Some(traffic.clone()),
+				datagrams: Some(Arc::new(tokio::sync::Mutex::new(datagrams))),
+				..Default::default()
+			},
+			"127.0.0.1:12345".parse().unwrap(),
+			Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),
+			Duration::from_secs(5),
+			callback(RecordingUdp { tx }),
+			cancel.clone(),
+			None,
+			InboundHooks::default(),
+			None,
+			Arc::from("test"),
+		));
+		let frame = |value| {
+			crate::proto::packet_datagram(
+				wire::Packet {
+					assoc_id: 1,
+					pkt_id: 1,
+					frag_total: 1,
+					frag_id: 0,
+					size: 1,
+				},
+				Some(&wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 8080)),
+				&[value],
+			)
+			.unwrap()
+		};
+		let limit = Duration::from_secs(1);
+		input.send(frame(0)).unwrap();
+		tokio::time::timeout(limit, output.recv()).await.unwrap().unwrap();
+
+		// The connection is authenticated and its session is live. With time
+		// paused, sleep advances only after all runnable work has stalled.
+		let idle = Duration::from_millis(1);
+		tokio::time::sleep(idle).await;
+		let metrics = tokio::runtime::Handle::current().metrics();
+		let baseline = metrics.num_alive_tasks();
+		let packet = frame(1);
+		let saturate = async || {
+			// Let the first burst fill the queues and release its permits.
+			// The second burst fills any remaining task slots.
+			for _ in 0..2 {
+				for _ in 0..2 * MAX_DATAGRAM_TASKS_PER_CONN {
+					input.send(packet.clone()).unwrap();
+				}
+				tokio::time::sleep(idle).await;
+			}
+			assert_eq!(metrics.num_alive_tasks() - baseline, MAX_DATAGRAM_TASKS_PER_CONN);
+		};
+		saturate().await;
+
+		// A saturated acceptor must still read and discard the new packet.
+		let excess = frame(2);
+		input.send(excess.clone()).unwrap();
+		tokio::time::sleep(idle).await;
+		assert!(excess.is_unique());
+		while let Ok(Some(packet)) = tokio::time::timeout(idle, output.recv()).await {
+			assert_eq!(packet.payload.as_ref(), &[1]);
+		}
+		assert_eq!(metrics.num_alive_tasks(), baseline);
+		input.send(frame(3)).unwrap();
+		let resumed = tokio::time::timeout(limit, output.recv()).await.unwrap().unwrap();
+		assert_eq!(resumed.payload.as_ref(), &[3]);
+
+		saturate().await;
+		cancel.cancel();
+		tokio::time::timeout(limit, task).await.unwrap().unwrap();
+	}
+
 	/// Drive the uni-stream reader with the bytes an independent TUIC client
 	/// sends.
 	#[tokio::test]
 	async fn uni_stream_packet_command_forwards_the_datagram_instead_of_panicking() {
-		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UdpPacket>();
+		let (tx, mut rx) = mpsc::channel(1);
 		let cb = callback(RecordingUdp { tx });
 
 		// Pre-authenticated context: the packet path requires it, and the fix
