@@ -20,7 +20,7 @@ use arc_swap::ArcSwap;
 use moka::future::Cache;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, info};
+use tracing::Instrument as _;
 use uuid::Uuid;
 use wind_core::{
 	AppContext, Outbound, RoutedFlow,
@@ -38,7 +38,10 @@ use crate::{
 	Error,
 	client::{
 		association::{self, AssociationOptions},
-		session::{Demand, SessionTransition, reconnect as on_reconnect, redial, run_session},
+		session::{
+			Demand,
+			supervisor::{Dialer, Supervisor, validate_backoff, validate_gc, validate_heartbeat},
+		},
 	},
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream, open_connect_stream},
 	quiche::utils::{ConnectionOpts, UdpRelayMode as TransportUdpRelayMode},
@@ -149,17 +152,8 @@ impl TuicheOutbound {
 		socket_factory: Option<UdpSocketFactory>,
 		prefer_post_quantum: bool,
 	) -> Result<Self, Error> {
-		if opts.heartbeat.is_zero() {
-			return Err(eyre::eyre!("TUIC heartbeat interval must be positive"));
-		}
-		if opts.gc_interval.is_zero() {
-			return Err(eyre::eyre!("TUIC GC interval must be positive"));
-		}
-		if opts.gc_lifetime.is_zero() {
-			return Err(eyre::eyre!("TUIC GC lifetime must be positive"));
-		}
-		// Reject a zero backoff before dialing: the supervisor would otherwise
-		// re-dial in a hot loop instead of waiting between attempts.
+		validate_heartbeat(opts.heartbeat)?;
+		validate_gc(opts.gc_interval, opts.gc_lifetime)?;
 		validate_reconnect(&opts.reconnect)?;
 
 		let token = ctx.child_token();
@@ -214,66 +208,23 @@ impl TuicheOutbound {
 	}
 
 	fn start_supervisor(&self, on_demand: Option<Duration>) -> eyre::Result<()> {
-		let heartbeat = on_demand.is_none().then_some(self.opts.heartbeat);
-		eyre::ensure!(
-			!heartbeat.is_some_and(|d| d.is_zero()),
-			"TUIC heartbeat interval must be positive"
-		);
-		let shutdown = self.token.child_token();
-		let gate = on_demand
-			.filter(|_| self.opts.reconnect.enabled)
-			.map(|timeout| self.demand.enable(timeout, shutdown.clone()))
-			.transpose()?;
-		let connection = self.connection.clone();
-		let session = self.session.clone();
-		let ctx = self.ctx.clone();
-		let opts = self.opts.clone();
-		let socket_factory = self.socket_factory.clone();
-		let prefer_post_quantum = self.prefer_post_quantum;
-		let udp_session = self.udp_session.clone();
-
-		let supervisor = async move {
-			let _stop_waiters = shutdown.clone().drop_guard();
-			loop {
-				let conn = connection.load_full().as_ref().clone();
-
-				match run_session(
-					&ctx,
-					&conn,
-					&udp_session,
-					heartbeat,
-					&shutdown,
-					opts.reconnect.enabled,
-					opts.peer_addr,
-				)
-				.await
-				{
-					SessionTransition::Shutdown | SessionTransition::StopAfterLoss => return eyre::Ok(()),
-					SessionTransition::Reconnect => {}
-				}
-
-				match on_reconnect(gate.as_deref(), || {
-					reconnect_loop(&opts, &session, &shutdown, socket_factory.as_ref(), prefer_post_quantum)
-				})
-				.await
-				{
-					Some(new_conn) => {
-						if opts.connection.enable_0rtt {
-							spawn_ticket_capture(&ctx, new_conn.clone(), session.clone(), shutdown.child_token());
-						}
-						connection.store(Arc::new(new_conn));
-						if let Some(gate) = &gate {
-							gate.published();
-						}
-						info!(target: "tuic_out", peer = %opts.peer_addr, "Reconnected");
-					}
-					None => return eyre::Ok(()),
-				}
-			}
+		let dialer = QuicheDialer {
+			opts: self.opts.clone(),
+			session: self.session.clone(),
+			socket_factory: self.socket_factory.clone(),
+			prefer_post_quantum: self.prefer_post_quantum,
 		};
-		self.ctx.spawn(supervisor.in_current_span());
-
-		Ok(())
+		Supervisor {
+			connection: self.connection.clone(),
+			udp_session: self.udp_session.clone(),
+			peer: self.opts.peer_addr,
+			heartbeat: self.opts.heartbeat,
+			reconnect: self.opts.reconnect.enabled,
+			initial_backoff: self.opts.reconnect.initial_backoff,
+			max_backoff: self.opts.reconnect.max_backoff,
+			eager_wait: None,
+		}
+		.start(&self.ctx, &self.token, &self.demand, on_demand, dialer)
 	}
 
 	/// Open a TUIC TCP stream to `target`.
@@ -364,54 +315,35 @@ fn spawn_ticket_capture(
 	);
 }
 
-/// Reject a [`ReconnectConfig`] whose backoff could never grow.
-///
-/// Mirrors the quinn outbound's guard: the shared retry schedule doubles the
-/// current delay, so a zero `initial_backoff` (or a zero `max_backoff`, which
-/// clamps every delay) makes [`reconnect_loop`] re-dial without waiting. The
-/// default config (500 ms → 30 s) is unaffected.
-///
-/// Checked regardless of `enabled`: a zero delay is invalid configuration
-/// either way, and failing at construction is cheaper to diagnose than a busy
-/// loop after the first drop.
 fn validate_reconnect(reconnect: &ReconnectConfig) -> Result<(), Error> {
-	if reconnect.initial_backoff.is_zero() {
-		return Err(eyre::eyre!("TUIC reconnect initial backoff must be positive"));
-	}
-	if reconnect.max_backoff.is_zero() {
-		return Err(eyre::eyre!("TUIC reconnect max backoff must be positive"));
-	}
-	Ok(())
+	validate_backoff(reconnect.initial_backoff, reconnect.max_backoff)
 }
 
-/// Retry [`establish`] with exponential backoff until it succeeds or
-/// `shutdown` fires. Returns `None` if cancelled before a connection is made.
-async fn reconnect_loop(
-	opts: &TuicheOutboundOpts,
-	session: &Arc<Mutex<Option<Vec<u8>>>>,
-	shutdown: &CancellationToken,
-	factory: Option<&UdpSocketFactory>,
+struct QuicheDialer {
+	opts: TuicheOutboundOpts,
+	session: Arc<Mutex<Option<Vec<u8>>>>,
+	socket_factory: Option<UdpSocketFactory>,
 	prefer_post_quantum: bool,
-) -> Option<QuicheConnection> {
-	redial(
-		opts.peer_addr,
-		shutdown,
-		opts.reconnect.initial_backoff,
-		opts.reconnect.max_backoff,
-		|peer| async move {
-			let cached = if opts.connection.enable_0rtt {
-				session.lock().await.clone()
-			} else {
-				None
-			};
-			establish(opts, cached, factory, prefer_post_quantum)
-				.await
-				.map_err(|error| (peer, error))
-		},
-	)
-	.await
 }
 
+impl Dialer<QuicheConnection> for QuicheDialer {
+	async fn dial(&self, peer: SocketAddr) -> Result<QuicheConnection, (SocketAddr, Error)> {
+		let cached = if self.opts.connection.enable_0rtt {
+			self.session.lock().await.clone()
+		} else {
+			None
+		};
+		establish(&self.opts, cached, self.socket_factory.as_ref(), self.prefer_post_quantum)
+			.await
+			.map_err(|error| (peer, error))
+	}
+
+	fn before_publish(&self, ctx: &Arc<AppContext>, conn: &QuicheConnection, shutdown: &CancellationToken) {
+		if self.opts.connection.enable_0rtt {
+			spawn_ticket_capture(ctx, conn.clone(), self.session.clone(), shutdown.child_token());
+		}
+	}
+}
 
 impl Outbound for TuicheOutbound {
 	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
@@ -1099,6 +1031,40 @@ mod tests {
 				assert_eq!(buf, probe);
 			}
 
+			outbound.close();
+			Ok(())
+		}
+
+		#[tokio::test]
+		async fn quiche_on_demand_replaces_a_closed_connection_for_new_streams() -> eyre::Result<()> {
+			let uuid = Uuid::new_v4();
+			let password = Uuid::new_v4().to_string();
+			let (addr, _dir) = start_echo_server(uuid, &password, ConnectionOpts::default()).await?;
+			let outbound = client_builder(addr, uuid, &password, TransportUdpRelayMode::Datagram)
+				.connection_opts(ConnectionOpts {
+					enable_0rtt: true,
+					..Default::default()
+				})
+				.build()
+				.await?;
+			let timeout = Duration::from_secs(5);
+			outbound.start_on_demand(timeout)?;
+			let old = outbound.connection();
+			old.close(0, b"test disconnect");
+			tokio::time::timeout(timeout, old.closed()).await?;
+
+			let target = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 80);
+			tokio::time::timeout(timeout, async {
+				let mut io = outbound.connect_tcp(&target).await?;
+				assert!(!Arc::ptr_eq(&old, &outbound.connection()));
+				io.write_all(b"retry").await?;
+				io.flush().await?;
+				let mut echoed = [0; 5];
+				io.read_exact(&mut echoed).await?;
+				assert_eq!(&echoed, b"retry");
+				eyre::Ok(())
+			})
+			.await??;
 			outbound.close();
 			Ok(())
 		}

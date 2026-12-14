@@ -11,7 +11,7 @@ use moka::future::Cache;
 use quinn::TokioRuntime;
 use tokio::{io::AsyncWriteExt as _, net::UdpSocket};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 use wind_core::{
 	AppContext, ConnectMode, ConnectRequest, Outbound, RoutedFlow, SendFuture, TcpConnector, connector,
@@ -26,7 +26,10 @@ use crate::{
 	Error,
 	client::{
 		association::{self, AssociationOptions},
-		session::{Demand, SessionTransition, reconnect as on_reconnect, redial, run_session},
+		session::{
+			Demand,
+			supervisor::{Dialer, Supervisor, validate_backoff, validate_gc},
+		},
 	},
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream},
 	quinn::utils::{CongestionControl, congestion_controller_factory},
@@ -248,18 +251,7 @@ impl TuicOutbound {
 		let server_name = opts.sni.clone();
 
 		info!(target: "tuic_out", "Creating a new outbound");
-		// `gc_interval`/`gc_lifetime` feed `tokio::time::interval` and the
-		// fragment buffer's per-group lifetime. A zero interval would panic on
-		// construction and a zero lifetime would expire every incomplete group
-		// before it can be reassembled, so both are rejected up front.
-		if opts.gc_interval.is_zero() {
-			return Err(eyre::eyre!("TUIC GC interval must be positive"));
-		}
-		if opts.gc_lifetime.is_zero() {
-			return Err(eyre::eyre!("TUIC GC lifetime must be positive"));
-		}
-		// Reject a zero backoff before binding a socket or dialing: the
-		// supervisor would otherwise re-dial in a hot loop instead of waiting.
+		validate_gc(opts.gc_interval, opts.gc_lifetime)?;
 		validate_reconnect(&opts.reconnect)?;
 		let client_config = {
 			// Validate transport options before TLS can install a process
@@ -373,80 +365,26 @@ impl TuicOutbound {
 	}
 
 	fn start_supervisor(&self, on_demand: Option<Duration>) -> eyre::Result<()> {
-		let heartbeat = on_demand.is_none().then_some(self.opts.heartbeat);
-		eyre::ensure!(
-			!heartbeat.is_some_and(|d| d.is_zero()),
-			"TUIC heartbeat interval must be positive"
-		);
-		let shutdown = self.token.child_token();
-		// An eager reconnect also has to wake requests that arrived
-		// during a resumed handshake. Only on-demand mode waits for callers.
-		let gate = on_demand
-			.or_else(|| self.opts.zero_rtt_handshake.then_some(Duration::from_secs(30)))
-			.filter(|_| self.opts.reconnect.enabled)
-			.map(|timeout| self.demand.enable(timeout, shutdown.clone()))
-			.transpose()?;
-		let connection_cell = self.connection.clone();
-		let endpoint = self.endpoint.clone();
-		let peer_addr = self.peer_addr;
-		let sni = self.sni.clone();
-		let auth = self.opts.auth.clone();
-		let resumption = self.resumption.clone();
-		let reconnect = self.opts.reconnect.clone();
-		let peer_resolver = self.opts.peer_resolver.clone();
-		let socket_factory = self.opts.socket_factory.clone();
-		let socket_wrapper = self.opts.socket_wrapper.clone();
-		let ctx = self.ctx.clone();
-		let udp_session = self.udp_session.clone();
-
-		// Connection supervisor: run one session (heartbeat + incoming
-		// handling) over the live connection until it drops or we shut down.
-		// On an unexpected drop, reconnect with backoff and swap the fresh
-		// connection into `connection_cell` so `handle_tcp` / `handle_udp`
-		// transparently use it. In-flight streams on the old connection are
-		// NOT resurrected — callers see them close and retry, getting new
-		// streams on the new connection.
-		let supervisor = async move {
-			let _stop_waiters = shutdown.clone().drop_guard();
-			loop {
-				let conn = connection_cell.load_full().as_ref().clone();
-
-				match run_session(&ctx, &conn, &udp_session, heartbeat, &shutdown, reconnect.enabled, peer_addr).await {
-					SessionTransition::Shutdown | SessionTransition::StopAfterLoss => return eyre::Ok(()),
-					SessionTransition::Reconnect => {}
-				}
-
-				match on_reconnect(gate.as_deref().filter(|_| on_demand.is_some()), || {
-					reconnect_loop(
-						&endpoint,
-						peer_addr,
-						peer_resolver.as_ref(),
-						&sni,
-						&auth,
-						&resumption,
-						socket_factory.as_ref(),
-						socket_wrapper.as_ref(),
-						&reconnect,
-						&shutdown,
-					)
-				})
-				.await
-				{
-					Some(new_conn) => {
-						connection_cell.store(Arc::new(new_conn));
-						if let Some(gate) = &gate {
-							gate.published();
-						}
-						info!(target: "tuic_out", "Reconnected to {}", peer_addr);
-					}
-					// Cancelled while backing off.
-					None => return eyre::Ok(()),
-				}
-			}
+		let dialer = QuinnDialer {
+			endpoint: self.endpoint.clone(),
+			sni: self.sni.clone(),
+			auth: self.opts.auth.clone(),
+			resumption: self.resumption.clone(),
+			peer_resolver: self.opts.peer_resolver.clone(),
+			socket_factory: self.opts.socket_factory.clone(),
+			socket_wrapper: self.opts.socket_wrapper.clone(),
 		};
-		self.ctx.spawn(supervisor.in_current_span());
-
-		Ok(())
+		Supervisor {
+			connection: self.connection.clone(),
+			udp_session: self.udp_session.clone(),
+			peer: self.peer_addr,
+			heartbeat: self.opts.heartbeat,
+			reconnect: self.opts.reconnect.enabled,
+			initial_backoff: self.opts.reconnect.initial_backoff,
+			max_backoff: self.opts.reconnect.max_backoff,
+			eager_wait: self.opts.zero_rtt_handshake.then_some(Duration::from_secs(30)),
+		}
+		.start(&self.ctx, &self.token, &self.demand, on_demand, dialer)
 	}
 
 	/// Open a TUIC TCP stream to `target`.
@@ -681,94 +619,53 @@ async fn send_early_auth(connection: &QuinnConnection, auth: &(Uuid, Arc<[u8]>))
 	}
 }
 
-/// Reject a [`ReconnectConfig`] whose backoff could never grow.
-///
-/// The shared retry schedule doubles the current delay, so `initial_backoff ==
-/// 0` stays `0` forever: `tokio::time::sleep(ZERO)` returns immediately and
-/// [`reconnect_loop`] becomes a busy loop that re-dials as fast as the OS
-/// allows until shutdown. `max_backoff == 0` is rejected for the same reason —
-/// it would clamp every delay, including a non-zero `initial_backoff`, to
-/// zero. The default config (500 ms → 30 s) is unaffected.
-///
-/// Checked regardless of `enabled`: a zero delay is invalid configuration
-/// either way, and failing at construction is cheaper to diagnose than a busy
-/// loop after the first drop.
 fn validate_reconnect(reconnect: &ReconnectConfig) -> Result<(), Error> {
-	if reconnect.initial_backoff.is_zero() {
-		return Err(eyre::eyre!("TUIC reconnect initial backoff must be positive"));
-	}
-	if reconnect.max_backoff.is_zero() {
-		return Err(eyre::eyre!("TUIC reconnect max backoff must be positive"));
-	}
-	Ok(())
+	validate_backoff(reconnect.initial_backoff, reconnect.max_backoff)
 }
 
-/// Retry [`connect_and_auth`] with exponential backoff until it succeeds or
-/// `shutdown` fires. Returns `None` if cancelled before a connection is made.
-///
-/// When a [`PeerResolver`] is supplied it is consulted before every attempt so
-/// DNS rotation / failover is followed; a resolution error reuses the last
-/// known address. If the peer's address family no longer matches the
-/// endpoint's local socket, the endpoint is rebound (via the caller's socket
-/// factory when present) so the new family is reachable.
-#[allow(clippy::too_many_arguments)]
-async fn reconnect_loop(
-	endpoint: &quinn::Endpoint,
-	peer_addr: SocketAddr,
-	peer_resolver: Option<&PeerResolver>,
-	sni: &str,
-	auth: &(Uuid, Arc<[u8]>),
-	resumption: &Resumption,
-	socket_factory: Option<&UdpSocketFactory>,
-	socket_wrapper: Option<&SocketWrapper>,
-	reconnect: &ReconnectConfig,
-	shutdown: &CancellationToken,
-) -> Option<QuinnConnection> {
-	redial(
-		peer_addr,
-		shutdown,
-		reconnect.initial_backoff,
-		reconnect.max_backoff,
-		|mut current_peer| async move {
-			if let Some(resolver) = peer_resolver {
-				match resolver().await {
-					Ok(addr) => current_peer = addr,
-					Err(e) => {
-						warn!(target: "tuic_out", "Peer re-resolution for {sni} failed: {e}; reusing {current_peer}");
-					}
-				}
-			}
-
-			// A peer that changed address family cannot be reached from the
-			// endpoint's current local socket (quinn rejects an IPv6 peer on an
-			// IPv4 socket). Rebind before dialing so the new family is
-			// reachable.
-			let family_changed = endpoint
-				.local_addr()
-				.map(|local| peer_family_differs(local, current_peer))
-				.unwrap_or(false);
-			if family_changed {
-				match bind_endpoint_socket(current_peer, socket_factory).await {
-					Ok(socket) => {
-						let rebound = wrap_socket(socket, socket_wrapper).and_then(|socket| endpoint.rebind_abstract(socket));
-						if let Err(e) = rebound {
-							warn!(target: "tuic_out", "Failed to rebind endpoint socket for {current_peer}: {e}");
-						}
-					}
-					Err(e) => {
-						warn!(target: "tuic_out", "Failed to create endpoint socket for {current_peer}: {e}");
-					}
-				}
-			}
-
-			connect_and_auth(endpoint, current_peer, sni, auth, resumption)
-				.await
-				.map_err(|error| (current_peer, error))
-		},
-	)
-	.await
+struct QuinnDialer {
+	endpoint: quinn::Endpoint,
+	sni: String,
+	auth: (Uuid, Arc<[u8]>),
+	resumption: Resumption,
+	peer_resolver: Option<PeerResolver>,
+	socket_factory: Option<UdpSocketFactory>,
+	socket_wrapper: Option<SocketWrapper>,
 }
 
+impl Dialer<QuinnConnection> for QuinnDialer {
+	async fn dial(&self, mut peer: SocketAddr) -> Result<QuinnConnection, (SocketAddr, Error)> {
+		if let Some(resolver) = &self.peer_resolver {
+			match resolver().await {
+				Ok(addr) => peer = addr,
+				Err(e) => {
+					warn!(target: "tuic_out", "Peer re-resolution for {} failed: {e}; reusing {peer}", self.sni);
+				}
+			}
+		}
+
+		// Quinn rejects an IPv6 peer on an IPv4 socket. Rebind before
+		// dialing if DNS rotation changed the peer's address family.
+		if self.endpoint.local_addr().is_ok_and(|local| peer_family_differs(local, peer)) {
+			match bind_endpoint_socket(peer, self.socket_factory.as_ref()).await {
+				Ok(socket) => {
+					let rebound = wrap_socket(socket, self.socket_wrapper.as_ref())
+						.and_then(|socket| self.endpoint.rebind_abstract(socket));
+					if let Err(e) = rebound {
+						warn!(target: "tuic_out", "Failed to rebind endpoint socket for {peer}: {e}");
+					}
+				}
+				Err(e) => {
+					warn!(target: "tuic_out", "Failed to create endpoint socket for {peer}: {e}");
+				}
+			}
+		}
+
+		connect_and_auth(&self.endpoint, peer, &self.sni, &self.auth, &self.resumption)
+			.await
+			.map_err(|error| (peer, error))
+	}
+}
 
 /// Owned Quinn stream returned by the TUIC connector. A pending 0-RTT stream
 /// drives authentication and any required replay on subsequent I/O.

@@ -1189,6 +1189,17 @@ pub(super) mod tests {
 	}
 
 	impl DummyConn {
+		#[cfg(all(feature = "client", any(feature = "quinn", feature = "quiche")))]
+		pub(crate) fn already_closed() -> Self {
+			let traffic = TestTraffic::default();
+			traffic.auth_sent.store(true, Ordering::SeqCst);
+			traffic.closed.cancel();
+			Self {
+				traffic: Some(Arc::new(traffic)),
+				..Self::default()
+			}
+		}
+
 		pub(crate) fn with_datagrams(datagrams: mpsc::UnboundedReceiver<Bytes>) -> Self {
 			Self {
 				datagrams: Some(Arc::new(tokio::sync::Mutex::new(datagrams))),

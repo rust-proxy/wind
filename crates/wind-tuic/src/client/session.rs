@@ -13,8 +13,8 @@ use super::ClientTaskExt;
 use crate::proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream};
 
 mod policy;
-pub(crate) use policy::SessionTransition;
-use policy::{Heartbeat, SessionEnd};
+pub(crate) mod supervisor;
+use policy::{Heartbeat, SessionEnd, SessionTransition};
 
 /// Upper bound on a single TUIC UDP command frame read from a uni stream:
 /// header (2) + command (8) + longest address (259) + max payload (`u16`).
@@ -32,7 +32,7 @@ pub(crate) fn next_backoff(current: Duration, max: Duration) -> Duration {
 	current.saturating_mul(2).min(max)
 }
 
-pub(crate) async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Report)>>>(
+async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Report)>>>(
 	mut peer: SocketAddr,
 	shutdown: &CancellationToken,
 	initial: Duration,
@@ -72,7 +72,7 @@ pub(crate) struct Demand {
 	gate: std::sync::OnceLock<Arc<Gate>>,
 }
 
-pub(crate) struct Gate {
+struct Gate {
 	request: tokio::sync::Notify,
 	changed: tokio::sync::watch::Sender<()>,
 	timeout: Duration,
@@ -80,7 +80,7 @@ pub(crate) struct Gate {
 }
 
 impl Demand {
-	pub(crate) fn enable(&self, timeout: Duration, shutdown: CancellationToken) -> eyre::Result<Arc<Gate>> {
+	fn enable(&self, timeout: Duration, shutdown: CancellationToken) -> eyre::Result<Arc<Gate>> {
 		let gate = Arc::new(Gate {
 			request: tokio::sync::Notify::new(),
 			changed: tokio::sync::watch::channel(()).0,
@@ -125,7 +125,7 @@ impl Demand {
 
 /// Only one supervisor polls this future. Drop an in-progress backoff or
 /// dial when its last caller cancels, then go back to sleep.
-pub(crate) async fn reconnect<C, F: Future<Output = Option<C>>>(gate: Option<&Gate>, mut dial: impl FnMut() -> F) -> Option<C> {
+async fn reconnect<C, F: Future<Output = Option<C>>>(gate: Option<&Gate>, mut dial: impl FnMut() -> F) -> Option<C> {
 	let Some(gate) = gate else { return dial().await };
 	loop {
 		while gate.changed.receiver_count() == 0 {
@@ -144,14 +144,14 @@ pub(crate) async fn reconnect<C, F: Future<Output = Option<C>>>(gate: Option<&Ga
 }
 
 impl Gate {
-	pub(crate) fn published(&self) {
+	fn published(&self) {
 		self.changed.send_replace(());
 	}
 }
 
 /// Run the accept loops and stop all session children before allowing a
 /// reconnect.
-pub(crate) async fn run_session<C: QuicConnection>(
+async fn run_session<C: QuicConnection>(
 	ctx: &Arc<AppContext>,
 	conn: &C,
 	udp_session: &Cache<u16, Arc<TuicUdpStream<C>>>,
