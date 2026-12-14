@@ -17,8 +17,8 @@ use std::{
 	time::Duration,
 };
 
+use association::UdpAssociations;
 use eyre::Context as _;
-use moka::future::Cache;
 use tokio::{
 	io::{AsyncRead, AsyncReadExt as _},
 	sync::{Semaphore, mpsc, watch},
@@ -28,8 +28,7 @@ use tracing::{Instrument as _, error, info, warn};
 use uuid::Uuid;
 use wind_core::{
 	ConnInfo, ConnectionPermit, FlowContext, InboundHooks, Protocol, SendFuture, SessionDispatch, StatsCollector, UserId,
-	rule::NetworkType,
-	udp::{UdpChannels, UdpPacket},
+	rule::NetworkType, udp::UdpPacket,
 };
 use wind_quic::{QuicConnection, QuicError};
 
@@ -37,10 +36,11 @@ use crate::{
 	TuicAuthenticator,
 	active::ActiveConnections,
 	authentication::{Admission, AuthState, Position, Rejection, Turn},
-	proto::{UdpStream, read_address_exact, read_header_exact, read_packet_exact},
+	proto::{read_address_exact, read_header_exact, read_packet_exact},
 	wire::{self, CommandTag},
 };
 
+mod association;
 pub(crate) mod auth;
 #[cfg(feature = "masquerade")]
 mod masquerade;
@@ -163,8 +163,6 @@ struct InboundCtx<C: QuicConnection> {
 	/// Track the acceptors and every descendant that may start more work
 	/// while cancellation is propagating.
 	tasks: TaskTracker,
-	fragment_budget: Arc<tokio::sync::Semaphore>,
-	fragment_gc: FragmentGc,
 	conn: C,
 	/// The per-connection `conn` span (created by the backend, entered for the
 	/// whole `serve_connection`). Held so `handle_auth` can record the
@@ -177,9 +175,7 @@ struct InboundCtx<C: QuicConnection> {
 	auth_permit: Mutex<ConnectionPermit>,
 	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
-	udp_sessions: Cache<u16, UdpSession<C>>,
-	/// Cancelling this on connection teardown stops all UDP sessions.
-	udp_root_cancel: CancellationToken,
+	udp_sessions: UdpAssociations<C>,
 	/// Capture the baseline before publishing the identity. A short-lived
 	/// connection can close before the sampler observes authentication.
 	traffic_baseline: OnceLock<(u64, u64)>,
@@ -262,7 +258,7 @@ impl<C: QuicConnection> ConnectionGuard<'_, C> {
 	fn stop(&self) {
 		self.connection.finish_authentication();
 		self.acceptors.cancel();
-		self.connection.udp_root_cancel.cancel();
+		self.connection.udp_sessions.cancel();
 	}
 }
 
@@ -317,32 +313,6 @@ impl<C: QuicConnection> AuthAttempt<'_, C> {
 		self.connection.close_pending_auth(Some(&self.turn), reason);
 	}
 }
-
-/// Per-UDP-session state stored in the LRU cache.
-///
-/// The eviction listener cancels this child of `InboundCtx::udp_root_cancel`
-/// to stop session tasks and any packets waiting for dispatch capacity.
-struct UdpSession<C: QuicConnection> {
-	tuic_stream: Arc<UdpStream<C>>,
-	cancel: CancellationToken,
-}
-
-impl<C: QuicConnection> Clone for UdpSession<C> {
-	fn clone(&self) -> Self {
-		Self {
-			tuic_stream: self.tuic_stream.clone(),
-			cancel: self.cancel.clone(),
-		}
-	}
-}
-
-/// Per-connection ceiling on concurrent UDP associations. Bounds per-connection
-/// memory: each session spawns tasks and owns channels, so an unbounded space
-/// would let one authenticated peer pin a large amount of background work.
-const MAX_UDP_SESSIONS_PER_CONN: u64 = 1024;
-
-/// Keep the combined capacity of the former reassembly and dispatch queues.
-const UDP_DISPATCH_CAPACITY: usize = 128 + 100;
 
 /// Bound pending native UDP work even when an association's queues are full.
 const MAX_DATAGRAM_TASKS_PER_CONN: usize = 256;
@@ -556,25 +526,8 @@ pub async fn serve_connection_with_gc<C>(
 		ConnectionPermit::default()
 	};
 
-	let udp_root_cancel = cancel.child_token();
-
-	// Eviction listener fires for both explicit `remove()` (via Dissociate) and
-	// capacity/LRU pressure. Cancel the session's token so the session tasks
-	// unstick from their channel waits and shut down promptly.
-	let eviction_cancel = move |_k: Arc<u16>, v: UdpSession<C>, _cause| -> moka::notification::ListenerFuture {
-		Box::pin(async move {
-			v.cancel.cancel();
-		})
-	};
-	let udp_sessions = Cache::builder()
-		.max_capacity(MAX_UDP_SESSIONS_PER_CONN)
-		.async_eviction_listener(eviction_cancel)
-		.build();
-
 	let connection = InboundCtx {
 		tasks: TaskTracker::new(),
-		fragment_budget: crate::udp::connection_budget(),
-		fragment_gc,
 		conn,
 		conn_span,
 		traffic_baseline: OnceLock::new(),
@@ -582,8 +535,7 @@ pub async fn serve_connection_with_gc<C>(
 		auth_permit: Mutex::default(),
 		authenticator,
 		auth_timeout,
-		udp_sessions,
-		udp_root_cancel,
+		udp_sessions: UdpAssociations::new(&cancel, fragment_gc),
 		hooks,
 		conn_info,
 		inbound_tag,
@@ -787,8 +739,7 @@ pub async fn serve_connection_with_gc<C>(
 	// Both providers wait for the connection handler. Keep the sampler in
 	// that same future, including during rollback and peer disconnect.
 	tokio::join!(drain, run_traffic_sampler(connection));
-	connection.udp_sessions.invalidate_all();
-	connection.udp_sessions.run_pending_tasks().await;
+	connection.udp_sessions.clear().await;
 	drop(guard);
 	drop(connection_permit);
 
@@ -878,7 +829,7 @@ async fn handle_uni_stream<C: QuicConnection>(
 						.map_err(|e| eyre::eyre!("Failed to read dissociate body: {}", e))?;
 					let (_, assoc_id) =
 						wire::parse_dissociate(&body).map_err(|e| eyre::eyre!("Invalid dissociate body: {e}"))?;
-					handle_dissociate(ctx, assoc_id).await?;
+					ctx.udp_sessions.dissociate(assoc_id).await;
 				}
 				CommandTag::Heartbeat => {
 					tracing::trace!("heartbeat received");
@@ -1102,7 +1053,7 @@ async fn handle_udp_packet<C: QuicConnection>(
 		return Ok(());
 	}
 
-	let session = get_or_create_session(ctx, dispatcher, assoc_id).await?;
+	let session = ctx.udp_sessions.get_or_create(ctx, dispatcher, assoc_id).await;
 
 	let complete = if frag_total == 1 {
 		tracing::trace!(assoc_id, pkt_id, target = %target_addr, len = payload.len(), "UDP packet → outbound");
@@ -1136,143 +1087,6 @@ async fn handle_udp_packet<C: QuicConnection>(
 	}
 }
 
-/// Drive one UDP session's fragment-reassembly GC.
-///
-/// Runs until `cancel` fires (the session's own token, so it always dies with
-/// the session) or the session's `UdpStream` is gone. The weak handle matters:
-/// if the session-creation future is cancelled before moka admits the entry,
-/// nothing else holds the session's cancel token, and a strong handle would
-/// keep both the stream and this task alive forever.
-///
-/// `interval` is a parameter rather than the constant directly so the
-/// regression test can exercise eviction without a multi-second wait.
-async fn run_udp_fragment_gc<C: QuicConnection>(
-	stream: std::sync::Weak<UdpStream<C>>,
-	cancel: CancellationToken,
-	interval: Duration,
-) {
-	let mut gc_interval = tokio::time::interval(interval);
-	gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-	gc_interval.tick().await; // The first tick resolves immediately.
-	loop {
-		tokio::select! {
-			biased;
-			_ = cancel.cancelled() => break,
-			_ = gc_interval.tick() => {
-				match stream.upgrade() {
-					Some(stream) => stream.collect_garbage().await,
-					None => break,
-				}
-			},
-		}
-	}
-}
-
-/// Get an existing UDP session for `assoc_id` or create a new one.
-async fn get_or_create_session<C: QuicConnection>(
-	ctx: &InboundCtx<C>,
-	dispatcher: &impl SessionDispatch,
-	assoc_id: u16,
-) -> eyre::Result<UdpSession<C>> {
-	if let Some(session) = ctx.udp_sessions.get(&assoc_id).await {
-		return Ok(session);
-	}
-
-	// New UDP association ≈ one request.
-	if let Some(stats) = &ctx.hooks.stats
-		&& let Some(user) = ctx.user()
-	{
-		stats.record_request(&user);
-	}
-
-	// Session-level context: the destination is a placeholder — the dispatcher
-	// stamps the first packet's real target onto it before routing (the
-	// per-session routing decision is made on that packet, once).
-	let udp_ctx = FlowContext {
-		target: wind_core::types::TargetAddr::IPv4(std::net::Ipv4Addr::UNSPECIFIED, 0),
-		network: NetworkType::Udp,
-		source: Some(ctx.conn_info.remote_addr),
-		inbound_tag: ctx.inbound_tag.clone(),
-		protocol: Protocol::Tuic,
-		user: ctx.user(),
-		inbound_port: None,
-		inbound_type: None,
-	};
-
-	let conn = ctx.conn.clone();
-	let session_cancel = ctx.udp_root_cancel.child_token();
-	let session = ctx
-		.udp_sessions
-		.entry(assoc_id)
-		.or_insert_with(async {
-			info!("Creating new UDP session for assoc_id {}", assoc_id);
-
-			let (to_outbound_tx, to_outbound_rx) = mpsc::channel::<UdpPacket>(UDP_DISPATCH_CAPACITY);
-			let (from_outbound_tx, mut from_outbound_rx) = mpsc::channel::<UdpPacket>(100);
-
-			// The reply transport is not negotiated on the wire: `UdpStream`
-			// keeps the datagram path only while the peer advertises DATAGRAM
-			// support and otherwise falls back to one uni stream per packet, so
-			// a client on stream relay (`udp_relay_mode = "quic"`) still
-			// receives its replies.
-			let tuic_stream = Arc::new(
-				UdpStream::new(conn, assoc_id, to_outbound_tx)
-					.with_gc_lifetime(ctx.fragment_gc.lifetime)
-					.with_fragment_budget(ctx.fragment_budget.clone()),
-			);
-
-			let outbound_stream = UdpChannels {
-				tx: from_outbound_tx,
-				rx: to_outbound_rx,
-			};
-
-			// Fragment-reassembly GC for this session. Without it the buffer
-			// only ever shrinks under capacity pressure, so an incomplete group
-			// stays pinned for the association's lifetime. A weak handle keeps
-			// the task from pinning the session if this insert is cancelled.
-			ctx.tasks.spawn(
-				run_udp_fragment_gc(Arc::downgrade(&tuic_stream), session_cancel.clone(), ctx.fragment_gc.interval)
-					.in_current_span(),
-			);
-
-			{
-				let response_stream = tuic_stream.clone();
-				// Flow control can stall a send as well as the channel read.
-				spawn_connection_child(&ctx.tasks, session_cancel.clone(), async move {
-					while let Some(packet) = from_outbound_rx.recv().await {
-						if let Err(e) = response_stream.send_packet(packet).await {
-							warn!("Failed to send UDP response (assoc {}): {}", assoc_id, e);
-							break;
-						}
-					}
-				});
-			}
-
-			{
-				let cb = dispatcher.clone();
-				spawn_connection_child(&ctx.tasks, session_cancel.clone(), async move {
-					if let Err(e) = cb.handle_udpstream(udp_ctx, outbound_stream).await {
-						error!("UDP stream handler error (assoc {}): {}", assoc_id, e);
-					}
-				});
-			}
-
-			UdpSession {
-				tuic_stream,
-				cancel: session_cancel,
-			}
-		})
-		.await;
-
-	Ok(session.into_value())
-}
-
-async fn handle_dissociate<C: QuicConnection>(connection: &InboundCtx<C>, assoc_id: u16) -> eyre::Result<()> {
-	connection.udp_sessions.remove(&assoc_id).await;
-	info!("Dissociated UDP session {}", assoc_id);
-	Ok(())
-}
-
 #[cfg(test)]
 pub(super) mod tests {
 	mod late_auth {
@@ -1303,10 +1117,12 @@ pub(super) mod tests {
 	};
 	use wind_quic::{QuicRecvStream, QuicSendStream};
 
+	use super::association::{UDP_DISPATCH_CAPACITY, run_udp_fragment_gc};
 	// Brings in Arc, Duration, Ordering, CancellationToken, QuicError,
 	// CommandTag, and the private helpers under test (`acceptor_loop`,
 	// `is_tuic_prefix`, `read_prefix`).
 	use super::*;
+	use crate::proto::UdpStream;
 
 	/// Visible to the sibling `server::masquerade` test module as well.
 	pub(crate) struct DummyQuicStream(tokio::io::DuplexStream);
@@ -1680,9 +1496,15 @@ pub(super) mod tests {
 		}
 	}
 
+	pub(super) fn udp_session_fixture() -> (InboundCtx<DummyConn>, impl SessionDispatch) {
+		let ctx = unauthenticated_test_ctx(DummyConn::default(), Arc::new(crate::StaticTuicAuth::default()));
+		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
+		let (tx, _rx) = mpsc::channel(1);
+		(ctx, callback(RecordingUdp { tx }))
+	}
+
 	#[tokio::test]
 	async fn udp_sessions_are_cancelled_when_connection_tears_down() {
-		let udp_root_cancel = CancellationToken::new();
 		let started = Arc::new(Notify::new());
 		let dropped = Arc::new(Notify::new());
 		let was_dropped = Arc::new(AtomicBool::new(false));
@@ -1692,42 +1514,18 @@ pub(super) mod tests {
 			was_dropped: was_dropped.clone(),
 		});
 
-		let eviction_cancel = move |_k: Arc<u16>, v: UdpSession<DummyConn>, _cause| -> moka::notification::ListenerFuture {
-			Box::pin(async move {
-				v.cancel.cancel();
-			})
-		};
-		let ctx = InboundCtx {
-			tasks: TaskTracker::new(),
-			fragment_budget: crate::udp::connection_budget(),
-			fragment_gc: FragmentGc {
+		let mut ctx = unauthenticated_test_ctx(DummyConn::default(), Arc::new(crate::StaticTuicAuth::default()));
+		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
+		ctx.udp_sessions = UdpAssociations::new(
+			&ctx.conn_cancel,
+			FragmentGc {
 				interval: Duration::from_millis(10),
 				lifetime: Duration::from_millis(40),
 			},
-			conn: DummyConn::default(),
-			conn_span: tracing::Span::none(),
-			traffic_baseline: OnceLock::new(),
-			auth: watch::Sender::new(AuthState::Authenticated(UserId::from("test-user"))),
-			auth_permit: Mutex::default(),
-			authenticator: Arc::new(crate::StaticTuicAuth::default()),
-			auth_timeout: Duration::from_secs(1),
-			udp_sessions: Cache::builder()
-				.max_capacity(MAX_UDP_SESSIONS_PER_CONN)
-				.async_eviction_listener(eviction_cancel)
-				.build(),
-			udp_root_cancel: udp_root_cancel.clone(),
-			hooks: InboundHooks::default(),
-			conn_info: ConnInfo {
-				remote_addr: "127.0.0.1:12345".parse().unwrap(),
-				protocol: Protocol::Tuic,
-				conn_id: 1,
-			},
-			inbound_tag: Arc::from("test-tuic"),
-			active: None,
-			conn_cancel: CancellationToken::new(),
-		};
+		);
 
-		let stream = get_or_create_session(&ctx, &cb, 7).await.unwrap().tuic_stream;
+		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		let stream = &session.tuic_stream;
 		let target = wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 9);
 		// The dispatcher starts the outbound only after the first complete
 		// packet.
@@ -1762,9 +1560,8 @@ pub(super) mod tests {
 		.expect("configured server fragment GC must run");
 
 		let dropped_notified = dropped.notified();
-		udp_root_cancel.cancel();
-		ctx.udp_sessions.invalidate_all();
-		ctx.udp_sessions.run_pending_tasks().await;
+		ctx.udp_sessions.cancel();
+		ctx.udp_sessions.clear().await;
 
 		tokio::time::timeout(Duration::from_secs(1), dropped_notified)
 			.await
@@ -2225,7 +2022,7 @@ pub(super) mod tests {
 		})
 		.await
 		.unwrap();
-		ctx.udp_root_cancel.cancel();
+		ctx.udp_sessions.cancel();
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2347,9 +2144,8 @@ pub(super) mod tests {
 			wind_core::types::TargetAddr::IPv4(Ipv4Addr::new(127, 0, 0, 1), 8080)
 		);
 
-		ctx.udp_root_cancel.cancel();
-		ctx.udp_sessions.invalidate_all();
-		ctx.udp_sessions.run_pending_tasks().await;
+		ctx.udp_sessions.cancel();
+		ctx.udp_sessions.clear().await;
 	}
 
 	/// Counting [`TuicAuthenticator`] that records the credential lookups the
@@ -2391,10 +2187,9 @@ pub(super) mod tests {
 	/// The same context as [`auth_test_ctx`], but unwrapped so a test can seed
 	/// the auth state before sharing it.
 	fn unauthenticated_test_ctx(conn: DummyConn, auth: Arc<dyn TuicAuthenticator>) -> InboundCtx<DummyConn> {
+		let conn_cancel = CancellationToken::new();
 		InboundCtx {
 			tasks: TaskTracker::new(),
-			fragment_budget: crate::udp::connection_budget(),
-			fragment_gc: FragmentGc::default(),
 			conn,
 			conn_span: tracing::Span::none(),
 			traffic_baseline: OnceLock::new(),
@@ -2402,8 +2197,7 @@ pub(super) mod tests {
 			auth_permit: Mutex::default(),
 			authenticator: auth,
 			auth_timeout: Duration::from_secs(1),
-			udp_sessions: Cache::builder().max_capacity(MAX_UDP_SESSIONS_PER_CONN).build(),
-			udp_root_cancel: CancellationToken::new(),
+			udp_sessions: UdpAssociations::new(&conn_cancel, FragmentGc::default()),
 			hooks: InboundHooks::default(),
 			conn_info: ConnInfo {
 				remote_addr: "127.0.0.1:12345".parse().unwrap(),
@@ -2412,7 +2206,7 @@ pub(super) mod tests {
 			},
 			inbound_tag: Arc::from("test-tuic"),
 			active: None,
-			conn_cancel: CancellationToken::new(),
+			conn_cancel,
 		}
 	}
 
