@@ -4,8 +4,8 @@
 //! This generalizes `wind-tuiche`'s `TuicheDriver`: instead of decoding TUIC
 //! inside the worker, it exposes *raw* QUIC streams and datagrams through
 //! channels. A [`QuicheConnection`](crate::quiche::conn::QuicheConnection)
-//! handle talks to this driver over a command channel and per-stream byte
-//! channels, so all protocol logic lives above the abstraction.
+//! handle talks to this driver over a control channel, per-stream byte
+//! channels and a bounded datagram queue.
 //!
 //! ## Model
 //!
@@ -17,8 +17,8 @@
 //!   queues).
 //! * [`process_writes`] flushes queued opens, datagrams, stream data + FINs,
 //!   stream shutdowns, keying-material exports, and connection close.
-//! * [`wait_for_data`] parks until a handle sends a command or a stream's
-//!   outbound back-channel produces data.
+//! * [`wait_for_data`] parks until a handle sends a command or outbound stream
+//!   data or datagrams are ready.
 //!
 //! [`process_reads`]: ApplicationOverQuic::process_reads
 //! [`process_writes`]: ApplicationOverQuic::process_writes
@@ -31,7 +31,7 @@ use std::{
 	net::SocketAddr,
 	pin::Pin,
 	sync::{
-		Arc, OnceLock,
+		Arc, Mutex, MutexGuard, OnceLock,
 		atomic::{AtomicU32, AtomicUsize, Ordering},
 	},
 	task::{Context, Poll},
@@ -41,7 +41,7 @@ use bytes::{Buf, Bytes};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 // 32-bit MIPS/PowerPC have no native 64-bit atomics.
 use portable_atomic::AtomicU64;
-use tokio::sync::{mpsc, mpsc::error::TrySendError, oneshot};
+use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError, oneshot};
 use tokio_quiche::{
 	ApplicationOverQuic, QuicResult,
 	metrics::Metrics,
@@ -73,8 +73,7 @@ const MAX_PENDING_IN: usize = 256 * 1024;
 /// bound (previously a single slow peer could OOM the process).
 const MAX_PENDING_OUT: usize = 256 * 1024;
 /// Hard cap on queued outbound datagrams. Datagrams are unreliable, so the
-/// oldest are dropped past this — bounding memory when the app queues faster
-/// than the peer drains (the command channel itself is unbounded).
+/// oldest are dropped at admission when the app outpaces the worker.
 const MAX_OUT_DATAGRAMS: usize = 2048;
 /// Hard cap on queued *inbound* datagrams, the mirror of
 /// [`MAX_OUT_DATAGRAMS`]: the handle's receive channel is bounded and the
@@ -107,8 +106,6 @@ pub(crate) enum DriverCommand {
 	/// Open a local unidirectional (send-only) stream; reply with its send
 	/// half.
 	OpenUni(oneshot::Sender<QuicheSend>),
-	/// Queue a datagram for sending.
-	SendDatagram(Bytes),
 	/// Export keying material (RFC 5705).
 	Export {
 		out_len: usize,
@@ -131,8 +128,15 @@ pub(crate) enum DriverCommand {
 	FlushInbound(u64),
 }
 
+struct OutboundDatagrams {
+	queue: VecDeque<Bytes>,
+	limit: usize,
+}
+
 /// State shared between a driver and its handle(s).
 pub(crate) struct Shared {
+	out_datagrams: Mutex<OutboundDatagrams>,
+	datagram_ready: Notify,
 	/// Max writable datagram length (0 == datagrams unavailable).
 	pub max_dgram: AtomicUsize,
 	/// Latched only after both final traffic counters have been published.
@@ -157,6 +161,42 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+	fn outbound(&self) -> MutexGuard<'_, OutboundDatagrams> {
+		self.out_datagrams.lock().unwrap_or_else(|err| err.into_inner())
+	}
+
+	pub(super) fn queue_datagram(&self, data: Bytes) -> crate::Result<()> {
+		let mut out = self.outbound();
+		// Serialize admission with the final purge, including worker
+		// cancellation.
+		if let Some(cause) = self.recorded_cause() {
+			return Err(cause);
+		}
+		let wake = out.queue.is_empty();
+		let evicted = if out.queue.len() == out.limit {
+			out.queue.pop_front()
+		} else {
+			None
+		};
+		out.queue.push_back(data);
+		drop(out);
+		if wake {
+			self.datagram_ready.notify_one();
+		}
+		// Bytes can have a user-provided owner. Release it outside the lock.
+		drop(evicted);
+		Ok(())
+	}
+
+	async fn wait_for_datagrams(&self) {
+		// The queue is authoritative across cancelled waits and
+		// quiche::Error::Done. notify_one retains a permit if a producer races
+		// the empty check.
+		while self.outbound().queue.is_empty() {
+			self.datagram_ready.notified().await;
+		}
+	}
+
 	pub fn recorded_cause(&self) -> Option<QuicError> {
 		self.cause.get().cloned()
 	}
@@ -381,7 +421,6 @@ pub(crate) struct BridgeDriver {
 	accept_uni_tx: AcceptUniTx,
 	dgram_in_tx: DgramInTx,
 
-	out_datagrams: VecDeque<Bytes>,
 	/// Whether an unsendable datagram has already been reported at `warn` for
 	/// this connection (subsequent drops stay at `trace` to avoid log spam).
 	dgram_drop_warned: bool,
@@ -404,6 +443,11 @@ impl BridgeDriver {
 		let (accept_uni_tx, accept_uni_rx) = mpsc::unbounded_channel();
 		let (dgram_in_tx, dgram_in_rx) = mpsc::channel(MAX_IN_DATAGRAMS);
 		let shared = Arc::new(Shared {
+			out_datagrams: Mutex::new(OutboundDatagrams {
+				queue: VecDeque::new(),
+				limit: MAX_OUT_DATAGRAMS,
+			}),
+			datagram_ready: Notify::new(),
 			max_dgram: AtomicUsize::new(0),
 			closed: CancellationToken::new(),
 			cause: OnceLock::new(),
@@ -437,7 +481,6 @@ impl BridgeDriver {
 			accept_bi_tx,
 			accept_uni_tx,
 			dgram_in_tx,
-			out_datagrams: VecDeque::new(),
 			dgram_drop_warned: false,
 			dgram_in_drop_warned: false,
 			pending_exports: VecDeque::new(),
@@ -456,6 +499,8 @@ impl BridgeDriver {
 
 	fn finish_connection(&mut self, cause: QuicError) {
 		let cause = self.shared.cause.get_or_init(|| cause);
+		let discarded = std::mem::take(&mut self.shared.outbound().queue);
+		drop(discarded);
 		self.cmd_rx.close();
 		self.local_bi.pending.clear();
 		self.local_uni.pending.clear();
@@ -674,15 +719,6 @@ impl BridgeDriver {
 		match cmd {
 			DriverCommand::OpenBi(reply) => self.local_bi.enqueue(reply),
 			DriverCommand::OpenUni(reply) => self.local_uni.enqueue(reply),
-			DriverCommand::SendDatagram(b) => {
-				self.out_datagrams.push_back(b);
-				// Bound queued datagrams: drop the oldest past the cap
-				// (datagrams are unreliable, and the command channel is
-				// unbounded).
-				while self.out_datagrams.len() > MAX_OUT_DATAGRAMS {
-					self.out_datagrams.pop_front();
-				}
-			}
 			DriverCommand::FlushInbound(sid) => {
 				self.flush_inbound(sid);
 				// process_reads only runs on packet arrival. The last packet
@@ -821,6 +857,8 @@ impl ApplicationOverQuic for BridgeDriver {
 			Out((u64, Option<Bytes>, mpsc::Receiver<Bytes>)),
 			Cmd(DriverCommand),
 		}
+		let can_send_datagram =
+			!qconn.is_dgram_send_queue_full() && !qconn.is_closed() && !qconn.is_draining() && qconn.local_error().is_none();
 		let ev = {
 			let waiters = &mut self.waiters;
 			let cmd_rx = &mut self.cmd_rx;
@@ -833,6 +871,8 @@ impl ApplicationOverQuic for BridgeDriver {
 				biased;
 				Some(c) = cmd_rx.recv() => Ev::Cmd(c),
 				Some(w) = waiters.next() => Ev::Out(w),
+				// A full transport queue needs network progress, not another wake.
+				_ = self.shared.wait_for_datagrams(), if can_send_datagram => return Ok(()),
 				// Keep the future pending (never resolving) when there is no app
 				// event, rather than busy-looping. The worker still processes
 				// inbound packets and timers in parallel.
@@ -957,27 +997,31 @@ impl ApplicationOverQuic for BridgeDriver {
 			}
 		}
 
-		while let Some(dg) = self.out_datagrams.front() {
-			match qconn.dgram_send(dg.as_ref()) {
-				Ok(()) => {
-					self.out_datagrams.pop_front();
-				}
-				Err(quiche::Error::Done) => break,
-				Err(e) => {
-					// The frame can never be delivered (the peer never
-					// advertised DATAGRAM support, or the payload exceeds the
-					// negotiated maximum), so drop it — but make the loss
-					// visible. Silence here previously hid a total loss of
-					// server→client UDP replies; only the first drop per
-					// connection is reported at `warn` so a peer that keeps
-					// failing cannot spam the log.
-					if self.dgram_drop_warned {
-						trace!("dgram_send error: {e}");
-					} else {
-						self.dgram_drop_warned = true;
-						warn!("dropping unsendable QUIC datagram ({e}); further drops at trace level");
-					}
-					self.out_datagrams.pop_front();
+		// Bound each pass even if producers refill the queue during the drain.
+		// The worker can call process_writes again before polling
+		// wait_for_data. Yield to queued controls even in that case.
+		let pending = self.shared.outbound().queue.len();
+		for _ in 0..pending {
+			if !self.cmd_rx.is_empty() {
+				break;
+			}
+			let mut out = self.shared.outbound();
+			let Some(dg) = out.queue.front() else { break };
+			let result = qconn.dgram_send(dg);
+			if matches!(result, Err(quiche::Error::Done)) {
+				break;
+			}
+			let sent = out.queue.pop_front();
+			drop(out);
+			drop(sent);
+			if let Err(e) = result {
+				// A permanent error must not block later frames. Warn once per
+				// connection so a peer that keeps failing cannot spam the log.
+				if self.dgram_drop_warned {
+					trace!("dgram_send error: {e}");
+				} else {
+					self.dgram_drop_warned = true;
+					warn!("dropping unsendable QUIC datagram ({e}); further drops at trace level");
 				}
 			}
 		}
@@ -1016,7 +1060,10 @@ impl ApplicationOverQuic for BridgeDriver {
 
 #[cfg(test)]
 mod tests {
+	use futures_util::FutureExt;
+
 	use super::*;
+	use crate::{QuicConnection, QuicSendStream};
 
 	#[test]
 	fn cancelled_opens_behind_a_blocked_waiter_do_not_grow_the_queue() {
@@ -1048,9 +1095,119 @@ mod tests {
 		config.set_initial_max_data(64);
 		config.set_initial_max_stream_data_uni(64);
 		config.set_initial_max_streams_uni(1);
+		config.enable_dgram(true, 4, 1);
 		let mut pipe = quiche::test_utils::Pipe::with_config_and_buf(&mut config).unwrap();
 		pipe.handshake().unwrap();
 		pipe
+	}
+
+	#[tokio::test]
+	async fn outbound_datagrams_drop_oldest_and_resume_after_cancel_and_transport_backpressure() {
+		let mut pipe = connected_pipe();
+		let (mut driver, handle) = datagram_driver(&mut pipe.client);
+		{
+			let mut wait = std::pin::pin!(driver.wait_for_data(&mut pipe.client));
+			assert!(wait.as_mut().now_or_never().is_none());
+			handle.send_datagram(Bytes::from_static(b"a")).unwrap();
+			// An incoming packet can cancel the worker's wait after
+			// notification.
+		}
+		handle.clone().send_datagram(Bytes::from_static(b"b")).unwrap();
+		handle.send_datagram(Bytes::from_static(b"c")).unwrap();
+		assert_eq!(driver.shared.outbound().queue.len(), 2);
+		assert!(driver.cmd_rx.is_empty());
+		assert!(matches!(
+			handle.send_datagram(Bytes::from(vec![0; 65536])),
+			Err(QuicError::Datagram(_))
+		));
+
+		for expected in *b"bc" {
+			driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
+			driver.process_writes(&mut pipe.client).unwrap();
+			assert!(pipe.client.is_dgram_send_queue_full());
+			assert!(driver.wait_for_data(&mut pipe.client).now_or_never().is_none());
+			pipe.advance().unwrap();
+			let mut buf = [0];
+			assert_eq!(pipe.server.dgram_recv(&mut buf).unwrap(), 1);
+			assert_eq!(buf, [expected]);
+		}
+		assert!(driver.wait_for_data(&mut pipe.client).now_or_never().is_none());
+		let mut wait = std::pin::pin!(driver.wait_for_data(&mut pipe.client));
+		assert!(wait.as_mut().now_or_never().is_none());
+		handle.send_datagram(Bytes::from_static(b"d")).unwrap();
+		wait.now_or_never().unwrap().unwrap();
+	}
+
+	fn datagram_driver(qconn: &mut QuicheConnection) -> (BridgeDriver, Handle) {
+		let (mut driver, _ready) = BridgeDriver::new(false, quiche::test_utils::Pipe::server_addr(), Span::none());
+		let HandshakeState::Negotiating { handle, .. } = std::mem::replace(&mut driver.handshake, HandshakeState::Established)
+		else {
+			unreachable!()
+		};
+		driver.shared.outbound().limit = 2;
+		driver.process_reads(qconn).unwrap();
+		(driver, handle)
+	}
+
+	#[tokio::test]
+	async fn outbound_datagrams_evict_the_blocked_head_and_skip_permanent_errors() {
+		let mut pipe = connected_pipe();
+		let (mut driver, handle) = datagram_driver(&mut pipe.client);
+		pipe.client.dgram_send(b"first").unwrap();
+		handle.send_datagram(Bytes::from_static(b"blocked")).unwrap();
+		driver.process_writes(&mut pipe.client).unwrap();
+		assert_eq!(driver.shared.outbound().queue.len(), 1);
+
+		// Simulate a datagram admitted before a reduction in the path MTU.
+		driver.shared.queue_datagram(Bytes::from(vec![0; 65536])).unwrap();
+		handle.send_datagram(Bytes::from_static(b"last")).unwrap();
+		pipe.advance().unwrap();
+		driver.process_writes(&mut pipe.client).unwrap();
+		assert!(driver.dgram_drop_warned);
+		assert!(driver.shared.outbound().queue.is_empty());
+		pipe.advance().unwrap();
+		let mut buf = [0; 8];
+		for expected in [b"first".as_slice(), b"last"] {
+			let n = pipe.server.dgram_recv(&mut buf).unwrap();
+			assert_eq!(&buf[..n], expected);
+		}
+	}
+
+	#[tokio::test]
+	async fn outbound_datagrams_yield_to_open_reset_and_close() {
+		let mut pipe = connected_pipe();
+		let (mut driver, handle) = datagram_driver(&mut pipe.client);
+		for _ in 0..5 {
+			handle.send_datagram(Bytes::from_static(b"x")).unwrap();
+		}
+		let mut open = std::pin::pin!(handle.open_uni());
+		assert!(open.as_mut().now_or_never().is_none());
+		assert_eq!(driver.cmd_rx.len(), 1);
+		driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
+		driver.process_writes(&mut pipe.client).unwrap();
+		let mut send = open.now_or_never().unwrap().unwrap();
+		pipe.advance().unwrap();
+		assert!(!pipe.client.is_dgram_send_queue_full());
+		send.reset(17);
+		drop(send);
+		handle.close(42, b"done");
+		driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
+		assert!(matches!(driver.pending_shutdowns.front(), Some((2, Shutdown::Write, 17))));
+		driver.process_writes(&mut pipe.client).unwrap();
+		assert!(!driver.streams.contains_key(&2));
+		assert_eq!(pipe.client.dgram_send_queue_len(), 0);
+		pipe.advance().unwrap();
+		assert!(matches!(
+			pipe.server.stream_recv(2, &mut [0]),
+			Err(quiche::Error::StreamReset(17))
+		));
+		driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
+		driver.process_writes(&mut pipe.client).unwrap();
+		assert_eq!(pipe.client.local_error().unwrap().error_code, 42);
+		assert_eq!(pipe.client.dgram_send_queue_len(), 0);
+		driver.finish_connection(QuicError::LocallyClosed);
+		assert!(driver.shared.outbound().queue.is_empty());
+		assert!(matches!(handle.send_datagram(Bytes::new()), Err(QuicError::LocallyClosed)));
 	}
 
 	#[tokio::test]
@@ -1103,14 +1260,15 @@ mod tests {
 	async fn cancelled_driver_fails_unfinished_reads_and_wakes_closed() {
 		use tokio::io::AsyncReadExt;
 
-		use crate::QuicConnection;
-
 		let (mut driver, _ready) = BridgeDriver::new(true, quiche::test_utils::Pipe::client_addr(), Span::none());
 		let HandshakeState::Negotiating { handle, .. } = &driver.handshake else {
 			unreachable!()
 		};
 		let handle = handle.clone();
 		assert!(handle.close_reason().is_none());
+		driver.shared.max_dgram.store(1, Ordering::Relaxed);
+		handle.send_datagram(Bytes::from_static(b"x")).unwrap();
+		let shared = driver.shared.clone();
 		driver.ensure_incoming(2);
 		let mut reader = handle.accept_uni().await.unwrap();
 		drop(driver);
@@ -1118,6 +1276,11 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(matches!(handle.close_reason(), Some(QuicError::ConnectionLost(_))));
+		assert!(shared.outbound().queue.is_empty());
+		assert!(matches!(
+			handle.send_datagram(Bytes::new()),
+			Err(QuicError::ConnectionLost(_))
+		));
 		assert!(matches!(handle.accept_uni().await, Err(QuicError::ConnectionLost(_))));
 		assert!(reader.read(&mut [0]).await.is_err());
 	}

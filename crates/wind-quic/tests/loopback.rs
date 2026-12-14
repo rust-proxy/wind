@@ -123,6 +123,48 @@ async fn quiche_datagram_settings() {
 	.unwrap();
 }
 
+#[cfg(feature = "quiche")]
+#[tokio::test]
+async fn quiche_outbound_datagrams_resume_alongside_stream_reset() {
+	use wind_quic::quiche;
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, transport) = configs(&cert, &key);
+	let mut acceptor = quiche::bind_server(([127, 0, 0, 1], 0).into(), &server_tls, &transport, None)
+		.await
+		.unwrap();
+	let addr = acceptor.local_addr();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(addr, &client_tls, &transport));
+		let (server, client) = (server.unwrap(), client.unwrap());
+		let mut send = client.open_uni().await.unwrap();
+		send.write_u8(1).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		assert_eq!(recv.read_u8().await.unwrap(), 1);
+
+		// Enqueue the whole burst and RESET before yielding to the worker.
+		for byte in 0..3 {
+			client.clone().send_datagram(Bytes::from(vec![byte])).unwrap();
+		}
+		send.reset(17);
+		let err = recv.read_u8().await.unwrap_err();
+		assert!(matches!(QuicError::from(err), QuicError::Reset(17)));
+		let mut received = Vec::new();
+		for _ in 0..3 {
+			received.push(server.read_datagram().await.unwrap()[0]);
+		}
+		// DATAGRAM frames may be reordered on the wire.
+		received.sort_unstable();
+		assert_eq!(received, [0, 1, 2]);
+		check_datagram(&client, &server, true).await;
+		client.close(42, b"done");
+		tokio::join!(server.closed(), client.closed());
+		check_close_reason(&server, |e| matches!(e, QuicError::ApplicationClosed { code: 42 })).await;
+	})
+	.await
+	.expect("RESET and both datagram bursts must reach the peer");
+}
+
 /// The shared exercise. `server` is a freshly-accepted server connection;
 /// `client` is the matching client connection.
 async fn run_case<C: QuicConnection>(server: C, client: C) {

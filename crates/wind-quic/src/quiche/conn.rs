@@ -1,9 +1,8 @@
 //! The cloneable [`QuicConnection`] handle for the quiche backend.
 //!
-//! All methods translate into messages to the connection's
-//! [`BridgeDriver`](crate::quiche::driver::BridgeDriver): commands over an
-//! unbounded channel, stream/datagram accepts over receive channels (guarded by
-//! async mutexes because the trait methods take `&self` on a `Clone` handle).
+//! Control commands go to the [`BridgeDriver`](crate::quiche::driver::BridgeDriver)
+//! over an unbounded channel. All clones share one bounded outbound DATAGRAM
+//! queue. Stream data uses separate bounded channels per stream.
 
 use std::{
 	net::SocketAddr,
@@ -129,10 +128,7 @@ impl QuicConnection for QuicheConnection {
 		if data.len() > max {
 			return Err(QuicError::Datagram(format!("datagram {} bytes > max {}", data.len(), max)));
 		}
-		self.0
-			.cmd_tx
-			.send(DriverCommand::SendDatagram(data))
-			.map_err(|_| self.0.shared.close_reason())
+		self.0.shared.queue_datagram(data)
 	}
 
 	async fn read_datagram(&self) -> Result<Bytes, QuicError> {
