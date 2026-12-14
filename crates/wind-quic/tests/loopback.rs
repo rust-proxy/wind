@@ -393,6 +393,53 @@ async fn send_contract<C: QuicConnection>(server: C, client: C) {
 
 #[cfg(feature = "quinn")]
 #[tokio::test]
+async fn quinn_finish_checks_the_stream_before_reporting_success() {
+	use wind_quic::{QuicRecvStream, quinn};
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, transport) = configs(&cert, &key);
+	let acceptor = quinn::bind_server(([127, 0, 0, 1], 0).into(), &server_tls, &transport).unwrap();
+	let local = acceptor.local_addr().unwrap();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), quinn::connect(local, &client_tls, &transport));
+		let (server, client) = (server.unwrap().unwrap(), client.unwrap());
+		let (mut stopped, _response) = client.open_bi().await.unwrap();
+		stopped.write_all(b"x").await.unwrap();
+		let (_reply, mut request) = server.accept_bi().await.unwrap();
+		request.stop(37);
+		// Observe delivery without touching the sender. A flush or another
+		// write could cache the error and mask a broken finish path.
+		while client.inner().stats().frame_rx.stop_sending == 0 {
+			tokio::task::yield_now().await;
+		}
+		assert!(matches!(stopped.finish(), Err(QuicError::Reset(37))));
+		assert!(matches!(
+			QuicError::from(stopped.shutdown().await.unwrap_err()),
+			QuicError::Reset(37)
+		));
+
+		let (mut other, _response) = client.open_bi().await.unwrap();
+		other.write_all(b"ok").await.unwrap();
+		other.shutdown().await.unwrap();
+		let (mut reply, mut request) = server.accept_bi().await.unwrap();
+		let mut body = Vec::new();
+		request.read_to_end(&mut body).await.unwrap();
+		assert_eq!(body, b"ok");
+
+		// The accepted send half has not seen a STOP. A connection error
+		// still takes effect even if no write or flush has observed it.
+		client.close(42, b"done");
+		server.closed().await;
+		assert!(matches!(reply.finish(), Err(QuicError::ApplicationClosed { code: 42 })));
+		assert!(matches!(stopped.finish(), Err(QuicError::Reset(37))));
+		other.finish().unwrap();
+	})
+	.await
+	.unwrap();
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
 async fn quinn_send_contract() {
 	use wind_quic::quinn;
 

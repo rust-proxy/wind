@@ -34,17 +34,25 @@ use crate::{
 /// for a bidirectional Tokio stream.
 pub struct QuinnSend {
 	inner: quinn::SendStream,
-	end: Option<Result<(), QuicError>>,
+	state: SendState,
+}
+
+enum SendState {
+	// A standalone SendStream does not expose whether it used 0-RTT.
+	EarlyOrUnknown,
+	Established,
+	Finished,
+	Failed(Box<QuicError>),
 }
 
 /// quinn recv half.
 pub struct QuinnRecv(quinn::RecvStream);
 
 impl From<quinn::SendStream> for QuinnSend {
-	fn from(stream: quinn::SendStream) -> Self {
+	fn from(inner: quinn::SendStream) -> Self {
 		Self {
-			inner: stream,
-			end: None,
+			inner,
+			state: SendState::EarlyOrUnknown,
 		}
 	}
 }
@@ -56,42 +64,60 @@ impl From<quinn::RecvStream> for QuinnRecv {
 }
 
 impl QuinnSend {
-	fn check(&mut self) -> crate::Result<()> {
-		if let Some(result) = &self.end {
-			return result.clone();
+	fn pair(inner: quinn::SendStream, recv: quinn::RecvStream) -> (Self, QuinnRecv) {
+		// Quinn constructs both halves with the same 0-RTT flag.
+		let state = if recv.is_0rtt() {
+			SendState::EarlyOrUnknown
+		} else {
+			SendState::Established
+		};
+		(Self { inner, state }, QuinnRecv(recv))
+	}
+
+	fn fail(&mut self, cause: QuicError) -> QuicError {
+		self.state = SendState::Failed(Box::new(cause.clone()));
+		cause
+	}
+
+	fn check(&mut self, fin_submitted: bool) -> crate::Result<()> {
+		match &self.state {
+			SendState::Finished => return Ok(()),
+			SendState::Failed(err) => return Err((**err).clone()),
+			SendState::EarlyOrUnknown | SendState::Established => {}
 		}
-		// Native finish treats STOP_SENDING as success and native flush is
-		// a no-op. Sample only an already known failure. Awaiting stopped()
-		// here would wait for peer ACKs (or forever on an open stream).
+		// Native finish treats STOP_SENDING as success. Poll once for the
+		// exact cause, without waiting for the peer to acknowledge the FIN.
 		let cause = match std::pin::pin!(self.inner.stopped())
 			.as_mut()
 			.poll(&mut Context::from_waker(std::task::Waker::noop()))
 		{
 			Poll::Pending => return Ok(()),
 			Poll::Ready(Ok(Some(code))) => QuicError::Reset(code.into_inner()),
+			// A fast peer may have already acknowledged our FIN.
+			Poll::Ready(Ok(None)) if fin_submitted => return Ok(()),
 			Poll::Ready(Ok(None)) => QuicError::Other("QUIC send stream already closed".into()),
 			Poll::Ready(Err(err)) => quinn::WriteError::from(err).into(),
 		};
-		self.end = Some(Err(cause.clone()));
-		Err(cause)
+		Err(self.fail(cause))
 	}
 }
 
 impl AsyncWrite for QuinnSend {
 	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		if let Some(end) = &self.end {
-			end.clone().map_err(send_error)?;
-			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+		match &self.state {
+			SendState::EarlyOrUnknown | SendState::Established => {}
+			SendState::Finished => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+			SendState::Failed(err) => return Poll::Ready(Err(send_error((**err).clone()))),
 		}
 		Pin::new(&mut self.inner).poll_write(cx, buf).map_err(|err| {
-			self.end = Some(Err(err.clone().into()));
+			self.state = SendState::Failed(Box::new(err.clone().into()));
 			io::Error::from(err)
 		})
 	}
 
 	fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		// Quinn writes directly into its local transport buffer.
-		Poll::Ready(self.check().map_err(send_error))
+		Poll::Ready(self.check(false).map_err(send_error))
 	}
 
 	fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -101,19 +127,32 @@ impl AsyncWrite for QuinnSend {
 
 impl QuicSendStream for QuinnSend {
 	fn finish(&mut self) -> Result<(), QuicError> {
-		self.check()?;
-		if self.end.is_none() {
-			let result = self.inner.finish().map_err(|err| QuicError::Other(err.to_string()));
-			self.end = Some(result.clone());
-			return result;
-		}
+		let result = match self.state {
+			SendState::Established => {
+				// Keep the last write and FIN adjacent. Registering and
+				// dropping a stopped() waiter in between can split them across
+				// packets.
+				let result = self.inner.finish();
+				self.check(result.is_ok())?;
+				result
+			}
+			SendState::EarlyOrUnknown => {
+				// Native finish does not check for rejected 0-RTT stream IDs.
+				self.check(false)?;
+				self.inner.finish()
+			}
+			SendState::Finished => return Ok(()),
+			SendState::Failed(ref err) => return Err((**err).clone()),
+		};
+		result.map_err(|err| self.fail(QuicError::Other(err.to_string())))?;
+		self.state = SendState::Finished;
 		Ok(())
 	}
 
 	fn reset(&mut self, code: u64) {
-		if self.check().is_ok() {
+		if self.check(false).is_ok() {
 			let _ = self.inner.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
-			self.end = Some(Err(QuicError::Other("QUIC send stream reset locally".into())));
+			self.state = SendState::Failed(Box::new(QuicError::Other("QUIC send stream reset locally".into())));
 		}
 	}
 
@@ -190,12 +229,12 @@ impl QuicConnection for QuinnConnection {
 
 	async fn open_bi(&self) -> Result<(QuinnSend, QuinnRecv), QuicError> {
 		let (s, r) = self.conn.open_bi().await?;
-		Ok((s.into(), QuinnRecv(r)))
+		Ok(QuinnSend::pair(s, r))
 	}
 
 	async fn accept_bi(&self) -> Result<(QuinnSend, QuinnRecv), QuicError> {
 		let (s, r) = self.conn.accept_bi().await?;
-		Ok((s.into(), QuinnRecv(r)))
+		Ok(QuinnSend::pair(s, r))
 	}
 
 	async fn open_uni(&self) -> Result<QuinnSend, QuicError> {
