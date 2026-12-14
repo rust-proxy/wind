@@ -1,12 +1,13 @@
 // Real QUIC, including the production TUIC dialer, decoder and admission hooks.
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
-use wind_core::{ConnInfo, ConnectDecision, ConnectMode, ConnectRequest, ConnectionHooks, TuicAuthenticator, UserId};
+use uuid::Uuid;
+use wind_core::{ConnInfo, ConnectDecision, ConnectMode, ConnectRequest, ConnectionHooks, UserId};
 
 use super::*;
 use crate::{
-	proto::ClientProtoExt,
+	proto::{ClientProtoExt, UdpRelayMode},
 	quinn::{
-		CongestionControl, UdpRelayMode,
+		CongestionControl,
 		outbound::{Resumption, TuicOutbound, TuicOutboundOpts, connect_and_auth},
 	},
 };
@@ -23,7 +24,7 @@ struct Observer(Uuid, mpsc::UnboundedSender<Event>);
 impl TuicAuthenticator for Observer {
 	async fn lookup(&self, id: &Uuid) -> Option<(UserId, Arc<[u8]>)> {
 		self.1.send(Event::Lookup).unwrap();
-		(*id == self.0).then(|| (UserId::from(*id), Arc::from(&b"test-secret"[..])))
+		(*id == self.0).then(|| (UserId::new(id.into_bytes()), Arc::from(&b"test-secret"[..])))
 	}
 }
 
@@ -133,8 +134,8 @@ async fn run(with_initial: bool) {
 			early_auth: true,
 			tls,
 			bound_addr: Some(bound),
+			authenticator: observer.clone(),
 			hooks: InboundHooks {
-				tuic_auth: Some(observer.clone()),
 				connection: Some(observer),
 				..Default::default()
 			},
@@ -154,7 +155,7 @@ async fn run(with_initial: bool) {
 		first.inner().handshake_confirmed().await.unwrap();
 		assert!(!first.inner().accepted_0rtt());
 		assert_eq!(events.recv().await, Some(Event::Lookup));
-		assert_eq!(events.recv().await, Some(Event::Admitted(id.into())));
+		assert_eq!(events.recv().await, Some(Event::Admitted(UserId::new(id.into_bytes()))));
 
 		// Hold server packets until both TUIC prefixes have arrived.
 		// Waiting for an exporter from the completed handshake would deadlock
@@ -188,7 +189,7 @@ async fn run(with_initial: bool) {
 			assert!(futures_util::poll!(std::pin::pin!(stream.write(b"next"))).is_pending());
 			assert_eq!(events.recv().await, Some(Event::Lookup));
 			while prefixes.recv().await.unwrap().0 != back.local_addr().unwrap() {}
-			assert_eq!(events.recv().await, Some(Event::Admitted(id.into())));
+			assert_eq!(events.recv().await, Some(Event::Admitted(UserId::new(id.into_bytes()))));
 			let (mut peer, _) = target_tcp.accept().await.unwrap();
 			let mut buf = [0; 5];
 			peer.read_exact(&mut buf).await.unwrap();
@@ -233,7 +234,7 @@ async fn run(with_initial: bool) {
 		assert_eq!(events.recv().await, Some(Event::Lookup));
 		retry.send_auth(&id, &auth.1).await.unwrap();
 		assert_eq!(events.recv().await, Some(Event::Lookup));
-		assert_eq!(events.recv().await, Some(Event::Admitted(id.into())));
+		assert_eq!(events.recv().await, Some(Event::Admitted(UserId::new(id.into_bytes()))));
 		retry.inner().handshake_confirmed().await.unwrap();
 
 		// Same certificate, fresh ticket store. The server must reject the
@@ -293,14 +294,14 @@ async fn run(with_initial: bool) {
 				assert!(!conn.inner().accepted_0rtt());
 				while prefixes.recv().await.unwrap().0 != client.local_addr().unwrap() {}
 				assert_eq!(events.recv().await, Some(Event::Lookup));
-				assert_eq!(events.recv().await, Some(Event::Admitted(id.into())));
+				assert_eq!(events.recv().await, Some(Event::Admitted(UserId::new(id.into_bytes()))));
 				conn.inner().handshake_confirmed().await.unwrap();
 				conn.inner().close(0u32.into(), b"done");
 			};
 			let accept = async {
 				handle_connection(
 					fresh.accept().await.unwrap(),
-					Arc::new(HashMap::new()),
+					inbound.opts.authenticator.clone(),
 					Duration::from_secs(3),
 					true,
 					true,
@@ -436,8 +437,8 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 			zero_rtt: true,
 			early_auth: true,
 			bound_addr: Some(bound),
+			authenticator: observer.clone(),
 			hooks: InboundHooks {
-				tuic_auth: Some(observer.clone()),
 				connection: Some(observer),
 				..Default::default()
 			},
@@ -464,7 +465,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 		let old = client.connection.load_full();
 		old.inner().handshake_confirmed().await.unwrap();
 		assert_eq!(auth.recv().await, Some(Event::Lookup));
-		assert_eq!(auth.recv().await, Some(Event::Admitted(id.into())));
+		assert_eq!(auth.recv().await, Some(Event::Admitted(UserId::new(id.into_bytes()))));
 		let endpoint = SocketAddr::new(local.ip(), client.endpoint.local_addr().unwrap().port());
 		check_live_relay(&client, &echo).await;
 		old.inner().close(0u32.into(), b"reconnect");
@@ -492,7 +493,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 				} => peer,
 			};
 			assert_eq!(auth.recv().await, Some(Event::Lookup));
-			assert_eq!(auth.recv().await, Some(Event::Admitted(id.into())));
+			assert_eq!(auth.recv().await, Some(Event::Admitted(UserId::new(id.into_bytes()))));
 			assert!(Arc::ptr_eq(&old, &client.connection.load_full()));
 
 			// Join an existing offer, then drop the original waiter. Without

@@ -51,7 +51,7 @@ async fn disconnect_while_auth_hook_is_pending_ignores_its_result() {
 		.expect("the admitted authentication must finish after its hook resumes");
 
 		assert_eq!(ctx.user(), None);
-		assert_eq!(active.count_for(&UserId::from(uuid)), 0);
+		assert_eq!(active.count_for(&UserId::new(uuid.into_bytes())), 0);
 		assert!(!ensure_authed(&ctx).await);
 		let retry = tokio::time::timeout(Duration::from_secs(2), handle_auth(&ctx, uuid, [0xAB; 32]))
 			.await

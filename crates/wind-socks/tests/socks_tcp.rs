@@ -22,7 +22,10 @@ use wind_core::{
 	AbstractInbound, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, tcp::AbstractTcpStream,
 	types::TargetAddr, udp::UdpStream,
 };
-use wind_socks::inbound::{AuthMode, InboundMode, SocksInbound, SocksInboundOpt};
+use wind_socks::{
+	StaticUserPass, UserPassAuthenticator,
+	inbound::{InboundMode, SocksInbound, SocksInboundOpt},
+};
 
 /// Router that forwards everything to the `"default"` outbound handler.
 struct ForwardRouter;
@@ -79,11 +82,15 @@ async fn spawn_echo() -> SocketAddr {
 
 /// Spawn a SOCKS5 inbound with the given auth mode; returns its address and a
 /// cancel token to shut it down.
-async fn spawn_socks(auth: AuthMode) -> (SocketAddr, CancellationToken) {
+async fn spawn_socks(auth: Option<Arc<dyn UserPassAuthenticator>>) -> (SocketAddr, CancellationToken) {
 	spawn_listener(InboundMode::Socks5, auth, Arc::new(RelayOutbound)).await
 }
 
-async fn spawn_listener(mode: InboundMode, auth: AuthMode, outbound: Arc<dyn Outbound>) -> (SocketAddr, CancellationToken) {
+async fn spawn_listener(
+	mode: InboundMode,
+	auth: Option<Arc<dyn UserPassAuthenticator>>,
+	outbound: Arc<dyn Outbound>,
+) -> (SocketAddr, CancellationToken) {
 	spawn_limited(
 		mode,
 		auth,
@@ -96,7 +103,7 @@ async fn spawn_listener(mode: InboundMode, auth: AuthMode, outbound: Arc<dyn Out
 
 async fn spawn_limited(
 	mode: InboundMode,
-	auth: AuthMode,
+	auth: Option<Arc<dyn UserPassAuthenticator>>,
 	outbound: Arc<dyn Outbound>,
 	admission: wind_core::TcpAdmission,
 	timeout: Duration,
@@ -106,7 +113,7 @@ async fn spawn_limited(
 	let opts = SocksInboundOpt {
 		listen_addr: "127.0.0.1:0".parse().unwrap(),
 		public_addr: None,
-		auth,
+		authenticator: auth,
 		skip_auth: false,
 		allow_udp: false,
 		inbound_tag: "test-socks".into(),
@@ -196,7 +203,7 @@ async fn assert_echo_roundtrip(s: &mut TcpStream) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_auth_tcp_connect_ipv4_echoes() {
 	let echo = spawn_echo().await;
-	let (proxy, _cancel) = spawn_socks(AuthMode::NoAuth).await;
+	let (proxy, _cancel) = spawn_socks(None).await;
 
 	let mut s = TcpStream::connect(proxy).await.unwrap();
 	negotiate_no_auth(&mut s).await;
@@ -208,7 +215,7 @@ async fn no_auth_tcp_connect_ipv4_echoes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_auth_tcp_connect_domain_echoes() {
 	let echo = spawn_echo().await;
-	let (proxy, _cancel) = spawn_socks(AuthMode::NoAuth).await;
+	let (proxy, _cancel) = spawn_socks(None).await;
 
 	let mut s = TcpStream::connect(proxy).await.unwrap();
 	negotiate_no_auth(&mut s).await;
@@ -220,11 +227,7 @@ async fn no_auth_tcp_connect_domain_echoes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn password_auth_accepts_correct_credentials() {
 	let echo = spawn_echo().await;
-	let (proxy, _cancel) = spawn_socks(AuthMode::Password {
-		username: "alice".into(),
-		password: "s3cret".into(),
-	})
-	.await;
+	let (proxy, _cancel) = spawn_socks(Some(Arc::new(StaticUserPass::new("alice", "s3cret")))).await;
 
 	let mut s = TcpStream::connect(proxy).await.unwrap();
 	let status = negotiate_password(&mut s, "alice", "s3cret").await.unwrap();
@@ -237,11 +240,7 @@ async fn password_auth_accepts_correct_credentials() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn password_auth_rejects_wrong_credentials() {
-	let (proxy, _cancel) = spawn_socks(AuthMode::Password {
-		username: "alice".into(),
-		password: "s3cret".into(),
-	})
-	.await;
+	let (proxy, _cancel) = spawn_socks(Some(Arc::new(StaticUserPass::new("alice", "s3cret")))).await;
 
 	for (name, pass) in [("alice", "wrong"), ("alice", "s3creX"), ("alicX", "s3cret")] {
 		let mut s = TcpStream::connect(proxy).await.unwrap();
@@ -252,7 +251,7 @@ async fn password_auth_rejects_wrong_credentials() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_command_is_rejected() {
-	let (proxy, _cancel) = spawn_socks(AuthMode::NoAuth).await;
+	let (proxy, _cancel) = spawn_socks(None).await;
 
 	let mut s = TcpStream::connect(proxy).await.unwrap();
 	negotiate_no_auth(&mut s).await;
@@ -284,7 +283,7 @@ async fn http_head(s: &mut TcpStream) -> String {
 async fn socks4_and_4a_relay_pipelined_payload_in_both_modes() {
 	let echo = spawn_echo().await;
 	for mode in [InboundMode::Socks, InboundMode::Mixed] {
-		let (addr, token) = spawn_listener(mode, AuthMode::NoAuth, Arc::new(RelayOutbound)).await;
+		let (addr, token) = spawn_listener(mode, None, Arc::new(RelayOutbound)).await;
 		for domain in [false, true] {
 			let mut client = TcpStream::connect(addr).await.unwrap();
 			let mut frame = vec![4, 1];
@@ -319,11 +318,7 @@ async fn socks4_and_4a_relay_pipelined_payload_in_both_modes() {
 async fn http_connect_in_both_modes_through_authenticated_socks_outbound() {
 	use wind_socks::action::{SocksOutbound, SocksOutboundOpts};
 	let echo = spawn_echo().await;
-	let (hop, hop_token) = spawn_socks(AuthMode::Password {
-		username: "client".into(),
-		password: "demo".into(),
-	})
-	.await;
+	let (hop, hop_token) = spawn_socks(Some(Arc::new(StaticUserPass::new("client", "demo")))).await;
 	for mode in [InboundMode::Http, InboundMode::Mixed] {
 		let outbound = SocksOutbound::new(SocksOutboundOpts {
 			addr: hop.to_string(),
@@ -333,7 +328,7 @@ async fn http_connect_in_both_modes_through_authenticated_socks_outbound() {
 			stream_timeout: Duration::ZERO,
 			tcp_keepalive: None,
 		});
-		let (addr, token) = spawn_listener(mode, AuthMode::NoAuth, Arc::new(outbound)).await;
+		let (addr, token) = spawn_listener(mode, None, Arc::new(outbound)).await;
 		let mut client = TcpStream::connect(addr).await.unwrap();
 		client
 			.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\nearly").as_bytes())
@@ -358,10 +353,7 @@ async fn http_forward_streams_body_and_checks_credentials_for_every_request() {
 	let upstream = origin.local_addr().unwrap();
 	let (addr, token) = spawn_listener(
 		InboundMode::Mixed,
-		AuthMode::Password {
-			username: "u".into(),
-			password: "p".into(),
-		},
+		Some(Arc::new(StaticUserPass::new("u", "p"))),
 		Arc::new(RelayOutbound),
 	)
 	.await;
@@ -423,7 +415,7 @@ async fn http_forward_streams_body_and_checks_credentials_for_every_request() {
 
 #[tokio::test]
 async fn single_protocol_modes_reject_other_protocols() {
-	let (socks, token) = spawn_listener(InboundMode::Socks, AuthMode::NoAuth, Arc::new(RelayOutbound)).await;
+	let (socks, token) = spawn_listener(InboundMode::Socks, None, Arc::new(RelayOutbound)).await;
 	let mut client = TcpStream::connect(socks).await.unwrap();
 	client
 		.write_all(b"GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -435,7 +427,7 @@ async fn single_protocol_modes_reject_other_protocols() {
 		.unwrap();
 	assert!(matches!(read, Ok(0) | Err(_)));
 	token.cancel();
-	let (http, token) = spawn_listener(InboundMode::Http, AuthMode::NoAuth, Arc::new(RelayOutbound)).await;
+	let (http, token) = spawn_listener(InboundMode::Http, None, Arc::new(RelayOutbound)).await;
 	let mut client = TcpStream::connect(http).await.unwrap();
 	client.write_all(&[5, 1, 0]).await.unwrap();
 	client.shutdown().await.unwrap();
@@ -456,10 +448,7 @@ async fn expect_closed(stream: &mut TcpStream) {
 async fn idle_detection_incomplete_auth_and_http_headers_expire() {
 	let (addr, cancel) = spawn_limited(
 		InboundMode::Mixed,
-		AuthMode::Password {
-			username: "a".into(),
-			password: "b".into(),
-		},
+		Some(Arc::new(StaticUserPass::new("a", "b"))),
 		Arc::new(RelayOutbound),
 		wind_core::TcpAdmission::new(8, 8),
 		Duration::from_millis(150),
@@ -478,7 +467,7 @@ async fn admission_precedes_peek_and_releases_after_command_timeout() {
 	let limit = wind_core::TcpAdmission::new(1, 1);
 	let (addr, cancel) = spawn_limited(
 		InboundMode::Mixed,
-		AuthMode::NoAuth,
+		None,
 		Arc::new(RelayOutbound),
 		limit,
 		Duration::from_secs(1),

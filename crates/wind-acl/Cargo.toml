@@ -25,7 +25,7 @@ all-formats = ["mrs", "srs", "clash-yaml", "clash-text", "sing-box-json"]
 [dependencies]
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
 # Wind framework
-wind-core = { workspace = true, default-features = true }
+wind-core.workspace = true
 wind-rule.workspace = true
 wind-geodata.workspace = true
 

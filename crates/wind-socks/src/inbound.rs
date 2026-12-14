@@ -24,7 +24,7 @@ use wind_core::{
 	udp::{UdpPacket, UdpStream},
 };
 
-use crate::wire;
+use crate::{UserPassAuthenticator, wire};
 
 #[cfg(test)]
 mod tests;
@@ -36,8 +36,9 @@ pub struct SocksInboundOpt {
 	/// Our external IP address to be sent in reply packets (required for UDP)
 	pub public_addr: Option<std::net::IpAddr>,
 
-	/// Choose authentication type
-	pub auth: AuthMode,
+	/// Shared by SOCKS5 and HTTP Basic. Set this in the inbound factory to
+	/// replace configured credentials. A rejection never falls back.
+	pub authenticator: Option<Arc<dyn UserPassAuthenticator>>,
 
 	/// Don't perform the auth handshake, send directly the command request
 	pub skip_auth: bool,
@@ -48,18 +49,12 @@ pub struct SocksInboundOpt {
 	/// Stable per-inbound identifier used by `IN-NAME` routing rules.
 	pub inbound_tag: Arc<str>,
 
-	/// Downstream extensibility hooks (auth / traffic stats / connection
-	/// management). Defaults to all-`None` (no behavior change).
+	/// Shared connection hooks and traffic accounting.
 	pub hooks: InboundHooks,
 
 	/// Optional channel for reporting the actually-bound address back to the
 	/// caller (e.g. a test that binds to `127.0.0.1:0`). `None` disables it.
 	pub bound_addr: Option<watch::Sender<Option<SocketAddr>>>,
-}
-
-pub enum AuthMode {
-	NoAuth,
-	Password { username: String, password: String },
 }
 
 /// Protocols accepted by one TCP listener.
@@ -310,24 +305,6 @@ impl SocksInbound {
 	}
 }
 
-impl SocksInboundOpt {
-	pub(crate) fn requires_password(&self) -> bool {
-		self.hooks.userpass_auth.is_some() || matches!(self.auth, AuthMode::Password { .. })
-	}
-
-	pub(crate) async fn authenticate(&self, name: &str, pass: &str) -> Option<UserId> {
-		if let Some(auth) = &self.hooks.userpass_auth {
-			return auth.authenticate(name, pass).await;
-		}
-		match &self.auth {
-			AuthMode::Password { username, password } => {
-				wind_core::StaticUserPass::matches_credentials(username, password, name, pass).then(|| UserId::from(name))
-			}
-			_ => None,
-		}
-	}
-}
-
 pub(crate) async fn dispatch_tcp(
 	cb: impl InboundCallback,
 	ctx: FlowContext,
@@ -348,13 +325,13 @@ enum Socks5Admission {
 }
 
 async fn negotiate_socks5(mut stream: TcpStream, opts: &SocksInboundOpt) -> eyre::Result<Socks5Admission> {
-	let password = opts.requires_password();
-	wire::select_method(&mut stream, if password { 2 } else { 0 }).await?;
-	if !password {
+	let Some(auth) = &opts.authenticator else {
+		wire::select_method(&mut stream, 0).await?;
 		return Ok(Socks5Admission::Admitted { stream, user: None });
-	}
+	};
+	wire::select_method(&mut stream, 2).await?;
 	let (name, pass) = wire::read_credentials(&mut stream).await?;
-	let user = opts.authenticate(&name, &pass).await;
+	let user = auth.authenticate(&name, &pass).await;
 	wire::auth_status(&mut stream, user.is_some()).await?;
 	Ok(match user {
 		Some(user) => Socks5Admission::Admitted {
@@ -397,7 +374,7 @@ async fn handle_session<C: InboundCallback>(
 		SessionProtocol::Socks4 => {
 			// SOCKS4 has a USERID but no password authentication.
 			let target = timeout_at(deadline, wire::read_v4(&mut stream)).await?;
-			if opts.requires_password() {
+			if opts.authenticator.is_some() {
 				wire::v4_status(&mut stream, false).await?;
 				return Ok(());
 			}

@@ -834,12 +834,11 @@ mod tests {
 			password: &str,
 			server_opts: ConnectionOpts,
 		) -> eyre::Result<(std::net::SocketAddr, tempfile::TempDir)> {
-			start_echo_server_with(uuid, password, server_opts, |builder| builder).await
+			let auth = crate::StaticTuicAuth::new([(uuid, Arc::from(password.as_bytes()))].into());
+			start_echo_server_with(server_opts, |builder| builder.authenticator(Arc::new(auth))).await
 		}
 
 		async fn start_echo_server_with(
-			uuid: Uuid,
-			password: &str,
 			server_opts: ConnectionOpts,
 			configure: impl FnOnce(TuicheInboundBuilder) -> TuicheInboundBuilder,
 		) -> eyre::Result<(std::net::SocketAddr, tempfile::TempDir)> {
@@ -856,7 +855,6 @@ mod tests {
 				.bound_addr(addr_tx)
 				.certificate_path(cert_path.to_string_lossy().into_owned())
 				.private_key_path(key_path.to_string_lossy().into_owned())
-				.user(uuid, password.to_string())
 				.connection_opts(server_opts);
 			let inbound = configure(builder).build().await?;
 
@@ -961,7 +959,18 @@ mod tests {
 		// bytes.
 		#[tokio::test]
 		async fn app_flushes_active_tuic_connection_on_shutdown() -> eyre::Result<()> {
-			use wind_core::{App, StatsCollector, TrafficSink, UserTraffic};
+			use wind_core::{App, StatsCollector, TrafficSink, UserId, UserTraffic};
+
+			use crate::TuicAuthenticator;
+
+			struct Account(crate::StaticTuicAuth);
+			#[async_trait]
+			impl TuicAuthenticator for Account {
+				async fn lookup(&self, uuid: &Uuid) -> Option<(UserId, Arc<[u8]>)> {
+					let (_, password) = self.0.lookup(uuid).await?;
+					Some((UserId::from("account"), password))
+				}
+			}
 
 			#[derive(Default)]
 			struct Sink(std::sync::Mutex<Vec<UserTraffic>>);
@@ -982,7 +991,9 @@ mod tests {
 				let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
 				let user = Uuid::new_v4();
 				let password = "test-password";
-				let users = std::collections::HashMap::from([(user, password.to_owned())]);
+				let authenticator = Arc::new(Account(crate::StaticTuicAuth::new(
+					[(user, Arc::from(password.as_bytes()))].into(),
+				)));
 				let stats = Arc::new(StatsCollector::new());
 				let sink = Arc::new(Sink::default());
 				let (tx, mut rx) = tokio::sync::watch::channel(None);
@@ -1007,7 +1018,7 @@ mod tests {
 								TuicInboundOpts {
 									listen_addr,
 									tls,
-									users,
+									authenticator,
 									hooks,
 									bound_addr: Some(tx),
 									..Default::default()
@@ -1026,7 +1037,7 @@ mod tests {
 						app.add_inbound_with(move |hooks, ctx| {
 							crate::quiche::TuicheInbound::new(
 								listen_addr,
-								users,
+								authenticator,
 								ConnectionOpts::default(),
 								cert_path.to_string_lossy().into_owned(),
 								key_path.to_string_lossy().into_owned(),
@@ -1068,7 +1079,7 @@ mod tests {
 				assert!(ctx.tasks.is_empty() && stats.snapshot().is_empty(), "{backend}");
 				let rows = sink.0.lock().unwrap();
 				assert_eq!(rows.len(), 1, "{backend}");
-				assert_eq!(rows[0].user_id, wind_core::UserId::from(user));
+				assert_eq!(rows[0].user_id, UserId::from("account"), "{backend}");
 				assert_eq!(rows[0].request_count, 1);
 				assert!(rows[0].upload >= 4 && rows[0].download >= 4, "{backend}");
 			}
@@ -1173,10 +1184,8 @@ mod tests {
 		#[tokio::test]
 		async fn quiche_server_closes_an_unauthenticated_connection_at_the_configured_auth_timeout() -> eyre::Result<()> {
 			let configured = Duration::from_millis(250);
-			let (addr, _dir) = start_echo_server_with(Uuid::new_v4(), "test-password", ConnectionOpts::default(), |builder| {
-				builder.auth_timeout(configured)
-			})
-			.await?;
+			let (addr, _dir) =
+				start_echo_server_with(ConnectionOpts::default(), |builder| builder.auth_timeout(configured)).await?;
 
 			let tls = wind_quic::ClientTlsConfig {
 				ech_config_list: None,
@@ -1202,9 +1211,12 @@ mod tests {
 		#[tokio::test]
 		async fn quiche_auth_retries_on_the_same_connection() -> eyre::Result<()> {
 			use tokio::sync::Notify;
-			use wind_core::{InboundHooks, TuicAuthenticator, UserId};
+			use wind_core::UserId;
 
-			use crate::proto::{ClientProtoExt as _, open_connect_stream};
+			use crate::{
+				TuicAuthenticator,
+				proto::{ClientProtoExt as _, open_connect_stream},
+			};
 
 			struct ObservedUser {
 				uuid: Uuid,
@@ -1214,7 +1226,7 @@ mod tests {
 			impl TuicAuthenticator for ObservedUser {
 				async fn lookup(&self, uuid: &Uuid) -> Option<(UserId, Arc<[u8]>)> {
 					self.lookup.notify_one();
-					(*uuid == self.uuid).then(|| (UserId::from(*uuid), Arc::from(b"test-password".as_slice())))
+					(*uuid == self.uuid).then(|| (UserId::new(uuid.into_bytes()), Arc::from(b"test-password".as_slice())))
 				}
 			}
 
@@ -1223,11 +1235,9 @@ mod tests {
 				uuid,
 				lookup: Notify::new(),
 			});
-			let (addr, _dir) = start_echo_server_with(uuid, "test-password", ConnectionOpts::default(), |builder| {
-				builder.auth_timeout(Duration::from_secs(30)).hooks(InboundHooks {
-					tuic_auth: Some(user.clone()),
-					..Default::default()
-				})
+			let unknown = Uuid::new_v4();
+			let (addr, _dir) = start_echo_server_with(ConnectionOpts::default(), |builder| {
+				builder.auth_timeout(Duration::from_secs(30)).authenticator(user.clone())
 			})
 			.await?;
 			let tls = wind_quic::ClientTlsConfig {
@@ -1240,8 +1250,8 @@ mod tests {
 			tokio::time::timeout(Duration::from_secs(10), async {
 				for valid_third in [false, true] {
 					let conn = wind_quic::quiche::connect(addr, &tls, &ConnectionOpts::default().to_transport()).await?;
-					for _ in 0..2 {
-						conn.send_auth(&uuid, b"wrong-password").await?;
+					for id in [unknown, uuid] {
+						conn.send_auth(&id, b"wrong-password").await?;
 						// A lookup confirms the server received this command
 						// before we open the next stream.
 						user.lookup.notified().await;

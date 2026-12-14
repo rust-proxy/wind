@@ -7,7 +7,7 @@ description = "Shared proxy integration tests and benchmark utilities for Wind"
 license.workspace = true
 
 [dependencies]
-wind-core = { workspace = true, default-features = true }
+wind-core.workspace = true
 
 bytes = "1"
 ctor = "1.0"
@@ -25,6 +25,7 @@ tracing = { version = "0.1", default-features = false, features = ["attributes"]
 criterion = { version = "5.0.2", package = "codspeed-criterion-compat" }
 
 [dev-dependencies]
+dashmap = "6"
 geosite-rs = "0.1.6"
 wind-acl = { path = "../wind-acl" }
 wind-geodata = { workspace = true, features = ["dat"] }

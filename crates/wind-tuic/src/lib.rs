@@ -8,6 +8,13 @@
 //! modules are thin connection providers selected by the `quinn` and `quiche`
 //! features.
 //!
+//! With the `server` feature, capture an `Arc<dyn TuicAuthenticator>` in
+//! `App::add_inbound_with`. Pass it in `TuicInboundOpts::authenticator`
+//! for Quinn or to `TuicheInbound::new` for quiche. For static credentials,
+//! use `StaticTuicAuth::from_passwords`. The quiche builder accepts the same
+//! authenticator via `TuicheInboundBuilder::authenticator`. Both backends
+//! validate the token in the shared server before publishing the identity.
+//!
 //! For the local Quinn early-auth experiment, run
 //! `uv run patches/early-auth/prepare.py` and pass
 //! `--config patches/early-auth.toml` to Cargo on both peers. Enable
@@ -45,6 +52,8 @@ mod authentication;
 
 #[cfg(all(feature = "server", not(verus_only)))]
 pub mod server;
+#[cfg(all(feature = "server", not(verus_only)))]
+pub use server::auth::{StaticTuicAuth, TuicAuthenticator};
 
 #[cfg(all(feature = "client", not(verus_only)))]
 pub mod client;

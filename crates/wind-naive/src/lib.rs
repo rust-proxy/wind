@@ -21,10 +21,11 @@ use tokio::{
 };
 use tracing::info;
 use wind_core::{
-	Outbound, QuicCongestionControl, RoutedFlow,
+	Outbound, RoutedFlow,
 	tcp::AbstractTcpStream,
 	udp::{UdpPacket, UdpStream},
 };
+use wind_quic::QuicCongestionControl;
 
 mod socket_policy;
 mod uot;

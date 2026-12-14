@@ -35,7 +35,8 @@ vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features 
 libcronet = { version = "0.2", default-features = false, features = ["tokio"] }
 
 # Wind core abstractions
-wind-core = { workspace = true, default-features = true }
+wind-core.workspace = true
+wind-quic.workspace = true
 
 # Async runtime
 async-trait = "0.1"

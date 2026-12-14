@@ -1,26 +1,15 @@
-//! Downstream-extensibility hooks for inbound proxy behavior.
+//! Shared inbound hooks. Protocol inbounds authenticate peers and pass the
+//! resulting [`UserId`] to connection hooks and traffic accounting.
 //!
-//! When `wind` is used as a library these traits let downstream code customize
-//! the three inbound concerns that are otherwise hard-wired:
-//!
-//! * **Authentication** — [`TuicAuthenticator`] (supplies password material;
-//!   the core keeps the constant-time token compare) and
-//!   [`UserPassAuthenticator`] (SOCKS5 username/password).
 //! * **Traffic statistics** — a central, lock-free [`StatsCollector`] written
 //!   as bytes flow, drained periodically to a [`TrafficSink`].
 //! * **Connection management** — [`ConnectionHooks`] lifecycle callbacks with a
 //!   veto ([`ConnectDecision`]) for per-user limits.
-//!
-//! All traits are object-safe (`#[async_trait]` + `Arc<dyn _>`), mirroring
-//! [`Outbound`](crate::Outbound). They are bundled in
-//! [`InboundHooks`], which is threaded into each inbound via its opts struct
-//! and defaults to all-`None` (no behavior change).
 
-use std::{collections::HashMap, fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use portable_atomic::{AtomicU64, Ordering};
-use uuid::Uuid;
 
 mod counting;
 mod stats;
@@ -28,9 +17,9 @@ mod stats;
 pub use counting::CountingStream;
 pub use stats::{StatsCollector, UserTraffic};
 
-/// Opaque per-user identity that ties auth → stats → connection-management
-/// together. Backed by raw bytes (`Arc<[u8]>`) so identities need not be valid
-/// UTF-8 (e.g. binary tokens or raw UUID bytes); cheap to clone.
+/// Opaque per-user identity that ties authentication, statistics and connection
+/// management together. Backed by raw bytes (`Arc<[u8]>`) so identities need
+/// not be valid UTF-8 (e.g. binary tokens or raw UUID bytes); cheap to clone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UserId(Arc<[u8]>);
 
@@ -41,12 +30,6 @@ impl UserId {
 
 	pub fn as_bytes(&self) -> &[u8] {
 		&self.0
-	}
-}
-
-impl From<Uuid> for UserId {
-	fn from(u: Uuid) -> Self {
-		Self(Arc::from(u.into_bytes().as_slice()))
 	}
 }
 
@@ -131,24 +114,6 @@ impl ConnectDecision {
 	}
 }
 
-/// Supplies TUIC password material for a UUID.
-///
-/// The hook does **not** validate the token — it only returns the identity to
-/// bind plus the raw password bytes. The TUIC core derives the expected token
-/// via `export_keying_material` and compares it in constant time, and a `None`
-/// from this hook still runs the constant-time dummy comparison, so this must
-/// **never** be used to short-circuit unknown users.
-#[async_trait]
-pub trait TuicAuthenticator: Send + Sync + 'static {
-	async fn lookup(&self, uuid: &Uuid) -> Option<(UserId, Arc<[u8]>)>;
-}
-
-/// Validates a SOCKS5 username/password and returns the bound identity.
-#[async_trait]
-pub trait UserPassAuthenticator: Send + Sync + 'static {
-	async fn authenticate(&self, username: &str, password: &str) -> Option<UserId>;
-}
-
 /// Connection lifecycle callbacks. All default to no-op / accept.
 #[async_trait]
 pub trait ConnectionHooks: Send + Sync + 'static {
@@ -179,24 +144,19 @@ pub trait TrafficSink: Send + Sync + 'static {
 	async fn submit(&self, batch: Vec<UserTraffic>) -> eyre::Result<()>;
 }
 
-/// The bundle of hooks threaded into an inbound. Cloneable handles; defaults to
-/// all-`None` (current behavior).
+/// Shared connection callbacks and traffic accounting for an inbound.
 #[derive(Clone)]
 pub struct InboundHooks {
-	pub tuic_auth: Option<Arc<dyn TuicAuthenticator>>,
-	pub userpass_auth: Option<Arc<dyn UserPassAuthenticator>>,
 	pub connection: Option<Arc<dyn ConnectionHooks>>,
 	/// Central collector handle (set when traffic stats are enabled).
 	pub stats: Option<Arc<StatsCollector>>,
-	/// Cadence for the TUIC QUIC-stats sampler.
+	/// Interval for sampling per-connection traffic counters.
 	pub sample_interval: Duration,
 }
 
 impl Default for InboundHooks {
 	fn default() -> Self {
 		Self {
-			tuic_auth: None,
-			userpass_auth: None,
 			connection: None,
 			stats: None,
 			sample_interval: Duration::from_secs(60),
@@ -208,93 +168,6 @@ impl Default for InboundHooks {
 pub fn next_conn_id() -> u64 {
 	static NEXT: AtomicU64 = AtomicU64::new(1);
 	NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Default [`TuicAuthenticator`] backed by a static UUID→password map,
-/// reproducing the pre-hooks behavior.
-pub struct StaticTuicAuth {
-	users: HashMap<Uuid, Arc<[u8]>>,
-}
-
-impl StaticTuicAuth {
-	pub fn new(users: HashMap<Uuid, Arc<[u8]>>) -> Self {
-		Self { users }
-	}
-
-	/// Build from the existing `HashMap<Uuid, String>` password config.
-	pub fn from_passwords(users: &HashMap<Uuid, String>) -> Self {
-		Self {
-			users: users.iter().map(|(uuid, pw)| (*uuid, Arc::from(pw.as_bytes()))).collect(),
-		}
-	}
-}
-
-#[async_trait]
-impl TuicAuthenticator for StaticTuicAuth {
-	async fn lookup(&self, uuid: &Uuid) -> Option<(UserId, Arc<[u8]>)> {
-		self.users.get(uuid).map(|pw| (UserId::from(*uuid), pw.clone()))
-	}
-}
-
-/// Default [`UserPassAuthenticator`] backed by a single static credential,
-/// reproducing the pre-hooks SOCKS5 behavior.
-pub struct StaticUserPass {
-	pub username: String,
-	pub password: String,
-	/// Identity to bind on success (defaults to the username if built via
-	/// [`StaticUserPass::new`]).
-	pub user_id: UserId,
-}
-
-impl StaticUserPass {
-	/// Check both fields in full for equal-length inputs. The password
-	/// comparison must also run when the username is wrong.
-	pub fn matches_credentials(expected_name: &str, expected_pass: &str, name: &str, pass: &str) -> bool {
-		secrets_match(name, expected_name) & secrets_match(pass, expected_pass)
-	}
-
-	pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
-		let username = username.into();
-		let user_id = UserId::from(username.as_str());
-		Self {
-			username,
-			password: password.into(),
-			user_id,
-		}
-	}
-}
-
-/// Compares a client-supplied secret against the configured one without letting
-/// the comparison stop at the first differing byte.
-///
-/// `==` on `str`/`String` ends up in `memcmp`, which returns as soon as the
-/// bytes differ, so how long it takes reveals how many leading bytes a guess
-/// got right — enough to recover a credential byte by byte. The fold below
-/// always reads every byte of an equally long pair, and `black_box` keeps the
-/// optimiser from recognising the loop as `memcmp` and putting the early exit
-/// back; `wind-tuic` uses the same fold for its 32-byte token.
-///
-/// Length inequality is decided before the loop: the *length* of the client's
-/// own guess already travels in the clear in the SOCKS5 handshake (RFC 1929),
-/// so only the byte contents are secret. A length-first compare cannot hide the
-/// configured length anyway — its trip count would still depend on it.
-fn secrets_match(candidate: &str, expected: &str) -> bool {
-	let (candidate, expected) = (candidate.as_bytes(), expected.as_bytes());
-	if candidate.len() != expected.len() {
-		return false;
-	}
-	let mut diff = 0u8;
-	for (a, b) in candidate.iter().zip(expected) {
-		diff = core::hint::black_box(diff | (a ^ b));
-	}
-	core::hint::black_box(diff) == 0
-}
-
-#[async_trait]
-impl UserPassAuthenticator for StaticUserPass {
-	async fn authenticate(&self, username: &str, password: &str) -> Option<UserId> {
-		Self::matches_credentials(&self.username, &self.password, username, password).then(|| self.user_id.clone())
-	}
 }
 
 /// Combines several [`ConnectionHooks`] — connect/auth reject if ANY rejects;
@@ -372,67 +245,6 @@ mod tests {
 		assert_eq!(n.load(Ordering::Relaxed), 2);
 	}
 
-	#[tokio::test]
-	async fn static_tuic_auth_lookup() {
-		let uuid = Uuid::nil();
-		let mut map = HashMap::new();
-		map.insert(uuid, "secret".to_string());
-		let auth = StaticTuicAuth::from_passwords(&map);
-
-		let (user, pw) = auth.lookup(&uuid).await.unwrap();
-		assert_eq!(user, UserId::from(uuid));
-		assert_eq!(&*pw, b"secret");
-		// Unknown UUID returns None (core must still run the dummy compare).
-		assert!(auth.lookup(&Uuid::from_u128(1)).await.is_none());
-	}
-
-	#[tokio::test]
-	async fn static_userpass_auth() {
-		let auth = StaticUserPass::new("alice", "pw");
-		assert_eq!(auth.authenticate("alice", "pw").await, Some(UserId::from("alice")));
-		assert!(auth.authenticate("alice", "bad").await.is_none());
-	}
-
-	/// The constant-time fold must keep the exact accept/reject truth table,
-	/// including equal-length near misses. Constant-time-ness itself is not
-	/// deterministically assertable from a unit test (any timing assertion is
-	/// flaky), so what is pinned here is the behaviour the fold must preserve.
-	#[tokio::test]
-	async fn static_userpass_rejects_equal_length_guesses_that_differ_in_any_position() {
-		let auth = StaticUserPass::new("alice", "correct-horse-battery");
-		// Same length as the configured secret: differ in the last byte (whole
-		// prefix matches), in the first byte (whole suffix matches), in the
-		// username, in both, or in the username only.
-		assert!(auth.authenticate("alice", "correct-horse-batterX").await.is_none());
-		assert!(auth.authenticate("alice", "Xorrect-horse-battery").await.is_none());
-		assert!(auth.authenticate("alicX", "correct-horse-battery").await.is_none());
-		assert!(auth.authenticate("alicX", "correct-horse-batterX").await.is_none());
-		assert!(auth.authenticate("bob", "correct-horse-battery").await.is_none());
-		// Length mismatches reject in both directions, including the empty
-		// credential set (no panic on the shorter operand).
-		assert!(auth.authenticate("alice", "correct-horse-batter").await.is_none());
-		assert!(auth.authenticate("alice", "correct-horse-batteryX").await.is_none());
-		assert!(auth.authenticate("", "").await.is_none());
-		// The exact pair still authenticates and binds the configured identity.
-		assert_eq!(
-			auth.authenticate("alice", "correct-horse-battery").await,
-			Some(UserId::from("alice"))
-		);
-	}
-
-	#[test]
-	fn secrets_match_accepts_only_byte_identical_secrets() {
-		assert!(secrets_match("", ""));
-		assert!(secrets_match("pw", "pw"));
-		assert!(!secrets_match("pw", "pX"));
-		assert!(!secrets_match("Xw", "pw"));
-		assert!(!secrets_match("p", "pw"));
-		assert!(!secrets_match("pw", "pw "));
-		// Comparison is on encoded bytes, not on `char`s.
-		assert!(secrets_match("pässword", "pässword"));
-		assert!(!secrets_match("pässword", "pässwOrd"));
-	}
-
 	#[test]
 	fn display_renders_printable_ids_verbatim() {
 		assert_eq!(UserId::from("alice").to_string(), "alice");
@@ -453,7 +265,7 @@ mod tests {
 		assert!(!shown.chars().any(char::is_control), "log output must be control-char free");
 
 		// Raw UUID bytes likewise fall back to hex rather than garbling.
-		let uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-		assert_eq!(UserId::from(uuid).to_string(), "0123456789abcdef0123456789abcdef");
+		let bytes = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef_u128.to_be_bytes();
+		assert_eq!(UserId::new(bytes).to_string(), "0123456789abcdef0123456789abcdef");
 	}
 }

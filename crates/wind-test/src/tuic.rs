@@ -4,7 +4,7 @@
 //! and TCP proxy behaviour.
 
 #[cfg(test)]
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use std::{net::SocketAddr, sync::Arc};
 
 use async_trait::async_trait;
@@ -181,11 +181,14 @@ mod tests {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	use uuid::Uuid;
 	use wind_core::{AbstractInbound, Outbound, hooks::Protocol, rule::NetworkType};
-	use wind_tuic::quinn::{
-		CongestionControl, UdpRelayMode,
-		inbound::{TuicInbound, TuicInboundOpts},
-		outbound::{
-			CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound, TuicOutboundOpts, UdpSocketFactory,
+	use wind_tuic::{
+		proto::UdpRelayMode,
+		quinn::{
+			CongestionControl,
+			inbound::{TuicInbound, TuicInboundOpts},
+			outbound::{
+				CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound, TuicOutboundOpts, UdpSocketFactory,
+			},
 		},
 	};
 
@@ -1118,8 +1121,6 @@ mod tests {
 		zero_rtt: bool,
 	) -> (Arc<AppContext>, SocketAddr, tokio::task::JoinHandle<eyre::Result<()>>) {
 		let (cert, key) = generate_tuic_test_cert();
-		let mut users = HashMap::new();
-		users.insert(uuid, String::from_utf8_lossy(TEST_PASSWORD).to_string());
 
 		let (bound_tx, mut bound_rx) = watch::channel(None);
 		let ctx = Arc::new(AppContext::default());
@@ -1130,7 +1131,7 @@ mod tests {
 				private_key: key,
 			},
 			alpn: vec!["h3".to_string()],
-			users,
+			authenticator: Arc::new(wind_tuic::StaticTuicAuth::new([(uuid, Arc::from(TEST_PASSWORD))].into())),
 			auth_timeout: Duration::from_secs(5),
 			max_idle_time: Duration::from_secs(30),
 			zero_rtt,
@@ -1511,8 +1512,6 @@ mod tests {
 		// so no socket has to reserve and release the port first.
 		let (cert, key) = generate_tuic_test_cert();
 		let uuid = Uuid::new_v4();
-		let mut users = HashMap::new();
-		users.insert(uuid, String::from_utf8_lossy(TEST_PASSWORD).to_string());
 		let (bound_tx, mut bound_rx) = watch::channel(None);
 
 		let ctx = Arc::new(AppContext::default());
@@ -1520,7 +1519,6 @@ mod tests {
 			stats: Some(stats.clone()),
 			connection: Some(limiter.clone()),
 			sample_interval: Duration::from_millis(200),
-			..Default::default()
 		};
 		let opts = TuicInboundOpts {
 			listen_addr: ephemeral_loopback_addr(),
@@ -1529,7 +1527,7 @@ mod tests {
 				private_key: key,
 			},
 			alpn: vec!["h3".to_string()],
-			users,
+			authenticator: Arc::new(wind_tuic::StaticTuicAuth::new([(uuid, Arc::from(TEST_PASSWORD))].into())),
 			auth_timeout: Duration::from_secs(5),
 			max_idle_time: Duration::from_secs(30),
 			zero_rtt: false,
@@ -1611,7 +1609,7 @@ mod tests {
 		// collector.
 		tokio::time::sleep(Duration::from_millis(500)).await;
 
-		let user = UserId::from(uuid);
+		let user = UserId::new(uuid.into_bytes());
 		let s = stats.snapshot_user(&user).expect("stats must be recorded for the user");
 		assert!(s.request_count >= 1, "expected >=1 request, got {}", s.request_count);
 		assert!(s.upload > 0, "expected upload > 0");

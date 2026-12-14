@@ -36,8 +36,8 @@ use crate::{
 };
 
 /// Map the shared congestion-control selector onto a quiche cc-algorithm name.
-fn cc_name(cc: crate::config::QuicCongestionControl) -> &'static str {
-	use crate::config::QuicCongestionControl::*;
+fn cc_name(cc: crate::QuicCongestionControl) -> &'static str {
+	use crate::QuicCongestionControl::*;
 	match cc {
 		Default | Cubic => "cubic",
 		Bbr => "bbr",

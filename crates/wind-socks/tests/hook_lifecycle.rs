@@ -24,7 +24,10 @@ use wind_core::{
 	tcp::AbstractTcpStream,
 	udp::UdpStream,
 };
-use wind_socks::inbound::{AuthMode, SocksInbound, SocksInboundOpt};
+use wind_socks::{
+	StaticUserPass, UserPassAuthenticator,
+	inbound::{SocksInbound, SocksInboundOpt},
+};
 
 /// Records the connection lifecycle as `"connect"` / `"disconnect:<user|anon>"`
 /// strings so ordering and fan-out can be asserted verbatim.
@@ -110,7 +113,7 @@ impl Outbound for ParkOutbound {
 /// Spawn the inbound on a free loopback port with recording hooks. Returns the
 /// bound address, the cancel token, the event log, and the listen-loop handle.
 async fn spawn_inbound(
-	auth: AuthMode,
+	auth: Option<Arc<dyn UserPassAuthenticator>>,
 ) -> (
 	SocketAddr,
 	CancellationToken,
@@ -129,7 +132,7 @@ async fn spawn_inbound(
 	let opts = SocksInboundOpt {
 		listen_addr: addr,
 		public_addr: None,
-		auth,
+		authenticator: auth,
 		skip_auth: false,
 		allow_udp: false,
 		inbound_tag: "test-socks".into(),
@@ -166,11 +169,7 @@ async fn negotiate_password(s: &mut TcpStream, user: &str, pass: &str) -> u8 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_mid_session_still_reports_the_authenticated_disconnect() {
-	let (proxy, cancel, log, handle) = spawn_inbound(AuthMode::Password {
-		username: "alice".into(),
-		password: "s3cret".into(),
-	})
-	.await;
+	let (proxy, cancel, log, handle) = spawn_inbound(Some(Arc::new(StaticUserPass::new("alice", "s3cret")))).await;
 
 	let mut s = TcpStream::connect(proxy).await.unwrap();
 	assert_eq!(negotiate_password(&mut s, "alice", "s3cret").await, 0x00, "auth must succeed");
@@ -196,7 +195,7 @@ async fn cancel_mid_session_still_reports_the_authenticated_disconnect() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_before_authentication_reports_an_anonymous_disconnect() {
-	let (proxy, cancel, log, handle) = spawn_inbound(AuthMode::NoAuth).await;
+	let (proxy, cancel, log, handle) = spawn_inbound(None).await;
 
 	// Connect but never negotiate: the session is aborted pre-auth.
 	let _client = TcpStream::connect(proxy).await.unwrap();
@@ -239,7 +238,7 @@ async fn rejected_connection_reports_only_the_connect_hook() {
 	let opts = SocksInboundOpt {
 		listen_addr: addr,
 		public_addr: None,
-		auth: AuthMode::NoAuth,
+		authenticator: None,
 		skip_auth: false,
 		allow_udp: false,
 		inbound_tag: "test-socks".into(),

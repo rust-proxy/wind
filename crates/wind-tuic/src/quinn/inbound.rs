@@ -7,7 +7,7 @@
 //! [`wind_quic::quinn::QuinnConnection`]). All TUIC protocol logic lives in the
 //! shared server core.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use eyre::Context;
@@ -20,11 +20,10 @@ use socket2::{Domain, Socket, Type};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
-use uuid::Uuid;
 use wind_core::{AbstractInbound, AppContext, Dispatcher, InboundCallback, InboundHooks, Router};
 use wind_quic::quinn::{QuinnConnection, wrap_server_socket};
 
-use crate::quinn::CongestionControl;
+use crate::{StaticTuicAuth, TuicAuthenticator, quinn::CongestionControl};
 
 async fn spawn_logged(label: &str, fut: impl std::future::Future<Output = eyre::Result<()>>) {
 	if let Err(err) = fut.await {
@@ -83,7 +82,9 @@ pub struct TuicInboundOpts {
 
 	pub alpn: Vec<String>,
 
-	pub users: HashMap<Uuid, String>,
+	/// Credential lookup for this listener. Defaults to an empty static user
+	/// map.
+	pub authenticator: Arc<dyn TuicAuthenticator>,
 
 	pub auth_timeout: Duration,
 
@@ -144,8 +145,7 @@ pub struct TuicInboundOpts {
 	/// web server instead of being dropped.
 	pub masquerade: Option<crate::server::MasqueradeConfig>,
 
-	/// Downstream extensibility hooks (auth / traffic stats / connection
-	/// management). Defaults to all-`None` (no behavior change).
+	/// Shared connection hooks and traffic accounting.
 	pub hooks: InboundHooks,
 
 	/// Stable per-inbound identifier used by `IN-NAME` routing rules.
@@ -169,7 +169,7 @@ impl Default for TuicInboundOpts {
 			listen_addr: "0.0.0.0:443".parse().unwrap(),
 			tls: TlsProvider::default(),
 			alpn: vec!["h3".to_string()],
-			users: HashMap::new(),
+			authenticator: Arc::new(StaticTuicAuth::default()),
 			auth_timeout: Duration::from_secs(3),
 			max_idle_time: Duration::from_secs(15),
 			max_concurrent_bi_streams: 32,
@@ -418,11 +418,9 @@ impl<R: Router> AbstractInbound<R> for TuicInbound {
 		}
 
 		ready.signal();
-		let users = Arc::new(self.opts.users.clone());
 
 		while let Some(incoming) = accept_incoming(&endpoint, &self.cancel).await? {
 			let opts = &self.opts;
-			let users = users.clone();
 			let auth_timeout = opts.auth_timeout;
 			let zero_rtt = opts.zero_rtt;
 			let masquerade = opts.masquerade.clone();
@@ -447,7 +445,7 @@ impl<R: Router> AbstractInbound<R> for TuicInbound {
 					"Connection handler",
 					handle_connection(
 						incoming,
-						users,
+						opts.authenticator.clone(),
 						auth_timeout,
 						zero_rtt,
 						opts.early_auth,
@@ -518,7 +516,7 @@ async fn accept_incoming(endpoint: &Endpoint, cancel: &CancellationToken) -> eyr
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection<C: InboundCallback + Clone>(
 	incoming: quinn::Incoming,
-	users: Arc<HashMap<Uuid, String>>,
+	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
 	zero_rtt: bool,
 	early_auth: bool,
@@ -573,7 +571,7 @@ async fn handle_connection<C: InboundCallback + Clone>(
 	crate::server::serve_connection_with_gc(
 		conn,
 		remote_addr,
-		users,
+		authenticator,
 		auth_timeout,
 		callback,
 		cancel,

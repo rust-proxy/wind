@@ -12,7 +12,6 @@
 //! driver.
 
 use std::{
-	collections::HashMap,
 	future::Future,
 	net::SocketAddr,
 	sync::{Arc, OnceLock},
@@ -36,12 +35,14 @@ use wind_core::{
 use wind_quic::{QuicConnection, QuicError};
 
 use crate::{
+	TuicAuthenticator,
 	active::ActiveConnections,
 	authentication::{Admission, AuthState, Position, Rejection, Turn},
 	proto::{UdpStream, read_address_exact, read_header_exact, read_packet_exact},
 	wire::{self, CommandTag},
 };
 
+pub(crate) mod auth;
 #[cfg(feature = "masquerade")]
 mod masquerade;
 
@@ -169,7 +170,7 @@ struct InboundCtx<C: QuicConnection> {
 	/// stream, datagram, relay — carries the user, not just the auth line.
 	conn_span: tracing::Span,
 	auth: watch::Sender<AuthState<UserId>>,
-	users: Arc<HashMap<Uuid, String>>,
+	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
 	udp_sessions: Cache<u16, UdpSession<C>>,
 	/// Parent of every per-UDP-session cancel token. Cancelling this tears down
@@ -179,7 +180,7 @@ struct InboundCtx<C: QuicConnection> {
 	/// Capture the baseline before publishing the identity. A short-lived
 	/// connection can close before the sampler observes authentication.
 	traffic_baseline: OnceLock<(u64, u64)>,
-	/// Downstream extensibility hooks (auth / stats / connection management).
+	/// Shared connection hooks and traffic accounting.
 	hooks: InboundHooks,
 	/// Per-connection context handed to connection-management hooks.
 	conn_info: ConnInfo,
@@ -434,7 +435,7 @@ fn route_non_tuic<C: QuicConnection>(ctx: &InboundCtx<C>, h3: Option<&Arc<H3Send
 pub async fn serve_connection<C, CB>(
 	conn: C,
 	remote_addr: SocketAddr,
-	users: Arc<HashMap<Uuid, String>>,
+	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
 	callback: CB,
 	cancel: CancellationToken,
@@ -449,7 +450,7 @@ pub async fn serve_connection<C, CB>(
 	serve_connection_with_gc(
 		conn,
 		remote_addr,
-		users,
+		authenticator,
 		auth_timeout,
 		callback,
 		cancel,
@@ -467,7 +468,7 @@ pub async fn serve_connection<C, CB>(
 pub async fn serve_connection_with_gc<C, CB>(
 	conn: C,
 	remote_addr: SocketAddr,
-	users: Arc<HashMap<Uuid, String>>,
+	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
 	callback: CB,
 	cancel: CancellationToken,
@@ -530,7 +531,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 		conn_span,
 		traffic_baseline: OnceLock::new(),
 		auth: watch::Sender::new(AuthState::initial()),
-		users,
+		authenticator,
 		auth_timeout,
 		udp_sessions,
 		udp_root_cancel,
@@ -953,22 +954,13 @@ fn tokens_match(token: &[u8; 32], expected: &[u8; 32]) -> bool {
 async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, token: [u8; 32]) -> eyre::Result<()> {
 	let attempt = connection.claim_authentication().await?;
 
-	// Resolve the user's identity + password material via the auth hook,
-	// falling back to the static user map when no hook is set. Never
-	// short-circuit on an unknown UUID — that would give an attacker both a
-	// timing oracle (skipped keying-material export) and an error-message
+	// Never short-circuit on an unknown UUID — that would give an attacker both
+	// a timing oracle (skipped keying-material export) and an error-message
 	// oracle that reveals whether a UUID exists. Always run the export against
 	// either the real password or a fixed dummy and a constant-time
 	// comparison; both failure paths return the same generic error.
 	const DUMMY_PASSWORD: &[u8] = b"\x00\x00\x00\x00\x00\x00\x00\x00";
-	let looked_up: Option<(UserId, Arc<[u8]>)> = match &connection.hooks.tuic_auth {
-		Some(auth) => auth.lookup(&uuid).await,
-		None => connection
-			.users
-			.get(&uuid)
-			.map(|pw| (UserId::from(uuid), Arc::from(pw.as_bytes()))),
-	};
-	let (user, password_bytes) = match looked_up {
+	let (user, password_bytes) = match connection.authenticator.lookup(&uuid).await {
 		Some((user, password)) => (Some(user), password),
 		None => (None, Arc::from(DUMMY_PASSWORD)),
 	};
@@ -1296,7 +1288,7 @@ pub(super) mod tests {
 		sync::Notify,
 	};
 	use uuid::Uuid;
-	use wind_core::{ConnectionHooks, InboundCallback, TuicAuthenticator, UserId, udp::UdpStream as CoreUdpStream};
+	use wind_core::{ConnectionHooks, InboundCallback, UserId, udp::UdpStream as CoreUdpStream};
 	use wind_quic::{QuicRecvStream, QuicSendStream};
 
 	// Brings in Arc, Duration, Ordering, CancellationToken, QuicError,
@@ -1525,7 +1517,7 @@ pub(super) mod tests {
 			let mut task = tokio::spawn(serve_connection(
 				conn,
 				"127.0.0.1:12345".parse().unwrap(),
-				Arc::new(HashMap::from([(traffic.user, String::new())])),
+				Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),
 				Duration::from_secs(5),
 				HangingUdpCallback {
 					started: Arc::default(),
@@ -1556,7 +1548,7 @@ pub(super) mod tests {
 			assert!(tokio::time::timeout(limit, &mut task).await.is_err(), "final read is blocked");
 			traffic.release.notify_one();
 			tokio::time::timeout(limit, task).await.unwrap().unwrap();
-			let row = stats.snapshot_user(&UserId::from(traffic.user)).unwrap();
+			let row = stats.snapshot_user(&UserId::new(traffic.user.into_bytes())).unwrap();
 			assert_eq!((row.upload, row.download), (41, 73));
 		}
 	}
@@ -1663,7 +1655,7 @@ pub(super) mod tests {
 			conn_span: tracing::Span::none(),
 			traffic_baseline: OnceLock::new(),
 			auth: watch::Sender::new(AuthState::Authenticated(UserId::from("test-user"))),
-			users: Arc::new(HashMap::new()),
+			authenticator: Arc::new(crate::StaticTuicAuth::default()),
 			auth_timeout: Duration::from_secs(1),
 			udp_sessions: Cache::builder()
 				.max_capacity(MAX_UDP_SESSIONS_PER_CONN)
@@ -2107,7 +2099,7 @@ pub(super) mod tests {
 			self.lookups.fetch_add(1, Ordering::SeqCst);
 			self.known
 				.filter(|known| known == uuid)
-				.map(|_| (UserId::from(*uuid), self.password.clone()))
+				.map(|_| (UserId::new(uuid.into_bytes()), self.password.clone()))
 		}
 	}
 
@@ -2139,14 +2131,11 @@ pub(super) mod tests {
 			conn_span: tracing::Span::none(),
 			traffic_baseline: OnceLock::new(),
 			auth: watch::Sender::new(AuthState::initial()),
-			users: Arc::new(HashMap::new()),
+			authenticator: auth,
 			auth_timeout: Duration::from_secs(1),
 			udp_sessions: Cache::builder().max_capacity(MAX_UDP_SESSIONS_PER_CONN).build(),
 			udp_root_cancel: CancellationToken::new(),
-			hooks: InboundHooks {
-				tuic_auth: Some(auth),
-				..InboundHooks::default()
-			},
+			hooks: InboundHooks::default(),
 			conn_info: ConnInfo {
 				remote_addr: "127.0.0.1:12345".parse().unwrap(),
 				protocol: Protocol::Tuic,
@@ -2239,7 +2228,7 @@ pub(super) mod tests {
 			);
 			result.unwrap();
 			assert!(released);
-			assert_eq!(ctx.user(), Some(UserId::from(uuid)));
+			assert_eq!(ctx.user(), Some(UserId::new(uuid.into_bytes())));
 			assert!(obs.closes.lock().unwrap().is_empty());
 			assert_eq!(obs.exports.load(Ordering::SeqCst), failures + 1);
 		}
@@ -2268,7 +2257,7 @@ pub(super) mod tests {
 		attempt.reject_credentials();
 		assert!(second.await.is_err());
 		third.await.unwrap();
-		assert_eq!(ctx.user(), Some(UserId::from(uuid)));
+		assert_eq!(ctx.user(), Some(UserId::new(uuid.into_bytes())));
 		assert_eq!(auth.lookups.load(Ordering::SeqCst), 2);
 		assert_eq!(obs.exports.load(Ordering::SeqCst), 2);
 		assert!(obs.closes.lock().unwrap().is_empty());

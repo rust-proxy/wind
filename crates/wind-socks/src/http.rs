@@ -109,9 +109,9 @@ pub(super) async fn serve(
 		let mut ctx = ctx.clone();
 		let (drivers, phase, record_auth) = (&drivers, &phase, &record_auth);
 		async move {
-			if opts.requires_password() {
+			if let Some(auth) = &opts.authenticator {
 				if let Some((user, pass)) = credentials(req.headers()) {
-					ctx.user = tokio::time::timeout(handshake_timeout, opts.authenticate(&user, &pass))
+					ctx.user = tokio::time::timeout(handshake_timeout, auth.authenticate(&user, &pass))
 						.await
 						.unwrap_or(None);
 				}

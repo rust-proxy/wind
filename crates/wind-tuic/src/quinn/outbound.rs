@@ -873,8 +873,8 @@ mod tests {
 	use super::{QuinnConnection, ReconnectConfig, TuicOutbound, TuicOutboundOpts, peer_family_differs, validate_reconnect};
 	use crate::{
 		client::session::{dispatch_incoming_udp, next_backoff},
-		proto::{UdpStream as TuicUdpStream, VER},
-		quinn::{CongestionControl, UdpRelayMode},
+		proto::{UdpRelayMode, UdpStream as TuicUdpStream, VER},
+		quinn::CongestionControl,
 	};
 
 	#[test]

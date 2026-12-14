@@ -197,8 +197,8 @@ async fn measure_nat() {
 			zero_rtt: true,
 			max_idle_time: IDLE,
 			bound_addr: Some(bound),
+			authenticator: observer.clone(),
 			hooks: InboundHooks {
-				tuic_auth: Some(observer.clone()),
 				connection: Some(observer),
 				..Default::default()
 			},
@@ -240,7 +240,7 @@ async fn measure_nat() {
 				peer.write_u8(0).await.unwrap();
 				assert_eq!(stream.read_u8().await.unwrap(), 0);
 				assert_eq!(auth.recv().await, Some(Event::Lookup));
-				assert_eq!(auth.recv().await, Some(Event::Admitted(id.into())));
+				assert_eq!(auth.recv().await, Some(Event::Admitted(UserId::new(id.into_bytes()))));
 				let conn = outbound.connection.load_full();
 				lanes.push((round + 1, mode, nat, outbound, stream, peer, conn));
 			}

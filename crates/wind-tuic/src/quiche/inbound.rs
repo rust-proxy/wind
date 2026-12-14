@@ -1,25 +1,24 @@
 //! TUIC inbound server — quiche (tokio-quiche) backend.
 //!
-//! A thin wrapper mirroring the former `wind-tuiche` public surface: it builds
+//! This adapter builds
 //! a [`wind_quic::quiche`] listener (with live certificate rotation via
 //! [`CertStore`]), accepts established connections, and drives each through the
 //! backend-agnostic [`crate::server::serve_connection`]. All TUIC protocol
 //! logic is shared with the quinn backend.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info};
-use uuid::Uuid;
 use wind_core::{InboundHooks, Router, dispatcher::Dispatcher, inbound::AbstractInbound};
 use wind_quic::{
 	QuicConnection as _, ServerTlsConfig,
 	quiche::{CertStore, bind_server_with_socket},
 };
 
-use crate::{Result, quiche::utils::ConnectionOpts};
+use crate::{Result, StaticTuicAuth, TuicAuthenticator, quiche::utils::ConnectionOpts};
 
 /// Default authentication timeout for quiche connections. The peer must send
 /// its `Auth` command within this window or the connection is closed (matches
@@ -33,7 +32,7 @@ pub struct TuicheInbound {
 	dual_stack: Option<bool>,
 	fragment_gc: crate::server::FragmentGc,
 	listen_addr: SocketAddr,
-	users: HashMap<Uuid, String>,
+	authenticator: Arc<dyn TuicAuthenticator>,
 	opts: ConnectionOpts,
 	/// How long an accepted connection may stay unauthenticated before it is
 	/// closed. Set through [`TuicheInboundBuilder::auth_timeout`]; the direct
@@ -52,8 +51,7 @@ pub struct TuicheInbound {
 	/// HTTP/3 masquerade config; when `Some`, non-TUIC connections are served
 	/// as a reverse-proxy HTTP/3 web server.
 	masquerade: Option<crate::server::MasqueradeConfig>,
-	/// Downstream extensibility hooks (auth / traffic stats / connection
-	/// management). Defaults to all-`None` (no behavior change).
+	/// Shared connection hooks and traffic accounting.
 	hooks: InboundHooks,
 	/// Stable per-inbound identifier used by `IN-NAME` routing rules.
 	inbound_tag: Arc<str>,
@@ -80,7 +78,7 @@ impl TuicheInbound {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
 		listen_addr: SocketAddr,
-		users: HashMap<Uuid, String>,
+		authenticator: Arc<dyn TuicAuthenticator>,
 		opts: ConnectionOpts,
 		cert_path: String,
 		private_key_path: String,
@@ -96,7 +94,7 @@ impl TuicheInbound {
 			dual_stack: None,
 			fragment_gc: Default::default(),
 			listen_addr,
-			users,
+			authenticator,
 			opts,
 			auth_timeout: AUTH_TIMEOUT,
 			cert_path,
@@ -173,7 +171,6 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 		}
 
 		ready.signal();
-		let users = Arc::new(self.users.clone());
 		// Root of every per-connection token: cancelling `self.cancel` (e.g.
 		// from a ctrl-c handler via `TuicheInboundBuilder::cancel_token`)
 		// stops the accept loop *and* winds down every spawned connection
@@ -207,7 +204,6 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 				id = tracing::field::Empty,
 				user = tracing::field::Empty,
 			);
-			let users = users.clone();
 			let cb = cb.clone();
 			let cancel = root_cancel.child_token();
 			let masquerade = self.masquerade.clone();
@@ -217,7 +213,7 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 				crate::server::serve_connection_with_gc(
 					conn,
 					remote,
-					users,
+					self.authenticator.clone(),
 					self.auth_timeout,
 					cb,
 					cancel,
@@ -245,7 +241,7 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 /// Builder for [`TuicheInbound`].
 pub struct TuicheInboundBuilder {
 	listen_addr: Option<SocketAddr>,
-	users: HashMap<Uuid, String>,
+	authenticator: Arc<dyn TuicAuthenticator>,
 	cert_path: Option<String>,
 	private_key_path: Option<String>,
 	opts: ConnectionOpts,
@@ -263,7 +259,7 @@ impl TuicheInboundBuilder {
 	pub fn new() -> Self {
 		Self {
 			listen_addr: None,
-			users: HashMap::new(),
+			authenticator: Arc::new(StaticTuicAuth::default()),
 			cert_path: None,
 			private_key_path: None,
 			opts: ConnectionOpts::default(),
@@ -277,8 +273,14 @@ impl TuicheInboundBuilder {
 		}
 	}
 
-	/// Set the downstream extensibility hooks (auth / traffic stats /
-	/// connection management).
+	/// Select a static or custom identity lookup for this listener.
+	/// The default empty [`StaticTuicAuth`] rejects all users.
+	pub fn authenticator(mut self, authenticator: Arc<dyn TuicAuthenticator>) -> Self {
+		self.authenticator = authenticator;
+		self
+	}
+
+	/// Set shared connection hooks and traffic accounting.
 	pub fn hooks(mut self, hooks: InboundHooks) -> Self {
 		self.hooks = hooks;
 		self
@@ -324,12 +326,6 @@ impl TuicheInboundBuilder {
 	/// this watch channel. Useful for `0.0.0.0:0` binds.
 	pub fn bound_addr(mut self, tx: watch::Sender<Option<SocketAddr>>) -> Self {
 		self.bound_addr = Some(tx);
-		self
-	}
-
-	/// Add a user.
-	pub fn user(mut self, uuid: Uuid, password: String) -> Self {
-		self.users.insert(uuid, password);
 		self
 	}
 
@@ -395,7 +391,7 @@ impl TuicheInboundBuilder {
 			dual_stack: None,
 			fragment_gc: Default::default(),
 			listen_addr,
-			users: self.users,
+			authenticator: self.authenticator,
 			opts: self.opts,
 			auth_timeout: self.auth_timeout,
 			cert_path,

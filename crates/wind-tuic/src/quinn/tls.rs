@@ -148,7 +148,7 @@ mod tests {
 			send_window: None,
 			stream_receive_window: None,
 			max_idle_time: None,
-			udp_relay_mode: crate::quinn::UdpRelayMode::Native,
+			udp_relay_mode: crate::proto::UdpRelayMode::Native,
 			socket_factory: None,
 			socket_wrapper: None,
 			crypto_wrapper: None,

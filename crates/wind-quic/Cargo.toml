@@ -35,8 +35,6 @@ quinn = [
 h3 = ["dep:h3"]
 
 [dependencies]
-wind-core.workspace = true
-
 # Async
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "sync", "io-util", "macros"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"], optional = true }
@@ -77,6 +75,7 @@ foreign-types-shared = { version = "0.3", optional = true }
 arc-swap = { version = "1", optional = true }
 
 [dev-dependencies]
+socket2 = "0.6"
 tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
 rcgen.workspace = true
 tempfile = "3"

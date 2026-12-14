@@ -16,19 +16,19 @@ Wind is organized as a layered Cargo workspace:
 | --- | --- | --- |
 | `wind` | bin / lib | CLI entry point, configuration parsing and resolution, logging, and plugin wiring |
 | `wind-sniff` | lib | TCP ClientHello inspection, SNI selection policy, and buffered replay |
-| `wind-core` | lib | Core `App`, `Dispatcher`, `FlowContext`, inbound/outbound traits, TCP/UDP relay, hooks, and graceful shutdown |
+| `wind-core` | lib | Core `App`, `Dispatcher`, `FlowContext`, inbound/outbound traits, TCP/UDP relay, [connection and traffic hooks](crates/wind-core/src/hooks/mod.rs), and graceful shutdown |
 | `wind-base` | lib | Reusable primitives: direct, lazy, load-balanced, loopback, resolved outbounds, and TCP/UDP tunnel inbounds |
 | `wind-rule` | lib | Leaf crate for routing rule types, parsing, and matching (no internal Wind dependencies) |
 | `wind-acl` | lib | nftables-shaped ACL syntax, typed IR, compiler optimizations, and routing engine |
 | `wind-geodata` | lib | DAT and MMDB import, named rule sets, `rkyv` zero-copy mmap snapshots, and query engine |
 | `wind-dns` | lib | DNS configuration and Hickory-based resolver integration |
-| `wind-socks` | lib | HTTP/1, SOCKS4/4a, SOCKS5, and mixed inbound listeners plus SOCKS5 TCP/UDP outbound |
-| `wind-quic` | lib | Backend-agnostic QUIC traits and `quinn` / `quiche` adapters, plus an HTTP/3 server surface |
-| `wind-tuic` | lib | TUIC v5 server and client implementations with `quinn` / `quiche` providers and HTTP/3 masquerade |
+| `wind-socks` | lib | HTTP/1, SOCKS4/4a, SOCKS5, and mixed inbound listeners with [per-listener authentication](crates/wind-socks/src/auth.rs) plus SOCKS5 TCP/UDP outbound |
+| `wind-quic` | lib | Backend-agnostic QUIC traits, [congestion control](crates/wind-quic/src/congestion.rs), and `quinn` / `quiche` adapters, plus an HTTP/3 server surface |
+| `wind-tuic` | lib | TUIC v5 server and client implementations with [server authentication](crates/wind-tuic/src/server/auth.rs), `quinn` / `quiche` providers and HTTP/3 masquerade |
 | `wind-hysteria2` | lib | Hysteria 2 outbound with HTTP/3 authentication, TCP streams and native UDP |
 | `wind-naive` | lib | Chromium Cronet-backed NaiveProxy outbound with UDP-over-TCP v2 ([details](crates/wind-naive/README.md)) |
 | `wind-acme` | lib | ACME resolvers, file-backed HTTP-01 provisioning/renewal, and self-signed certificate support |
-| `wind-test` | lib | Shared cross-crate integration tests and benchmarks |
+| `wind-test` | lib | Shared cross-crate integration tests, benchmarks, and the [inbound factory example](crates/wind-test/examples/hooks.rs) |
 
 Normal builds resolve external dependencies from crates.io without Python or submodules. See [Maintaining Wind's crates.io forks](patches/README.md) for the pinned upstream sources, patches and packaging tools.
 
@@ -122,6 +122,8 @@ Pass the listener's `Arc<AppContext>` to [`Dispatcher::new(router, ctx)`](crates
 Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy. For [routed TCP dials](crates/wind-core/src/connector.rs), set `ConnectRequest.destination` to `ConnectTarget::Routed(&flow)` and dial `request.target()`. Use `RoutedFlow::direct(ctx)` only when deliberately bypassing routing.
 
 [`App::set_flush_interval` and `App::set_sample_interval`](crates/wind-core/src/app.rs) now operate independently. Both default to 60 seconds. Set both to keep the same custom interval. `App::run` and `run_with_ready` return an error if shutdown times out or the final traffic report exhausts its retries. Earlier application errors take precedence.
+
+For quiche, pass one authenticator to [`TuicheInboundBuilder::authenticator`](crates/wind-tuic/src/quiche/inbound.rs). Use `Arc::new(StaticTuicAuth::from_passwords(&users))` for static credentials. For Quinn, import `wind_tuic::proto::UdpRelayMode`.
 
 ## GeoData matching
 

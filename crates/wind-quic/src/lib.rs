@@ -1,11 +1,9 @@
 //! Backend-agnostic QUIC abstraction unifying [quinn] and [quiche] (via
 //! [tokio-quiche]) behind a single handle-based async trait family.
 //!
-//! `wind-tuic` (quinn) and `wind-tuiche` (tokio-quiche) each carry their own
-//! copy of the QUIC plumbing because the two engines have fundamentally
-//! different I/O models:
+//! The two engines expose different I/O models.
 //!
-//! * **quinn** is *handle-based / async*: a [`quinn::Connection`] is `Clone +
+//! * **quinn** is *handle-based / async*: a `quinn::Connection` is `Clone +
 //!   Send` with async `open_bi`/`accept_bi`/… and streams that implement
 //!   [`AsyncRead`](tokio::io::AsyncRead) /
 //!   [`AsyncWrite`](tokio::io::AsyncWrite).
@@ -22,9 +20,14 @@
 //! implements it by running its event loop in an internal driver task and
 //! bridging through channels.
 //!
+//! [`QuicCongestionControl`] and [`parse_congestion_control`] are available
+//! without either backend. To combine Quinn stream halves, use
+//! `tokio::io::join(recv, send)` with `quinn::QuinnRecv` and
+//! `quinn::QuinnSend`.
+//!
 //! Backends are feature-gated:
 //!
-//! * `quinn` enables Quinn with a separately selected Rustls provider.
+//! * `quinn` enables Quinn with the AWS-LC provider for rustls.
 //! * `quiche` enables the Quiche module and is included by default.
 //!
 //! [quinn]: https://docs.rs/quinn
@@ -32,6 +35,7 @@
 //! [tokio-quiche]: https://docs.rs/tokio-quiche
 
 pub mod config;
+mod congestion;
 pub mod error;
 pub mod prefixed;
 pub mod traits;
@@ -39,6 +43,7 @@ pub mod traits;
 pub use config::{
 	Bbr2gcConfig, BbrBwLoReductionStrategy, CertSource, ClientTlsConfig, CongestionTuning, ServerTlsConfig, TransportConfig,
 };
+pub use congestion::{QuicCongestionControl, parse_congestion_control};
 pub use error::{QuicError, Result};
 pub use prefixed::PrefixedRecv;
 pub use traits::{QuicConnection, QuicRecvStream, QuicSendStream};
@@ -46,9 +51,6 @@ pub use traits::{QuicConnection, QuicRecvStream, QuicSendStream};
 /// HTTP/3 `h3::quic` adapter over [`QuicConnection`] (masquerade support).
 #[cfg(feature = "h3")]
 pub mod h3_adapter;
-// Re-export the shared congestion-control selector so consumers configure the
-// transport without depending on `wind-core` directly.
-pub use wind_core::quic::QuicCongestionControl;
 
 #[cfg(feature = "quinn")]
 pub mod quinn;

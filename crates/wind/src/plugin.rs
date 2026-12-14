@@ -268,6 +268,100 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn mixed_authentication_is_local_to_each_factory() -> eyre::Result<()> {
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::TcpStream,
+			sync::watch,
+		};
+		use wind_core::{ConnInfo, ConnectionHooks, UserId};
+		use wind_socks::UserPassAuthenticator;
+
+		struct Custom;
+		#[async_trait::async_trait]
+		impl UserPassAuthenticator for Custom {
+			async fn authenticate(&self, name: &str, pass: &str) -> Option<UserId> {
+				(name == "u" && pass == "q").then(|| UserId::from("mapped"))
+			}
+		}
+
+		#[derive(Default)]
+		struct Disconnects(std::sync::Mutex<Vec<Option<UserId>>>);
+		#[async_trait::async_trait]
+		impl ConnectionHooks for Disconnects {
+			async fn on_disconnect(&self, _: &ConnInfo, user: Option<&UserId>) {
+				self.0.lock().unwrap().push(user.cloned());
+			}
+		}
+
+		let mut cfg = local_config(
+			r#"  - type: mixed
+    tag: static
+    listen_addr: 127.0.0.1:0
+    auth: { Password: { username: u, password: p } }
+  - type: mixed
+    tag: custom
+    listen_addr: 127.0.0.1:0
+    auth: { Password: { username: u, password: p } }
+    outbound: upstream"#,
+		)?;
+		let mut listeners = Vec::new();
+		for inbound in &mut cfg.inbounds {
+			let ResolvedInboundOpts::Socks(opts, _) = &mut inbound.opts else {
+				unreachable!()
+			};
+			let custom = inbound.tag == "custom";
+			if custom {
+				opts.authenticator = Some(Arc::new(Custom));
+			}
+			let (tx, rx) = watch::channel(None);
+			opts.bound_addr = Some(tx);
+			listeners.push((rx, custom));
+		}
+		let events = Arc::new(Disconnects::default());
+		let app = App::new()
+			.add_connection_hooks(events.clone())
+			.add_plugin(WindPlugin::new(cfg))
+			.await?;
+		let ctx = app.context().clone();
+		let run = tokio::spawn(app.run());
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			for (mut rx, custom) in listeners {
+				let addr = rx.wait_for(Option::is_some).await?.unwrap();
+				for (pass, basic) in [(b'p', "dTpw"), (b'q', "dTpx")] {
+					let accepted = (pass == b'q') == custom;
+					let mut socks = TcpStream::connect(addr).await?;
+					socks.write_all(&[5, 2, 0, 2, 1, 1, b'u', 1, pass]).await?;
+					let mut reply = [0; 4];
+					socks.read_exact(&mut reply).await?;
+					assert_eq!(reply, [5, 2, 1, u8::from(!accepted)]);
+					// An origin-form URI fails only after authentication. No
+					// upstream connection is needed.
+					let mut http = TcpStream::connect(addr).await?;
+					http.write_all(
+						format!("GET / HTTP/1.1\r\nHost: localhost\r\nProxy-Authorization: Basic {basic}\r\n\r\n").as_bytes(),
+					)
+					.await?;
+					let mut status = [0; 12];
+					http.read_exact(&mut status).await?;
+					assert_eq!(&status, if accepted { b"HTTP/1.1 400" } else { b"HTTP/1.1 407" });
+				}
+			}
+			ctx.token.cancel();
+			run.await?
+		})
+		.await??;
+		let users = events.0.lock().unwrap();
+		assert_eq!(users.len(), 8);
+		for expected in ["u", "mapped"] {
+			let expected = UserId::from(expected);
+			assert_eq!(users.iter().flatten().filter(|id| **id == expected).count(), 2);
+		}
+		assert_eq!(users.iter().filter(|id| id.is_none()).count(), 4);
+		Ok(())
+	}
+
+	#[tokio::test]
 	async fn second_socks_bind_failure_rolls_back_first_listener() -> eyre::Result<()> {
 		let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
 		// Only the first listener can cause this collision. The tag proves

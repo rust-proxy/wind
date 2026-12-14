@@ -19,8 +19,7 @@ pub use connector::{BoxTcpStream, ConnectMode, ConnectRequest, ConnectTarget, Tc
 pub use dispatcher::{Dispatcher, RouteAction, RouteDecision, RouteRequest, Router};
 pub use flow::{FlowContext, RoutedFlow};
 pub use hooks::{
-	ConnInfo, ConnectDecision, ConnectionHooks, InboundHooks, Protocol, StaticTuicAuth, StaticUserPass, StatsCollector,
-	TrafficSink, TuicAuthenticator, UserId, UserPassAuthenticator, UserTraffic,
+	ConnInfo, ConnectDecision, ConnectionHooks, InboundHooks, Protocol, StatsCollector, TrafficSink, UserId, UserTraffic,
 };
 pub use inbound::*;
 pub use interface::*;
@@ -28,18 +27,12 @@ pub use outbound::*;
 pub use resolve::{Resolver, SystemResolver};
 pub use signal::shutdown_signal;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-
-pub mod quic;
 pub use wind_sniff as sniff;
 pub mod tcp;
 pub mod udp;
 pub mod utils;
 
-pub use quic::{QuicCongestionControl, parse_congestion_control};
 pub use utils::{StackPrefer, is_private_ip};
-
-#[cfg(test)]
-mod udp_tests;
 
 /// Shared task ownership and cancellation for one runtime.
 ///

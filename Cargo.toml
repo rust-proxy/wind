@@ -16,7 +16,7 @@ license = "MPL-2.0"
 
 [workspace.dependencies]
 wind-base = { path = "crates/wind-base", version = "=0.3.1" }
-wind-core = { path = "crates/wind-core", version = "=0.3.1", default-features = false }
+wind-core = { path = "crates/wind-core", version = "=0.3.1" }
 wind-geodata = { path = "crates/wind-geodata", version = "=0.3.1", default-features = false }
 wind-hysteria2 = { path = "crates/wind-hysteria2", version = "=0.3.1", default-features = false }
 wind-naive = { path = "crates/wind-naive", version = "=0.3.1" }
@@ -34,7 +34,6 @@ rustls = { package = "wind-rustls", version = "=0.23.48-1", default-features = f
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.2", default-features = false }
 quinn-congestions = { version = "=0.2.0", default-features = false }
-quinn-udp = { package = "wind-quinn-udp", version = "=0.1.0-0ebaf7e.2" }
 tokio-quiche = { package = "wind-tokio-quiche", version = "=0.23.0-1" }
 vest = "=0.2.4"
 vest_lib = { package = "wind-vest_lib", version = "=0.2.4-1", default-features = false }

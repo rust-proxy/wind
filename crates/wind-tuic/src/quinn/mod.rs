@@ -2,7 +2,7 @@
 pub mod tls;
 pub mod utils;
 
-pub use utils::{CongestionControl, UdpRelayMode};
+pub use utils::CongestionControl;
 pub use wind_quic::quinn::provider_with_pq_preference;
 
 #[cfg(feature = "server")]

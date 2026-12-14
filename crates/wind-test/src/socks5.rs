@@ -382,7 +382,7 @@ async fn start_test_proxy() -> eyre::Result<(Arc<wind_core::AppContext>, SocketA
 		socks_opt: SocksInboundOpt {
 			listen_addr: "127.0.0.1:0".parse()?,
 			public_addr: None,
-			auth: wind_socks::inbound::AuthMode::NoAuth,
+			authenticator: None,
 			skip_auth: false,
 			allow_udp: true,
 			inbound_tag: "test-socks".into(),
@@ -404,8 +404,6 @@ struct TestConfig {
 }
 #[cfg(test)]
 async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> eyre::Result<()> {
-	use std::collections::HashMap;
-
 	use wind_core::{
 		Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, inbound::AbstractInbound, tcp::AbstractTcpStream,
 	};
@@ -421,14 +419,9 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 			private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
 		},
 		alpn: vec!["h3".to_string()],
-		users: {
-			let mut users = HashMap::new();
-			users.insert(
-				"c1e6dbe2-f417-4890-994c-9ee15b926597".parse().unwrap(),
-				"test_passwd".to_string(),
-			);
-			users
-		},
+		authenticator: Arc::new(wind_tuic::StaticTuicAuth::new(
+			[(uuid::Uuid::new_v4(), Arc::from(b"test".as_slice()))].into(),
+		)),
 		auth_timeout: Duration::from_secs(3),
 		max_idle_time: Duration::from_secs(15),
 		..Default::default()
@@ -677,28 +670,59 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
-	async fn test_direct_tcp_connection() {
-		let result = test_direct_tcp("example.com", 80).await;
-		assert!(result.is_ok(), "Direct TCP connection failed: {:?}", result.err());
+	async fn with_http_origin(client: impl AsyncFnOnce(u16) -> eyre::Result<()>) -> eyre::Result<()> {
+		use tokio::io::{AsyncBufReadExt, BufReader};
+
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+		let port = listener.local_addr()?.port();
+		let serve = async {
+			let (mut stream, _) = listener.accept().await?;
+			let mut lines = BufReader::new(&mut stream).lines();
+			assert_eq!(lines.next_line().await?.as_deref(), Some("GET / HTTP/1.1"));
+			while let Some(line) = lines.next_line().await? {
+				if line.is_empty() {
+					break;
+				}
+			}
+			stream
+				.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				.await?;
+			eyre::Ok(())
+		};
+		tokio::time::timeout(Duration::from_secs(5), async { tokio::try_join!(serve, client(port)) }).await??;
+		Ok(())
 	}
 
 	#[tokio::test]
-	async fn test_direct_udp_connection() {
-		let result = test_direct_udp("8.8.8.8", 53).await;
-		assert!(result.is_ok(), "Direct UDP connection failed: {:?}", result.err());
+	async fn test_direct_tcp_connection() -> eyre::Result<()> {
+		with_http_origin(async |port| test_direct_tcp("127.0.0.1", port).await).await
 	}
 
 	#[tokio::test]
-	async fn test_tcp_through_proxy() {
-		let (ctx, proxy) = start_test_proxy().await.expect("Failed to start proxy");
+	async fn test_direct_udp_connection() -> eyre::Result<()> {
+		let socket = UdpSocket::bind("127.0.0.1:0").await?;
+		let port = socket.local_addr()?.port();
+		let echo = async {
+			let mut buf = [0; 512];
+			let (len, peer) = socket.recv_from(&mut buf).await?;
+			socket.send_to(&buf[..len], peer).await?;
+			eyre::Ok(())
+		};
+		tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::try_join!(echo, test_direct_udp("127.0.0.1", port))
+		})
+		.await??;
+		Ok(())
+	}
 
-		let result = test_socks5_tcp(&proxy.to_string(), "example.com", 80).await;
-
+	#[tokio::test]
+	async fn test_tcp_through_proxy() -> eyre::Result<()> {
+		let (ctx, proxy) = start_test_proxy().await?;
+		let result = with_http_origin(async |port| test_socks5_tcp(&proxy.to_string(), "127.0.0.1", port).await).await;
 		ctx.token.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await;
-
-		assert!(result.is_ok(), "TCP proxy test failed: {:?}", result.err());
+		ctx.tasks.close();
+		tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await?;
+		result
 	}
 
 	#[tokio::test]

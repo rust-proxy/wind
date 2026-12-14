@@ -22,7 +22,7 @@ hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
-wind-core = { workspace = true, default-features = true }
+wind-core.workspace = true
 # Async
 tokio = { version = "1", default-features = false, features = ["net", "time", "sync", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }

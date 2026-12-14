@@ -18,7 +18,7 @@ struct Timing(mpsc::UnboundedSender<Instant>);
 impl TuicAuthenticator for Timing {
 	async fn lookup(&self, id: &Uuid) -> Option<(UserId, Arc<[u8]>)> {
 		self.0.send(Instant::now()).unwrap();
-		Some((UserId::from(*id), Arc::from(&b"test-secret"[..])))
+		Some((UserId::new(id.into_bytes()), Arc::from(&b"test-secret"[..])))
 	}
 }
 
@@ -126,8 +126,8 @@ async fn measure() {
 			early_auth: true,
 			tls,
 			bound_addr: Some(bound),
+			authenticator: observer.clone(),
 			hooks: InboundHooks {
-				tuic_auth: Some(observer.clone()),
 				connection: Some(observer),
 				..Default::default()
 			},

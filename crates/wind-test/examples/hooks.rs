@@ -1,7 +1,8 @@
-//! Customizing `wind`'s inbound behavior via the hooks / `App` builder.
+//! Inject TUIC credentials through an inbound factory and share connection
+//! hooks and traffic accounting.
 //!
 //! Demonstrates the three downstream extension points when `wind` is used as a
-//! library:
+//! library. This example binds a loopback port and stops once ready.
 //!
 //! 1. **Authentication** — a custom [`TuicAuthenticator`] (here a static map,
 //!    but it could hit a database or an external service).
@@ -10,7 +11,7 @@
 //! 3. **Connection management** — a [`ConnectionHooks`] enforcing a per-user
 //!    concurrent-connection limit.
 //!
-//! Run with: `cargo run -p wind-core --example hooks`
+//! Run with `cargo run -p wind-test --example hooks`
 
 use std::{
 	collections::HashMap,
@@ -25,8 +26,12 @@ use dashmap::DashMap;
 use uuid::Uuid;
 use wind_acl::AclEngine;
 use wind_core::{
-	App, ConnInfo, ConnectDecision, ConnectionHooks, Outbound, RoutedFlow, TrafficSink, TuicAuthenticator, UserId, UserTraffic,
+	App, ConnInfo, ConnectDecision, ConnectionHooks, Outbound, RoutedFlow, TrafficSink, UserId, UserTraffic,
 	tcp::AbstractTcpStream, udp::UdpStream,
+};
+use wind_tuic::{
+	TuicAuthenticator,
+	quinn::inbound::{TlsProvider, TuicInbound, TuicInboundOpts},
 };
 
 /// Authentication backed by an in-memory map (stand-in for a DB lookup).
@@ -37,7 +42,7 @@ struct MyAuth {
 #[async_trait]
 impl TuicAuthenticator for MyAuth {
 	async fn lookup(&self, uuid: &Uuid) -> Option<(UserId, Arc<[u8]>)> {
-		self.users.get(uuid).map(|pw| (UserId::from(*uuid), pw.clone()))
+		self.users.get(uuid).map(|pw| (UserId::new(uuid.into_bytes()), pw.clone()))
 	}
 }
 
@@ -115,29 +120,45 @@ impl Outbound for NoopOutbound {
 	}
 }
 
-fn main() {
+#[tokio::main]
+async fn main() -> eyre::Result<()> {
+	let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+	let tls = TlsProvider::Files {
+		certificate: vec![cert.cert.into()],
+		private_key: rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+	};
+	let listen_addr = "127.0.0.1:0".parse()?;
 	let mut users = HashMap::new();
 	users.insert(Uuid::nil(), Arc::from(b"super-secret".as_slice()));
 
 	let app = App::<AclEngine>::new()
-		.set_router(AclEngine::builder("direct").build().unwrap())
+		.set_router(AclEngine::builder("direct").build()?)
 		.add_outbound("direct", Arc::new(NoopOutbound))
-		.set_tuic_authenticator(Arc::new(MyAuth { users })) // feature 1
-		.set_traffic_sink(Arc::new(LoggingSink)) // feature 2
+		.add_inbound_with(move |hooks, ctx| {
+			TuicInbound::new(
+				ctx,
+				TuicInboundOpts {
+					listen_addr,
+					tls,
+					authenticator: Arc::new(MyAuth { users }),
+					hooks,
+					..Default::default()
+				},
+			)
+		})
+		.set_traffic_sink(Arc::new(LoggingSink))
 		.add_connection_hooks(Arc::new(PerUserLimit {
 			limit: 2,
 			active: DashMap::new(),
 			rejected: AtomicUsize::new(0),
-		})); // feature 3
-	// A real program would also register inbounds and drive the runtime:
-	//
-	//     app.add_inbound_with(|hooks, ctx| {
-	//         TuicInbound::new(ctx, TuicInboundOpts { hooks, ..tuic_opts })
-	//     })
-	//     .run().await?;
-	let _ = app;
-
-	println!("App configured with auth, traffic-stats, and per-user connection-limit hooks.");
+		}));
+	// Exercise the real listener, then shut down as soon as it is ready.
+	let shutdown = app.context().token.clone();
+	app.run_with_ready(move || {
+		println!("TUIC listener ready with per-user limits and traffic reporting.");
+		shutdown.cancel();
+	})
+	.await
 }
 
 #[cfg(test)]

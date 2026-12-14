@@ -108,10 +108,7 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 				SocksInboundOpt {
 					listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
 					public_addr: Some(Ipv4Addr::LOCALHOST.into()),
-					auth: AuthMode::Password {
-						username: "alice".into(),
-						password: "test".into(),
-					},
+					authenticator: Some(Arc::new(crate::StaticUserPass::new("alice", "test"))),
 					skip_auth: false,
 					allow_udp: true,
 					inbound_tag: "udp-test".into(),

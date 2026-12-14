@@ -14,7 +14,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [dependencies]
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
-wind-core = { workspace = true, default-features = true }
+wind-core.workspace = true
 
 tokio = { version = "1", default-features = false, features = ["io-util", "net", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }

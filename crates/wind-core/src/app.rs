@@ -1,7 +1,7 @@
 //! Bevy-style `App` / `Plugin` builder for assembling a `wind` runtime.
 //!
 //! Register outbounds, a router, inbound factories, and [`hooks`](crate::hooks)
-//! (auth / traffic / connection management), optionally grouped into
+//! (traffic and connection management), optionally grouped into
 //! [`Plugin`]s, then [`App::run`] wires a [`Dispatcher`], spawns every inbound,
 //! and drives traffic reporting and graceful shutdown.
 //!
@@ -22,10 +22,7 @@ use tracing::{error, info, warn};
 
 use crate::{
 	AbstractInbound, AppContext, Dispatcher, Outbound, Router, RunningInbound,
-	hooks::{
-		ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, TuicAuthenticator,
-		UserPassAuthenticator, UserTraffic,
-	},
+	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, UserTraffic},
 };
 
 type InboundFactory<R> = Box<dyn FnOnce(InboundHooks, Arc<AppContext>) -> Box<dyn AbstractInbound<R>> + Send>;
@@ -51,8 +48,6 @@ pub struct App<R: Router> {
 	outbounds: HashMap<String, Arc<dyn Outbound>>,
 	router: Option<R>,
 	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
-	tuic_auth: Option<Arc<dyn TuicAuthenticator>>,
-	userpass_auth: Option<Arc<dyn UserPassAuthenticator>>,
 	conn_hooks: Vec<Arc<dyn ConnectionHooks>>,
 	traffic_sink: Option<Arc<dyn TrafficSink>>,
 	/// Externally-owned collector shared with e.g. a REST API. When set, the
@@ -79,8 +74,6 @@ impl<R: Router> App<R> {
 			outbounds: HashMap::new(),
 			router: None,
 			sniffer: None,
-			tuic_auth: None,
-			userpass_auth: None,
 			conn_hooks: Vec::new(),
 			traffic_sink: None,
 			stats_collector: None,
@@ -125,16 +118,6 @@ impl<R: Router> App<R> {
 
 	pub fn set_router(mut self, router: R) -> Self {
 		self.router = Some(router);
-		self
-	}
-
-	pub fn set_tuic_authenticator(mut self, auth: Arc<dyn TuicAuthenticator>) -> Self {
-		self.tuic_auth = Some(auth);
-		self
-	}
-
-	pub fn set_userpass_authenticator(mut self, auth: Arc<dyn UserPassAuthenticator>) -> Self {
-		self.userpass_auth = Some(auth);
 		self
 	}
 
@@ -190,6 +173,8 @@ impl<R: Router> App<R> {
 		self
 	}
 
+	/// Capture protocol-specific credentials in the factory. The app supplies
+	/// shared connection hooks, traffic accounting and the runtime context.
 	pub fn add_inbound_with<I, F>(mut self, factory: F) -> Self
 	where
 		I: AbstractInbound<R> + Send + Sync + 'static,
@@ -292,8 +277,6 @@ impl<R: Router> App<R> {
 			outbounds,
 			router,
 			sniffer,
-			tuic_auth,
-			userpass_auth,
 			conn_hooks,
 			stats_collector,
 			sample_interval,
@@ -309,8 +292,6 @@ impl<R: Router> App<R> {
 			_ => Some(Arc::new(FanOutConnectionHooks(conn_hooks)) as Arc<dyn ConnectionHooks>),
 		};
 		let hooks = InboundHooks {
-			tuic_auth,
-			userpass_auth,
 			connection,
 			stats: stats_collector,
 			sample_interval,

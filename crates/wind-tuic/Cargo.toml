@@ -45,7 +45,7 @@ quinn = [
 ]
 
 [dependencies]
-wind-core = { workspace = true, default-features = true, features = ["quic"] }
+wind-core.workspace = true
 # Backend-agnostic QUIC abstraction. The TUIC protocol core is generic over
 # `wind_quic::QuicConnection`; each backend is enabled by its matching feature.
 wind-quic.workspace = true

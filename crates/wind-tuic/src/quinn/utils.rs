@@ -6,13 +6,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// UDP relay mode for TUIC protocol.
-///
-/// The enum itself lives in the backend-neutral [`crate::proto`] module so the
-/// shared client `UdpStream` can use it; re-exported here to preserve the
-/// historical `quinn::utils::UdpRelayMode` path.
-pub use crate::proto::UdpRelayMode;
-
 /// Congestion control algorithm for QUIC
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

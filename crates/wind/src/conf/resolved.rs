@@ -25,10 +25,13 @@ use std::{
 };
 
 use wind_base::load_balance::LoadBalanceStrategy;
-use wind_core::{QuicCongestionControl, parse_congestion_control};
 use wind_naive::NaiveOutboundOpts;
-use wind_socks::inbound::{AuthMode, InboundMode, SocksInboundOpt};
-use wind_tuic::quinn::{UdpRelayMode as TuicUdpRelayMode, outbound::TuicOutboundOpts};
+use wind_quic::{QuicCongestionControl, parse_congestion_control};
+use wind_socks::{
+	StaticUserPass,
+	inbound::{InboundMode, SocksInboundOpt},
+};
+use wind_tuic::{proto::UdpRelayMode as TuicUdpRelayMode, quinn::outbound::TuicOutboundOpts};
 
 use crate::conf::persistent::{AuthConfig, InboundConfig, OutboundConfig, PersistentConfig};
 
@@ -177,9 +180,9 @@ fn resolve_inbounds(inbounds: Vec<InboundConfig>) -> eyre::Result<Vec<ResolvedIn
 				SocksInboundOpt {
 					listen_addr: s.listen_addr,
 					public_addr: s.public_addr,
-					auth: match s.auth {
-						AuthConfig::NoAuth => AuthMode::NoAuth,
-						AuthConfig::Password { username, password } => AuthMode::Password { username, password },
+					authenticator: match s.auth {
+						AuthConfig::NoAuth => None,
+						AuthConfig::Password { username, password } => Some(Arc::new(StaticUserPass::new(username, password))),
 					},
 					skip_auth: s.skip_auth,
 					allow_udp: s.allow_udp,

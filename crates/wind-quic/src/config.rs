@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use bytesize::ByteSize;
 use serde::{Deserialize, Serialize};
-pub use wind_core::quic::QuicCongestionControl;
+
+use crate::QuicCongestionControl;
 
 /// BBR bandwidth-`lo` reduction strategy on a congestion event.
 ///

@@ -14,7 +14,7 @@ use wind_core::{
 	AbstractInbound, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, tcp::AbstractTcpStream,
 	udp::UdpStream,
 };
-use wind_socks::inbound::{AuthMode, SocksInbound, SocksInboundOpt};
+use wind_socks::inbound::{SocksInbound, SocksInboundOpt};
 
 /// Router that forwards everything to the `"default"` outbound handler.
 struct ForwardRouter;
@@ -54,7 +54,7 @@ async fn spawn_inbound(cancel: CancellationToken) -> (SocketAddr, tokio::task::J
 	let opts = SocksInboundOpt {
 		listen_addr: addr,
 		public_addr: None,
-		auth: AuthMode::NoAuth,
+		authenticator: None,
 		skip_auth: false,
 		allow_udp: false,
 		inbound_tag: "test-socks".into(),

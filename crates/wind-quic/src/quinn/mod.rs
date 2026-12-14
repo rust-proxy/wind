@@ -7,6 +7,8 @@
 
 mod tls;
 mod udp;
+#[cfg(test)]
+mod udp_tests;
 
 use std::{
 	io,
@@ -30,7 +32,8 @@ use crate::{
 	traits::{QuicConnection, QuicRecvStream, QuicSendStream},
 };
 
-/// quinn send half.
+/// Quinn send half. Use `tokio::io::join(recv, send)` with [`QuinnRecv`]
+/// for a bidirectional Tokio stream.
 pub struct QuinnSend(quinn::SendStream);
 
 /// quinn recv half.
@@ -467,7 +470,7 @@ fn build_transport(t: &TransportConfig) -> Result<QuinnTransport, QuicError> {
 }
 
 fn congestion_factory(t: &TransportConfig) -> Option<Arc<dyn quinn::congestion::ControllerFactory + Send + Sync + 'static>> {
-	use crate::config::QuicCongestionControl::*;
+	use crate::QuicCongestionControl::*;
 	let iw = t.initial_window;
 	match t.congestion {
 		// Use quinn's built-in default controller.
