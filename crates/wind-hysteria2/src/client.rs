@@ -144,7 +144,7 @@ impl Hysteria2Outbound {
 	{
 		let mut current = self.current.lock().await;
 		if let Some(session) = current.as_ref()
-			&& session.conn.inner().close_reason().is_none()
+			&& session.conn.close_reason().is_none()
 		{
 			return Ok(session.clone());
 		}

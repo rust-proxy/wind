@@ -10,7 +10,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use wind_quic::{ClientTlsConfig, QuicConnection, QuicSendStream, ServerTlsConfig, TransportConfig};
+use wind_quic::{ClientTlsConfig, QuicConnection, QuicError, QuicSendStream, ServerTlsConfig, TransportConfig};
 
 /// Generate a self-signed cert for `localhost` and write it to a temp dir,
 /// returning `(dir, cert_path, key_path)`. The dir is returned so it outlives
@@ -58,9 +58,13 @@ async fn check_datagram<C: QuicConnection>(sender: &C, receiver: &C, available: 
 	if available {
 		sent.unwrap();
 		assert_eq!(receiver.read_datagram().await.unwrap(), payload);
+		// Path MTU discovery can raise the initial limit during the probe.
+		let oversized = Bytes::from(vec![0; 65536]);
+		assert!(matches!(sender.send_datagram(oversized), Err(QuicError::Datagram(_))));
 	} else {
-		assert!(matches!(sent, Err(wind_quic::QuicError::Datagram(_))), "send={sent:?}");
+		assert!(matches!(sent, Err(QuicError::Datagram(_))), "send={sent:?}");
 	}
+	assert!(sender.close_reason().is_none());
 }
 
 #[cfg(feature = "quinn")]
@@ -268,7 +272,7 @@ async fn run_reset_visibility<C: QuicConnection>(server: C, client: C) {
 			"peer reset surfaced as a clean EOF ({} bytes) instead of a reset error",
 			buf.len()
 		),
-		Ok(Err(_)) => { /* expected: reset surfaced as an I/O error */ }
+		Ok(Err(err)) => assert!(matches!(QuicError::from(err), QuicError::Reset(7))),
 		Err(_) => panic!("read_to_end timed out; reset was never surfaced"),
 	}
 
@@ -376,7 +380,7 @@ async fn quiche_waits_for_peer_stream_credit() {
 #[cfg(feature = "quiche")]
 #[tokio::test]
 async fn quiche_close_preserves_the_cause_for_streams_and_waiters() {
-	use wind_quic::{QuicError, quiche};
+	use wind_quic::quiche;
 
 	let (_dir, cert, key) = write_self_signed();
 	let (server_tls, client_tls, mut transport) = configs(&cert, &key);
@@ -433,10 +437,62 @@ async fn quiche_close_preserves_the_cause_for_streams_and_waiters() {
 	.expect("closing the connection must wake all waiters");
 }
 
+async fn check_close_reason<C: QuicConnection>(conn: &C, expected: fn(&QuicError) -> bool) {
+	let errors = tokio::time::timeout(Duration::from_secs(2), async {
+		[
+			conn.close_reason(),
+			conn.send_datagram(Bytes::from_static(b"late")).err(),
+			conn.read_datagram().await.err(),
+			conn.open_bi().await.err(),
+			conn.accept_uni().await.err(),
+			conn.clone().close_reason(),
+		]
+	})
+	.await
+	.expect("operations on a closed connection must resolve");
+	assert!(errors.iter().all(|e| e.as_ref().is_some_and(expected)), "{errors:?}");
+}
+
+async fn idle_timeout<C: QuicConnection>(server: C, client: C) {
+	assert!(client.close_reason().is_none());
+	assert!(server.close_reason().is_none());
+	let mut send = client.open_uni().await.unwrap();
+	send.write_u8(1).await.unwrap();
+	let mut recv = server.accept_uni().await.unwrap();
+	assert_eq!(recv.read_u8().await.unwrap(), 1);
+	let (accept, read) = tokio::join!(client.accept_uni(), server.read_datagram());
+	assert!(matches!(accept, Err(QuicError::TimedOut)));
+	assert!(matches!(read, Err(QuicError::TimedOut)));
+	tokio::join!(client.closed(), server.closed());
+	let err = recv.read_u8().await.expect_err("timeout must fail the unfinished read");
+	assert!(matches!(QuicError::from(err), QuicError::TimedOut));
+	for conn in [&client, &server] {
+		check_close_reason(conn, |e| matches!(e, QuicError::TimedOut)).await;
+	}
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn quinn_idle_timeout_reaches_connection_waiters() {
+	use wind_quic::quinn;
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, mut transport) = configs(&cert, &key);
+	transport.max_idle_timeout = Some(Duration::from_millis(500));
+	let acceptor = quinn::bind_server(([127, 0, 0, 1], 0).into(), &server_tls, &transport).unwrap();
+	let local = acceptor.local_addr().unwrap();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), quinn::connect(local, &client_tls, &transport));
+		idle_timeout(server.unwrap().unwrap(), client.unwrap()).await;
+	})
+	.await
+	.expect("idle timeout must wake connection waiters");
+}
+
 #[cfg(feature = "quiche")]
 #[tokio::test]
 async fn quiche_idle_timeout_reaches_connection_waiters() {
-	use wind_quic::{QuicError, quiche};
+	use wind_quic::quiche;
 
 	let (_dir, cert, key) = write_self_signed();
 	let (server_tls, client_tls, mut transport) = configs(&cert, &key);
@@ -446,9 +502,7 @@ async fn quiche_idle_timeout_reaches_connection_waiters() {
 	let local = acceptor.local_addr();
 	tokio::time::timeout(Duration::from_secs(10), async {
 		let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(local, &client_tls, &transport));
-		let (server, client) = (server.unwrap(), client.unwrap());
-		assert!(matches!(client.accept_uni().await, Err(QuicError::TimedOut)));
-		assert!(matches!(server.read_datagram().await, Err(QuicError::TimedOut)));
+		idle_timeout(server.unwrap(), client.unwrap()).await;
 	})
 	.await
 	.expect("idle timeout must wake connection waiters");
@@ -663,6 +717,8 @@ async fn quiche_zero_length_export_succeeds() {
 async fn byte_stats_survives_close<C: QuicConnection>(server: C, client: C) {
 	const PAYLOAD: &[u8] = &[0xABu8; 16 * 1024];
 
+	assert!(server.close_reason().is_none());
+	assert!(client.close_reason().is_none());
 	let server_task = tokio::spawn(async move {
 		let (mut s_send, mut s_recv) = server.accept_bi().await.expect("accept_bi");
 		let mut buf = vec![0u8; PAYLOAD.len()];
@@ -675,7 +731,9 @@ async fn byte_stats_survives_close<C: QuicConnection>(server: C, client: C) {
 		tokio::time::timeout(Duration::from_secs(2), server.closed())
 			.await
 			.expect("server.closed() should resolve");
-		server.byte_stats().await
+		let stats = server.byte_stats().await;
+		check_close_reason(&server, |e| matches!(e, QuicError::ApplicationClosed { code: 42 })).await;
+		stats
 	});
 
 	let (mut c_send, mut c_recv) = client.open_bi().await.expect("open_bi");
@@ -685,10 +743,11 @@ async fn byte_stats_survives_close<C: QuicConnection>(server: C, client: C) {
 	c_recv.read_exact(&mut echo).await.expect("client read echo");
 	assert_eq!(echo, PAYLOAD, "echo round-trip");
 
-	client.close(0, b"done");
+	client.close(42, b"done");
 	tokio::time::timeout(Duration::from_secs(2), client.closed())
 		.await
 		.expect("client.closed() should resolve");
+	check_close_reason(&client, |e| matches!(e, QuicError::LocallyClosed)).await;
 
 	let stats = server_task.await.expect("server task");
 	let (sent, recv) = stats.expect("byte_stats must still return Some(..) after the connection closed");

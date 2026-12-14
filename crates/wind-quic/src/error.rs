@@ -55,6 +55,25 @@ pub enum QuicError {
 
 impl From<std::io::Error> for QuicError {
 	fn from(e: std::io::Error) -> Self {
+		// AsyncRead/AsyncWrite wrap the quiche driver's cause or Quinn's
+		// native stream error. The I/O kind alone loses the application code.
+		if let Some(inner) = e.get_ref() {
+			if let Some(cause) = inner.downcast_ref::<Self>() {
+				return cause.clone();
+			}
+			#[cfg(feature = "quinn")]
+			{
+				if let Some(err) = inner.downcast_ref::<quinn::ReadError>() {
+					return err.clone().into();
+				}
+				if let Some(err) = inner.downcast_ref::<quinn::WriteError>() {
+					return err.clone().into();
+				}
+				if let Some(err) = inner.downcast_ref::<quinn::ConnectionError>() {
+					return err.clone().into();
+				}
+			}
+		}
 		QuicError::Other(e.to_string())
 	}
 }
@@ -78,7 +97,7 @@ mod quinn_conv {
 				},
 				LocallyClosed => QuicError::LocallyClosed,
 				TimedOut => QuicError::TimedOut,
-				Reset => QuicError::Reset(0),
+				// A stateless connection reset has no stream error code.
 				other => QuicError::ConnectionLost(other.to_string()),
 			}
 		}
@@ -106,8 +125,22 @@ mod quinn_conv {
 
 	impl From<quinn::SendDatagramError> for QuicError {
 		fn from(e: quinn::SendDatagramError) -> Self {
-			QuicError::Datagram(e.to_string())
+			match e {
+				quinn::SendDatagramError::ConnectionLost(cause) => cause.into(),
+				other => QuicError::Datagram(other.to_string()),
+			}
 		}
+	}
+
+	#[test]
+	fn stateless_reset_is_connection_loss_even_through_io_and_datagrams() {
+		let reset = quinn::ConnectionError::Reset;
+		let errors = [
+			QuicError::from(std::io::Error::from(reset.clone())),
+			QuicError::from(std::io::Error::other(quinn::WriteError::ConnectionLost(reset.clone()))),
+			QuicError::from(quinn::SendDatagramError::ConnectionLost(reset)),
+		];
+		assert!(errors.iter().all(|err| matches!(err, QuicError::ConnectionLost(_))));
 	}
 }
 

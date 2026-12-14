@@ -215,6 +215,10 @@ impl QuicConnection for QuinnConnection {
 		self.conn.close(VarInt::from_u32(code), reason);
 	}
 
+	fn close_reason(&self) -> Option<QuicError> {
+		self.conn.close_reason().map(Into::into)
+	}
+
 	async fn closed(&self) {
 		self.conn.closed().await;
 	}
@@ -255,7 +259,7 @@ impl QuinnAcceptor {
 				.await
 				.map(|conn| QuinnConnection::configured(conn, None, self.datagrams_enabled))
 				.map_err(Into::into),
-			Err(e) => Err(QuicError::ConnectionLost(e.to_string())),
+			Err(e) => Err(e.into()),
 		})
 	}
 }

@@ -157,10 +157,13 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+	pub fn recorded_cause(&self) -> Option<QuicError> {
+		self.cause.get().cloned()
+	}
+
+	/// Only use the fallback when a driver channel has already disconnected.
 	pub fn close_reason(&self) -> QuicError {
-		self.cause
-			.get()
-			.cloned()
+		self.recorded_cause()
 			.unwrap_or_else(|| QuicError::ConnectionLost("QUIC driver stopped".into()))
 	}
 }
@@ -1107,12 +1110,14 @@ mod tests {
 			unreachable!()
 		};
 		let handle = handle.clone();
+		assert!(handle.close_reason().is_none());
 		driver.ensure_incoming(2);
 		let mut reader = handle.accept_uni().await.unwrap();
 		drop(driver);
 		tokio::time::timeout(std::time::Duration::from_secs(1), handle.closed())
 			.await
 			.unwrap();
+		assert!(matches!(handle.close_reason(), Some(QuicError::ConnectionLost(_))));
 		assert!(matches!(handle.accept_uni().await, Err(QuicError::ConnectionLost(_))));
 		assert!(reader.read(&mut [0]).await.is_err());
 	}

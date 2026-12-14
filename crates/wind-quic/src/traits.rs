@@ -72,7 +72,8 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 
 	/// Send an unreliable datagram (RFC 9221).
 	/// A peer that has not advertised support causes a synchronous
-	/// [`QuicError::Datagram`] error on a live connection.
+	/// [`QuicError::Datagram`] error on a live connection. Once the backend
+	/// observes connection loss, it returns the connection error instead.
 	fn send_datagram(&self, data: Bytes) -> Result<(), QuicError>;
 
 	/// Receive the next unreliable datagram.
@@ -100,6 +101,16 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 
 	/// Close the connection with application error `code` and `reason`.
 	fn close(&self, code: u32, reason: &[u8]);
+
+	/// Return the observed connection error without waiting for closure.
+	///
+	/// Quinn and quiche return `None` while the connection is active and
+	/// retain the cause after [`closed()`](Self::closed) resolves. A call to
+	/// [`close()`](Self::close) may take effect asynchronously. Implementations
+	/// that do not expose a cause return `None` by default.
+	fn close_reason(&self) -> Option<QuicError> {
+		None
+	}
 
 	/// Resolve once the connection has closed (for any reason).
 	fn closed(&self) -> impl Future<Output = ()> + Send;

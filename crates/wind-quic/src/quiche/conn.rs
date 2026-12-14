@@ -120,8 +120,8 @@ impl QuicConnection for QuicheConnection {
 	}
 
 	fn send_datagram(&self, data: Bytes) -> Result<(), QuicError> {
-		if self.0.shared.closed.is_cancelled() {
-			return Err(self.0.shared.close_reason());
+		if let Some(cause) = self.close_reason() {
+			return Err(cause);
 		}
 		let max = self
 			.max_datagram_size()
@@ -179,6 +179,10 @@ impl QuicConnection for QuicheConnection {
 			code,
 			reason: reason.to_vec(),
 		});
+	}
+
+	fn close_reason(&self) -> Option<QuicError> {
+		self.0.shared.recorded_cause()
 	}
 
 	async fn closed(&self) {
