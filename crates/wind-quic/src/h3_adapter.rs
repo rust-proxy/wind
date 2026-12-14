@@ -123,9 +123,8 @@ enum Incoming<C: QuicConnection> {
 fn conn_err(e: QuicError) -> ConnectionErrorIncoming {
 	match e {
 		QuicError::TimedOut => ConnectionErrorIncoming::Timeout,
-		QuicError::ApplicationClosed { .. } | QuicError::LocallyClosed => {
-			ConnectionErrorIncoming::ApplicationClose { error_code: 0 }
-		}
+		QuicError::ApplicationClosed { code } => ConnectionErrorIncoming::ApplicationClose { error_code: code },
+		QuicError::LocallyClosed => ConnectionErrorIncoming::ApplicationClose { error_code: 0 },
 		other => ConnectionErrorIncoming::InternalError(other.to_string()),
 	}
 }
@@ -476,6 +475,14 @@ mod tests {
 
 	use super::*;
 	use crate::{QuicConnection, QuicError, QuicRecvStream, QuicSendStream};
+
+	#[test]
+	fn application_close_preserves_the_peer_code() {
+		assert!(matches!(
+			conn_err(QuicError::ApplicationClosed { code: 42 }),
+			ConnectionErrorIncoming::ApplicationClose { error_code: 42 }
+		));
+	}
 
 	#[test]
 	fn pending_open_resumes_the_same_attempt_and_can_restart_after_error() {

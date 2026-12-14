@@ -96,13 +96,13 @@ impl QuicConnection for QuicheConnection {
 		self.0
 			.cmd_tx
 			.send(DriverCommand::OpenBi(tx))
-			.map_err(|_| QuicError::LocallyClosed)?;
-		rx.await.map_err(|_| QuicError::ConnectionLost("driver closed".into()))
+			.map_err(|_| self.0.shared.close_reason())?;
+		rx.await.map_err(|_| self.0.shared.close_reason())
 	}
 
 	async fn accept_bi(&self) -> Result<(QuicheSend, QuicheRecv), QuicError> {
 		let mut guard = self.0.accept_bi.lock().await;
-		guard.recv().await.ok_or(QuicError::LocallyClosed)
+		guard.recv().await.ok_or_else(|| self.0.shared.close_reason())
 	}
 
 	async fn open_uni(&self) -> Result<QuicheSend, QuicError> {
@@ -110,13 +110,13 @@ impl QuicConnection for QuicheConnection {
 		self.0
 			.cmd_tx
 			.send(DriverCommand::OpenUni(tx))
-			.map_err(|_| QuicError::LocallyClosed)?;
-		rx.await.map_err(|_| QuicError::ConnectionLost("driver closed".into()))
+			.map_err(|_| self.0.shared.close_reason())?;
+		rx.await.map_err(|_| self.0.shared.close_reason())
 	}
 
 	async fn accept_uni(&self) -> Result<QuicheRecv, QuicError> {
 		let mut guard = self.0.accept_uni.lock().await;
-		guard.recv().await.ok_or(QuicError::LocallyClosed)
+		guard.recv().await.ok_or_else(|| self.0.shared.close_reason())
 	}
 
 	fn send_datagram(&self, data: Bytes) -> Result<(), QuicError> {
@@ -128,12 +128,12 @@ impl QuicConnection for QuicheConnection {
 		self.0
 			.cmd_tx
 			.send(DriverCommand::SendDatagram(data))
-			.map_err(|_| QuicError::LocallyClosed)
+			.map_err(|_| self.0.shared.close_reason())
 	}
 
 	async fn read_datagram(&self) -> Result<Bytes, QuicError> {
 		let mut guard = self.0.dgram_in.lock().await;
-		guard.recv().await.ok_or(QuicError::LocallyClosed)
+		guard.recv().await.ok_or_else(|| self.0.shared.close_reason())
 	}
 
 	fn max_datagram_size(&self) -> Option<usize> {
@@ -158,7 +158,7 @@ impl QuicConnection for QuicheConnection {
 				context: context.to_vec(),
 				reply: tx,
 			})
-			.map_err(|_| QuicError::LocallyClosed)?;
+			.map_err(|_| self.0.shared.close_reason())?;
 		match rx.await {
 			Ok(Some(v)) => {
 				let n = v.len().min(out.len());
@@ -166,7 +166,7 @@ impl QuicConnection for QuicheConnection {
 				Ok(())
 			}
 			Ok(None) => Err(QuicError::Tls("export_keying_material failed".into())),
-			Err(_) => Err(QuicError::ConnectionLost("driver closed".into())),
+			Err(_) => Err(self.0.shared.close_reason()),
 		}
 	}
 

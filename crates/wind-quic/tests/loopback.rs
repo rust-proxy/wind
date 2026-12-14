@@ -296,6 +296,87 @@ async fn quiche_waits_for_peer_stream_credit() {
 
 #[cfg(feature = "quiche")]
 #[tokio::test]
+async fn quiche_close_preserves_the_cause_for_streams_and_waiters() {
+	use wind_quic::{QuicError, quiche};
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, mut transport) = configs(&cert, &key);
+	transport.max_concurrent_uni_streams = 0;
+	transport.max_concurrent_bidi_streams = 1;
+	let addr = ([127, 0, 0, 1], 0).into();
+	let mut acceptor = quiche::bind_server(addr, &server_tls, &transport, None).await.unwrap();
+	let local = acceptor.local_addr();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(local, &client_tls, &transport));
+		let (server, client) = (server.unwrap(), client.unwrap());
+		let (mut send, mut recv) = client.open_bi().await.unwrap();
+		send.write_all(b"request").await.unwrap();
+		let (mut reply, _request) = server.accept_bi().await.unwrap();
+		reply.write_all(b"partial").await.unwrap();
+		assert_eq!(recv.read_u8().await.unwrap(), b'p');
+
+		let mut bi = std::pin::pin!(client.open_bi());
+		let mut uni = std::pin::pin!(client.open_uni());
+		tokio::select! {
+			biased;
+			_ = &mut bi => panic!("no bi credit"),
+			_ = &mut uni => panic!("no uni credit"),
+			_ = client.session() => {}
+		}
+		server.close(42, b"abort");
+		tokio::join!(client.closed(), server.closed());
+		let mut tail = Vec::new();
+		let read = recv.read_to_end(&mut tail).await;
+		assert_eq!(tail, b"artial");
+		let errors = [
+			client.send_datagram(Bytes::from_static(b"late")).err(),
+			client.accept_bi().await.err(),
+			client.accept_uni().await.err(),
+			client.read_datagram().await.err(),
+			bi.await.err(),
+			uni.await.err(),
+			client.open_uni().await.err(),
+		];
+		assert!(
+			errors
+				.iter()
+				.all(|err| matches!(err, Some(QuicError::ApplicationClosed { code: 42 }))),
+			"read = {read:?}, connection errors = {errors:?}"
+		);
+		let error = read.expect_err("connection close without FIN must fail the read");
+		assert!(matches!(
+			error.get_ref().and_then(|err| err.downcast_ref::<QuicError>()),
+			Some(QuicError::ApplicationClosed { code: 42 })
+		));
+		assert!(matches!(server.accept_uni().await, Err(QuicError::LocallyClosed)));
+	})
+	.await
+	.expect("closing the connection must wake all waiters");
+}
+
+#[cfg(feature = "quiche")]
+#[tokio::test]
+async fn quiche_idle_timeout_reaches_connection_waiters() {
+	use wind_quic::{QuicError, quiche};
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, mut transport) = configs(&cert, &key);
+	transport.max_idle_timeout = Some(Duration::from_millis(500));
+	let addr = ([127, 0, 0, 1], 0).into();
+	let mut acceptor = quiche::bind_server(addr, &server_tls, &transport, None).await.unwrap();
+	let local = acceptor.local_addr();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(local, &client_tls, &transport));
+		let (server, client) = (server.unwrap(), client.unwrap());
+		assert!(matches!(client.accept_uni().await, Err(QuicError::TimedOut)));
+		assert!(matches!(server.read_datagram().await, Err(QuicError::TimedOut)));
+	})
+	.await
+	.expect("idle timeout must wake connection waiters");
+}
+
+#[cfg(feature = "quiche")]
+#[tokio::test]
 async fn quiche_warns_on_nonzero_close_codes() {
 	use std::io::{Read, Seek};
 

@@ -31,7 +31,7 @@ use std::{
 	net::SocketAddr,
 	pin::Pin,
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicU32, AtomicUsize, Ordering},
 	},
 	task::{Context, Poll},
@@ -51,9 +51,12 @@ use tokio_quiche::{
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, debug, trace, warn};
 
-use crate::quiche::{
-	conn::QuicheConnection as Handle,
-	stream::{QuicheRecv, QuicheSend},
+use crate::{
+	QuicError,
+	quiche::{
+		conn::QuicheConnection as Handle,
+		stream::{QuicheRecv, QuicheSend},
+	},
 };
 
 /// Per-stream byte-channel capacity (chunks).
@@ -81,11 +84,12 @@ const MAX_OUT_DATAGRAMS: usize = 2048;
 /// grow for as long as the peer keeps sending.
 const MAX_IN_DATAGRAMS: usize = 2048;
 
-/// An item delivered on a stream's inbound channel: either a chunk of peer
-/// data, or `Err(code)` signaling the peer reset the stream (RESET_STREAM) so
-/// the receiver can surface an error instead of a clean EOF. A clean FIN is
-/// still signaled by the sender being dropped (channel closed).
-pub(crate) type InboundItem = Result<Bytes, u64>;
+/// Sent separately so even a full data channel can preserve the buffered
+/// tail and its terminal event when the worker exits.
+pub(crate) struct ReceiveEnd {
+	pub tail: VecDeque<Bytes>,
+	pub result: crate::Result<()>,
+}
 
 /// Command channel sender from a handle to its driver.
 pub(crate) type CmdTx = mpsc::UnboundedSender<DriverCommand>;
@@ -133,6 +137,7 @@ pub(crate) struct Shared {
 	pub max_dgram: AtomicUsize,
 	/// Latched only after both final traffic counters have been published.
 	pub closed: CancellationToken,
+	cause: OnceLock<QuicError>,
 	/// Cumulative wire bytes the local endpoint has sent (server→client =
 	/// download). Refreshed each worker pass and finalized in `on_conn_close`,
 	/// so handles can read it without a driver round-trip and the final count
@@ -151,35 +156,41 @@ pub(crate) struct Shared {
 	pub dropped_in_datagrams: AtomicU64,
 }
 
-/// A pending terminal event follows all queued bytes. A reset takes precedence
-/// over EOF until its code has been delivered to the reader.
-#[derive(Clone, Copy)]
-enum ReceivePhase {
-	Open,
-	FinPending,
-	ResetPending(u64),
+impl Shared {
+	pub fn close_reason(&self) -> QuicError {
+		self.cause
+			.get()
+			.cloned()
+			.unwrap_or_else(|| QuicError::ConnectionLost("QUIC driver stopped".into()))
+	}
 }
 
 struct ReceiveHalf {
-	tx: mpsc::Sender<InboundItem>,
-	phase: ReceivePhase,
+	tx: mpsc::Sender<Bytes>,
+	end: oneshot::Sender<ReceiveEnd>,
 	pending: VecDeque<Bytes>,
 	pending_len: usize,
 }
 
 impl ReceiveHalf {
-	fn observe_fin(&mut self) {
-		if matches!(self.phase, ReceivePhase::Open) {
-			self.phase = ReceivePhase::FinPending;
-		}
+	fn new(sid: u64, cmd_tx: CmdTx) -> (Self, QuicheRecv) {
+		let (tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
+		let (end, end_rx) = oneshot::channel();
+		let half = Self {
+			tx,
+			end,
+			pending: VecDeque::new(),
+			pending_len: 0,
+		};
+		(half, QuicheRecv::new(sid, cmd_tx, rx, end_rx))
 	}
 
-	fn deliver_end(&self) -> bool {
-		match self.phase {
-			ReceivePhase::Open => false,
-			ReceivePhase::FinPending => true,
-			ReceivePhase::ResetPending(code) => !matches!(self.tx.try_send(Err(code)), Err(TrySendError::Full(_))),
-		}
+	fn finish(self, result: crate::Result<()>) {
+		// Publish the end before dropping tx, which wakes the reader.
+		let _ = self.end.send(ReceiveEnd {
+			tail: self.pending,
+			result,
+		});
 	}
 }
 
@@ -244,14 +255,9 @@ struct StreamIo {
 }
 
 impl StreamIo {
-	fn new(inbound_tx: Option<mpsc::Sender<InboundItem>>, send: SendPhase) -> Self {
+	fn new(recv: Option<ReceiveHalf>, send: SendPhase) -> Self {
 		Self {
-			recv: inbound_tx.map(|tx| ReceiveHalf {
-				tx,
-				phase: ReceivePhase::Open,
-				pending: VecDeque::new(),
-				pending_len: 0,
-			}),
+			recv,
 			out_queue: VecDeque::new(),
 			out_queue_len: 0,
 			send,
@@ -306,7 +312,12 @@ impl<T> LocalStreams<T> {
 					self.pending.push_front(reply);
 					break;
 				}
-				Err(err) => return Err(err.into()),
+				Err(err) => {
+					// Keep the waiter alive until on_conn_close publishes the
+					// cause.
+					self.pending.push_front(reply);
+					return Err(err.into());
+				}
 			}
 		}
 		Ok(())
@@ -392,6 +403,7 @@ impl BridgeDriver {
 		let shared = Arc::new(Shared {
 			max_dgram: AtomicUsize::new(0),
 			closed: CancellationToken::new(),
+			cause: OnceLock::new(),
 			sent_bytes: AtomicU64::new(0),
 			recv_bytes: AtomicU64::new(0),
 			early_data_reason: AtomicU32::new(0),
@@ -439,6 +451,20 @@ impl BridgeDriver {
 		(sid & 1) != init
 	}
 
+	fn finish_connection(&mut self, cause: QuicError) {
+		let cause = self.shared.cause.get_or_init(|| cause);
+		self.cmd_rx.close();
+		self.local_bi.pending.clear();
+		self.local_uni.pending.clear();
+		self.waiters.clear();
+		for (_, stream) in self.streams.drain() {
+			if let Some(recv) = stream.recv {
+				recv.finish(Err(cause.clone()));
+			}
+		}
+		self.shared.closed.cancel();
+	}
+
 	/// Queue one inbound datagram for the handle.
 	///
 	/// The receive channel is bounded ([`MAX_IN_DATAGRAMS`]), so the datagram
@@ -472,14 +498,13 @@ impl BridgeDriver {
 
 	fn open_local_streams(&mut self, qconn: &mut QuicheConnection) -> QuicResult<()> {
 		self.local_bi.process(qconn, |sid, reply| {
-			let (in_tx, in_rx) = mpsc::channel(STREAM_CHAN_CAP);
+			let (inbound, recv) = ReceiveHalf::new(sid, self.cmd_tx_handles.clone());
 			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
 			let send = QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx);
-			let recv = QuicheRecv::new(sid, self.cmd_tx_handles.clone(), in_rx);
 			if reply.send((send, recv)).is_err() {
 				return false;
 			}
-			self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::Open));
+			self.streams.insert(sid, StreamIo::new(Some(inbound), SendPhase::Open));
 			self.waiters.push(WaitOut::new(sid, out_rx));
 			true
 		})?;
@@ -502,72 +527,53 @@ impl BridgeDriver {
 			return;
 		}
 		let uni = sid & 2 != 0;
-		let (in_tx, in_rx) = mpsc::channel(STREAM_CHAN_CAP);
+		let (inbound, recv) = ReceiveHalf::new(sid, self.cmd_tx_handles.clone());
 		if uni {
-			self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::Absent));
-			let recv = QuicheRecv::new(sid, self.cmd_tx_handles.clone(), in_rx);
+			self.streams.insert(sid, StreamIo::new(Some(inbound), SendPhase::Absent));
 			let _ = self.accept_uni_tx.send(recv);
 		} else {
 			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-			self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::Open));
+			self.streams.insert(sid, StreamIo::new(Some(inbound), SendPhase::Open));
 			self.waiters.push(WaitOut::new(sid, out_rx));
 			let send = QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx);
-			let recv = QuicheRecv::new(sid, self.cmd_tx_handles.clone(), in_rx);
 			let _ = self.accept_bi_tx.send((send, recv));
 		}
 	}
 
 	fn read_stream(&mut self, qconn: &mut QuicheConnection, sid: u64) {
-		loop {
-			let over_cap = self
-				.streams
-				.get(&sid)
-				.map(|st| st.recv.as_ref().is_some_and(|recv| recv.pending_len >= MAX_PENDING_IN))
-				.unwrap_or(true);
-			if over_cap {
-				break;
-			}
+		let Some(st) = self.streams.get_mut(&sid) else { return };
+		let Some(mut recv) = st.recv.take() else { return };
+		while recv.pending_len < MAX_PENDING_IN {
 			match qconn.stream_recv(sid, &mut self.buffer) {
 				Ok((n, fin)) => {
-					if let Some(recv) = self.streams.get_mut(&sid).and_then(|st| st.recv.as_mut()) {
-						if n > 0 {
-							recv.pending.push_back(Bytes::copy_from_slice(&self.buffer[..n]));
-							recv.pending_len += n;
-						}
-						if fin {
-							recv.observe_fin();
-						}
+					if n > 0 {
+						recv.pending.push_back(Bytes::copy_from_slice(&self.buffer[..n]));
+						recv.pending_len += n;
 					}
 					if fin {
-						break;
+						recv.finish(Ok(()));
+						self.maybe_cleanup(sid);
+						return;
 					}
 				}
 				Err(quiche::Error::Done) => break,
-				Err(quiche::Error::StreamReset(code)) => {
-					// The peer aborted the stream. Record the code so the
-					// handle sees an error after any already-buffered
-					// bytes drain, rather than a clean EOF that would make
-					// a truncated stream look complete.
-					trace!(stream = sid, code, "stream reset by peer");
-					if let Some(recv) = self.streams.get_mut(&sid).and_then(|st| st.recv.as_mut()) {
-						recv.phase = ReceivePhase::ResetPending(code);
-					}
-					break;
-				}
 				Err(e) => {
 					trace!(stream = sid, "stream_recv error: {e}");
-					if let Some(recv) = self.streams.get_mut(&sid).and_then(|st| st.recv.as_mut()) {
-						recv.observe_fin();
-					}
-					break;
+					let cause = match e {
+						quiche::Error::StreamReset(code) => QuicError::Reset(code),
+						other => other.into(),
+					};
+					recv.finish(Err(cause));
+					self.maybe_cleanup(sid);
+					return;
 				}
 			}
 		}
+		st.recv = Some(recv);
 		self.flush_inbound(sid);
 	}
 
-	/// Move buffered inbound bytes into the handle's recv channel; drop the
-	/// sender on EOF.
+	/// Move buffered inbound bytes into the handle's recv channel.
 	fn flush_inbound(&mut self, sid: u64) {
 		if let Some(st) = self.streams.get_mut(&sid)
 			&& let Some(recv) = &mut st.recv
@@ -576,7 +582,7 @@ impl BridgeDriver {
 				match recv.tx.try_reserve() {
 					Ok(slot) => {
 						recv.pending_len -= chunk.len();
-						slot.send(Ok(chunk));
+						slot.send(chunk);
 					}
 					Err(TrySendError::Full(())) => {
 						recv.pending.push_front(chunk);
@@ -588,9 +594,6 @@ impl BridgeDriver {
 						break;
 					}
 				}
-			}
-			if recv.pending.is_empty() && recv.deliver_end() {
-				st.recv = None;
 			}
 		}
 		self.maybe_cleanup(sid);
@@ -682,13 +685,7 @@ impl BridgeDriver {
 				// process_reads only runs on packet arrival. The last packet
 				// may already be in quiche when the reader relieves
 				// backpressure.
-				if self
-					.streams
-					.get(&sid)
-					.and_then(|st| st.recv.as_ref())
-					.is_some_and(|recv| matches!(recv.phase, ReceivePhase::Open))
-					&& qconn.stream_readable(sid)
-				{
+				if self.streams.get(&sid).and_then(|st| st.recv.as_ref()).is_some() && qconn.stream_readable(sid) {
 					self.read_stream(qconn, sid);
 				}
 			}
@@ -702,6 +699,39 @@ impl BridgeDriver {
 			DriverCommand::StreamShutdown { sid, direction, code } => self.pending_shutdowns.push_back((sid, direction, code)),
 			DriverCommand::Close { code, reason } => self.pending_close = Some((code, reason)),
 		}
+	}
+}
+
+impl Drop for BridgeDriver {
+	fn drop(&mut self) {
+		// A cancelled worker may never enter on_conn_close.
+		if !self.shared.closed.is_cancelled() {
+			self.finish_connection(QuicError::ConnectionLost("QUIC driver stopped".into()));
+		}
+	}
+}
+
+fn close_reason(qconn: &QuicheConnection, result: &QuicResult<()>) -> QuicError {
+	if qconn.is_timed_out() {
+		return QuicError::TimedOut;
+	}
+	if let Some(error) = qconn.peer_error() {
+		return if error.is_app {
+			QuicError::ApplicationClosed { code: error.error_code }
+		} else {
+			QuicError::ConnectionLost(format!("peer transport error {}", error.error_code))
+		};
+	}
+	if let Some(error) = qconn.local_error() {
+		return if error.is_app {
+			QuicError::LocallyClosed
+		} else {
+			QuicError::ConnectionLost(format!("local transport error {}", error.error_code))
+		};
+	}
+	match result {
+		Err(err) => QuicError::ConnectionLost(err.to_string()),
+		Ok(()) => QuicError::ConnectionLost("QUIC connection ended".into()),
 	}
 }
 
@@ -888,6 +918,9 @@ impl ApplicationOverQuic for BridgeDriver {
 		if let Some((code, reason)) = self.pending_close.take() {
 			let _ = qconn.close(true, code as u64, &reason);
 		}
+		if qconn.is_closed() || qconn.is_draining() || qconn.local_error().is_some() {
+			return Ok(());
+		}
 
 		while let Some((out_len, label, context, reply)) = self.pending_exports.pop_front() {
 			let res = export_keying_material(qconn, out_len, &label, &context);
@@ -974,7 +1007,7 @@ impl ApplicationOverQuic for BridgeDriver {
 		let stats = qconn.stats();
 		self.shared.sent_bytes.store(stats.sent_bytes, Ordering::Relaxed);
 		self.shared.recv_bytes.store(stats.recv_bytes, Ordering::Relaxed);
-		self.shared.closed.cancel();
+		self.finish_connection(close_reason(qconn, result));
 	}
 }
 
@@ -997,12 +1030,7 @@ mod tests {
 		assert!(!streams.pending.front().unwrap().is_closed());
 	}
 
-	#[tokio::test]
-	async fn draining_buffered_data_resumes_quiche_without_another_packet() {
-		use std::time::Duration;
-
-		use tokio::io::AsyncReadExt;
-
+	fn connected_pipe() -> quiche::test_utils::Pipe<tokio_quiche::buf_factory::BufFactory> {
 		let dir = tempfile::tempdir().unwrap();
 		let cert = rcgen::generate_simple_self_signed(vec!["quic.tech".into()]).unwrap();
 		let cert_path = dir.path().join("cert.pem");
@@ -1019,13 +1047,22 @@ mod tests {
 		config.set_initial_max_streams_uni(1);
 		let mut pipe = quiche::test_utils::Pipe::with_config_and_buf(&mut config).unwrap();
 		pipe.handshake().unwrap();
+		pipe
+	}
+
+	#[tokio::test]
+	async fn draining_buffered_data_resumes_quiche_without_another_packet() {
+		use std::time::Duration;
+
+		use tokio::io::AsyncReadExt;
+
+		let mut pipe = connected_pipe();
 		pipe.client.stream_send(2, b"tail", true).unwrap();
 		pipe.advance().unwrap();
 
 		let (mut driver, _ready) = BridgeDriver::new(true, quiche::test_utils::Pipe::client_addr(), Span::none());
-		let (tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
-		let mut reader = QuicheRecv::new(2, driver.cmd_tx_handles.clone(), rx);
-		let mut stream = StreamIo::new(Some(tx), SendPhase::Absent);
+		let (inbound, mut reader) = ReceiveHalf::new(2, driver.cmd_tx_handles.clone());
+		let mut stream = StreamIo::new(Some(inbound), SendPhase::Absent);
 		let recv = stream.recv.as_mut().unwrap();
 		recv.pending.push_back(Bytes::from(vec![0; MAX_PENDING_IN]));
 		recv.pending_len = MAX_PENDING_IN;
@@ -1059,25 +1096,84 @@ mod tests {
 		assert_eq!(rx.try_recv().unwrap().as_ref(), b"next");
 	}
 
-	#[test]
-	fn reset_waits_for_buffered_bytes_and_channel_capacity() {
-		let (mut driver, _ready) = BridgeDriver::new(false, ([127, 0, 0, 1], 9).into(), Span::none());
-		let (tx, mut rx) = mpsc::channel(1);
-		let mut stream = StreamIo::new(Some(tx), SendPhase::Absent);
-		let recv = stream.recv.as_mut().unwrap();
-		recv.phase = ReceivePhase::ResetPending(17);
-		recv.observe_fin(); // A later EOF cannot erase the reset.
-		recv.pending.push_back(Bytes::from_static(b"abc"));
-		recv.pending_len = 3;
-		driver.streams.insert(2, stream);
+	#[tokio::test]
+	async fn cancelled_driver_fails_unfinished_reads_and_wakes_closed() {
+		use tokio::io::AsyncReadExt;
 
-		driver.flush_inbound(2);
-		assert!(driver.streams.contains_key(&2));
-		assert_eq!(rx.try_recv().unwrap(), Ok(Bytes::from_static(b"abc")));
-		driver.flush_inbound(2);
-		assert_eq!(rx.try_recv().unwrap(), Err(17));
-		assert!(!driver.streams.contains_key(&2));
-		assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+		use crate::QuicConnection;
+
+		let (mut driver, _ready) = BridgeDriver::new(true, quiche::test_utils::Pipe::client_addr(), Span::none());
+		let HandshakeState::Negotiating { handle, .. } = &driver.handshake else {
+			unreachable!()
+		};
+		let handle = handle.clone();
+		driver.ensure_incoming(2);
+		let mut reader = handle.accept_uni().await.unwrap();
+		drop(driver);
+		tokio::time::timeout(std::time::Duration::from_secs(1), handle.closed())
+			.await
+			.unwrap();
+		assert!(matches!(handle.accept_uni().await, Err(QuicError::ConnectionLost(_))));
+		assert!(reader.read(&mut [0]).await.is_err());
+	}
+
+	#[tokio::test]
+	async fn terminal_events_survive_a_full_channel_and_connection_close() {
+		use tokio::io::AsyncReadExt;
+
+		enum Event {
+			Fin,
+			Reset,
+			Close,
+			InvalidStream,
+		}
+		use Event::*;
+		for event in [Fin, Reset, Close, InvalidStream] {
+			let mut pipe = connected_pipe();
+			let (mut driver, _ready) = BridgeDriver::new(true, quiche::test_utils::Pipe::client_addr(), Span::none());
+			let (mut recv, mut reader) = ReceiveHalf::new(2, driver.cmd_tx_handles.clone());
+			for _ in 0..STREAM_CHAN_CAP {
+				recv.tx.try_send(Bytes::from_static(b"x")).unwrap();
+			}
+			recv.pending.push_back(Bytes::from_static(b"abc"));
+			recv.pending_len = 3;
+			driver.streams.insert(2, StreamIo::new(Some(recv), SendPhase::Absent));
+
+			match event {
+				Fin => {
+					pipe.client.stream_send(2, b"", true).unwrap();
+					pipe.advance().unwrap();
+				}
+				Reset => {
+					pipe.client.stream_send(2, b"discarded", false).unwrap();
+					pipe.client.stream_shutdown(2, Shutdown::Write, 17).unwrap();
+					pipe.advance().unwrap();
+				}
+				Close | InvalidStream => {}
+			}
+			if !matches!(event, Close) {
+				driver.read_stream(&mut pipe.server, 2);
+			}
+			driver.finish_connection(QuicError::ApplicationClosed { code: 42 });
+			assert!(driver.cmd_tx_handles.is_closed());
+			let mut payload = Vec::new();
+			let result = reader.read_to_end(&mut payload).await;
+			assert_eq!(payload, [vec![b'x'; STREAM_CHAN_CAP], b"abc".to_vec()].concat());
+			if matches!(event, Fin) {
+				assert_eq!(result.unwrap(), payload.len());
+				assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+				continue;
+			}
+			let error = result.unwrap_err();
+			let cause = error.get_ref().unwrap().downcast_ref::<QuicError>().unwrap();
+			match event {
+				Reset => assert!(matches!(cause, QuicError::Reset(17)), "{cause:?}"),
+				Close => assert!(matches!(cause, QuicError::ApplicationClosed { code: 42 })),
+				InvalidStream => assert!(matches!(cause, QuicError::Other(_)), "{cause:?}"),
+				Fin => unreachable!(),
+			}
+			assert!(reader.read(&mut [0]).await.is_err());
+		}
 	}
 
 	#[test]

@@ -20,14 +20,14 @@ use std::{
 use bytes::Bytes;
 use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadBuf},
-	sync::mpsc,
+	sync::{mpsc, oneshot},
 };
 use tokio_quiche::quiche::Shutdown;
 use tokio_util::sync::PollSender;
 
 use crate::{
 	error::QuicError,
-	quiche::driver::{CmdTx, DriverCommand, InboundItem},
+	quiche::driver::{CmdTx, DriverCommand, ReceiveEnd},
 	traits::{QuicRecvStream, QuicSendStream},
 };
 
@@ -111,63 +111,74 @@ impl QuicSendStream for QuicheSend {
 	}
 }
 
+enum ReceivePhase {
+	Open(oneshot::Receiver<ReceiveEnd>),
+	End(ReceiveEnd),
+}
+
 /// Recv half of a quiche stream.
 pub struct QuicheRecv {
 	sid: u64,
 	cmd_tx: CmdTx,
-	/// Peer → application payload, fed by the worker. An `Err(code)` item is
-	/// the peer's RESET_STREAM (surfaced as an I/O error); `None` from the
-	/// channel (sender dropped) signals the peer's FIN → clean EOF.
-	rx: mpsc::Receiver<InboundItem>,
+	rx: mpsc::Receiver<Bytes>,
 	leftover: Bytes,
+	phase: ReceivePhase,
 }
 
 impl QuicheRecv {
-	pub(crate) fn new(sid: u64, cmd_tx: CmdTx, rx: mpsc::Receiver<InboundItem>) -> Self {
+	pub(crate) fn new(sid: u64, cmd_tx: CmdTx, rx: mpsc::Receiver<Bytes>, end: oneshot::Receiver<ReceiveEnd>) -> Self {
 		Self {
 			sid,
 			cmd_tx,
 			rx,
 			leftover: Bytes::new(),
+			phase: ReceivePhase::Open(end),
 		}
 	}
 }
 
 impl AsyncRead for QuicheRecv {
-	fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-		if self.leftover.is_empty() {
-			// If the channel was full, the driver may be holding overflow in
-			// its `pending_in` (and possibly a queued FIN). Draining it here
-			// frees a slot, so nudge the driver to re-flush — otherwise that
-			// data could stall until some other event happened to wake the
-			// worker (e.g. a pure-upload stream with no reverse traffic).
-			let was_full = self.rx.capacity() == 0;
-			match self.rx.poll_recv(cx) {
-				Poll::Ready(Some(Ok(b))) => {
-					self.leftover = b;
-					// The driver can hit its byte cap before filling the
-					// channel. Also wake it after draining the last queued
-					// chunk.
-					if was_full || self.rx.is_empty() {
-						let _ = self.cmd_tx.send(DriverCommand::FlushInbound(self.sid));
+	fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+		let this = self.get_mut();
+		if this.leftover.is_empty() {
+			if let ReceivePhase::Open(end) = &mut this.phase {
+				let was_full = this.rx.capacity() == 0;
+				match std::task::ready!(this.rx.poll_recv(cx)) {
+					Some(chunk) => {
+						this.leftover = chunk;
+						// A full channel or the driver's byte cap may have
+						// stalled reads even when no further packet will
+						// arrive.
+						if was_full || this.rx.is_empty() {
+							let _ = this.cmd_tx.send(DriverCommand::FlushInbound(this.sid));
+						}
+					}
+					None => {
+						// The driver publishes the tail and outcome before it
+						// drops the sender. A missing outcome is never a FIN.
+						this.phase = ReceivePhase::End(end.try_recv().unwrap_or_else(|_| ReceiveEnd {
+							tail: Default::default(),
+							result: Err(QuicError::ConnectionLost("QUIC driver stopped".into())),
+						}));
 					}
 				}
-				// Peer reset the stream → surface an error, not a
-				// truncated-but-clean EOF, so callers can tell a complete
-				// stream from an aborted one.
-				Poll::Ready(Some(Err(code))) => {
-					return Poll::Ready(Err(io::Error::new(
-						io::ErrorKind::ConnectionReset,
-						format!("quic stream reset by peer (code {code})"),
-					)));
-				}
-				// Sender dropped → peer finished sending → clean EOF.
-				Poll::Ready(None) => return Poll::Ready(Ok(())),
-				Poll::Pending => return Poll::Pending,
+			}
+			if let ReceivePhase::End(end) = &mut this.phase {
+				let Some(chunk) = end.tail.pop_front() else {
+					return Poll::Ready(end.result.clone().map_err(|err| {
+						let kind = match err {
+							QuicError::Reset(_) => io::ErrorKind::ConnectionReset,
+							QuicError::TimedOut => io::ErrorKind::TimedOut,
+							_ => io::ErrorKind::ConnectionAborted,
+						};
+						io::Error::new(kind, err)
+					}));
+				};
+				this.leftover = chunk;
 			}
 		}
-		let n = self.leftover.len().min(buf.remaining());
-		let chunk = self.leftover.split_to(n);
+		let n = this.leftover.len().min(buf.remaining());
+		let chunk = this.leftover.split_to(n);
 		buf.put_slice(&chunk);
 		Poll::Ready(Ok(()))
 	}

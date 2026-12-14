@@ -11,7 +11,7 @@ use thiserror::Error;
 pub type Result<T> = std::result::Result<T, QuicError>;
 
 /// A backend-agnostic QUIC error.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum QuicError {
 	/// The peer closed the connection with an application error code.
 	#[error("connection closed by peer (application code {code})")]
