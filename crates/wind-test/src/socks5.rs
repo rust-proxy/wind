@@ -406,7 +406,10 @@ struct TestConfig {
 async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> eyre::Result<()> {
 	use std::collections::HashMap;
 
-	use wind_core::{Dispatcher, FlowContext, Outbound, RouteAction, Router, inbound::AbstractInbound, tcp::AbstractTcpStream};
+	use wind_core::{
+		Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, Router, inbound::AbstractInbound,
+		tcp::AbstractTcpStream,
+	};
 
 	let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
 	let cert_der = cert.cert.der().to_vec();
@@ -437,9 +440,8 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 	struct TestRouter;
 
 	impl Router for TestRouter {
-		#[allow(clippy::manual_async_fn)]
-		fn route(&self, _ctx: &FlowContext) -> impl std::future::Future<Output = eyre::Result<RouteAction<'_>>> + Send {
-			async { Ok(RouteAction::Forward("default".into())) }
+		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+			Ok(RouteDecision::forward("default"))
 		}
 	}
 

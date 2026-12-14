@@ -590,7 +590,7 @@ async fn handle_connection<C: InboundCallback + Clone>(
 
 #[cfg(test)]
 mod tests {
-	use wind_core::{RouteAction, Router, flow::FlowContext};
+	use wind_core::{RouteDecision, RouteRequest, Router, flow::FlowContext};
 
 	use super::*;
 
@@ -604,8 +604,8 @@ mod tests {
 	}
 
 	impl Router for TestRouter {
-		async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
-			Ok(RouteAction::Forward("default".into()))
+		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+			Ok(RouteDecision::forward("default"))
 		}
 	}
 

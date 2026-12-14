@@ -138,12 +138,12 @@ fn apply_socks_keepalive(s: &tokio::net::TcpStream, ka: &TcpKeepalive) -> std::i
 
 #[cfg(test)]
 mod tests {
-	use std::{future::Future, net::SocketAddr, sync::Arc};
+	use std::{net::SocketAddr, sync::Arc};
 
 	use bytes::Bytes;
 	use tokio::sync::mpsc;
 	use wind_core::{
-		Dispatcher, FlowContext, InboundCallback, RouteAction, Router,
+		Dispatcher, FlowContext, InboundCallback, RouteDecision, RouteRequest, Router,
 		hooks::Protocol,
 		rule::{InboundType, NetworkType},
 		types::TargetAddr,
@@ -156,9 +156,8 @@ mod tests {
 	struct ForwardSocks5;
 
 	impl Router for ForwardSocks5 {
-		#[allow(clippy::manual_async_fn)]
-		fn route(&self, _ctx: &FlowContext) -> impl Future<Output = eyre::Result<RouteAction<'_>>> + Send {
-			async { Ok(RouteAction::Forward("socks5".into())) }
+		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+			Ok(RouteDecision::forward("socks5"))
 		}
 	}
 

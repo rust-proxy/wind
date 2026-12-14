@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, ConnInfo, ConnectDecision, Dispatcher, FlowContext, Outbound, RouteAction, Router, UserId,
+	AbstractInbound, ConnInfo, ConnectDecision, Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, Router, UserId,
 	hooks::{ConnectionHooks, InboundHooks},
 	tcp::AbstractTcpStream,
 	udp::UdpStream,
@@ -85,9 +85,8 @@ impl ConnectionHooks for RecordingHooks {
 struct ForwardRouter;
 
 impl Router for ForwardRouter {
-	#[allow(clippy::manual_async_fn)]
-	fn route(&self, _ctx: &FlowContext) -> impl std::future::Future<Output = eyre::Result<RouteAction<'_>>> + Send {
-		async { Ok(RouteAction::Forward("default".into())) }
+	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		Ok(RouteDecision::forward("default"))
 	}
 }
 

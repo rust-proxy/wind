@@ -18,16 +18,17 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use wind_base::tunnel::TunnelTcpInbound;
 use wind_core::{
-	AbstractInbound, Dispatcher, FlowContext, Outbound, Protocol as WindProtocol, RouteAction, Router, rule::NetworkType,
-	tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
+	AbstractInbound, Dispatcher, FlowContext, Outbound, Protocol as WindProtocol, RouteDecision, RouteRequest, Router,
+	rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
 };
 
 struct InspectRouter(mpsc::UnboundedSender<FlowContext>);
 
 impl Router for InspectRouter {
-	async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
+	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		let ctx = request.context();
 		self.0.send(ctx.clone())?;
-		Ok(RouteAction::Forward("default".into()))
+		Ok(RouteDecision::forward("default"))
 	}
 }
 

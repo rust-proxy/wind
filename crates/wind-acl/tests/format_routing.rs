@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use wind_acl::AclEngine;
-use wind_core::{FlowContext, RouteAction, Router, hooks::Protocol, types::TargetAddr};
+use wind_core::{FlowContext, RouteAction, RouteRequest, Router, hooks::Protocol, types::TargetAddr};
 use wind_geodata::{GeoData, RuleSetFormat as Format};
 use wind_rule::NetworkType;
 
@@ -65,7 +65,10 @@ async fn indexed_ports_preserve_shared_exits_negation_and_direction() {
 				let expected =
 					matches!(dst, 1..=9 | 65535) || ((20..=70).contains(&dst) && dst % 10 == 0 && !matches!(src, Some(1 | 13)));
 				assert_eq!(
-					matches!(engine.route(&flow).await.unwrap(), RouteAction::Reject(_)),
+					matches!(
+						engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+						RouteAction::Reject(_)
+					),
 					expected,
 					"{src:?} {dst}"
 				);
@@ -87,20 +90,38 @@ async fn nested_conditions_bind_source_network_ports_and_inversion() {
 		let direct = RouteAction::Forward("direct".into());
 		for port in [80, 443, 8000, 9000] {
 			assert!(matches!(
-				engine.route(&request("sub.test", port)).await.unwrap(),
+				engine
+					.route(RouteRequest::Flow(&request("sub.test", port)))
+					.await
+					.unwrap()
+					.action,
 				RouteAction::Reject(_)
 			));
 		}
-		assert_eq!(engine.route(&request("allowed.test", 443)).await.unwrap(), direct);
-		assert_eq!(engine.route(&request("sub.test", 7000)).await.unwrap(), direct);
+		assert_eq!(
+			engine
+				.route(RouteRequest::Flow(&request("allowed.test", 443)))
+				.await
+				.unwrap()
+				.action,
+			direct
+		);
+		assert_eq!(
+			engine
+				.route(RouteRequest::Flow(&request("sub.test", 7000)))
+				.await
+				.unwrap()
+				.action,
+			direct
+		);
 		let mut ctx = request("sub.test", 443);
 		ctx.network = NetworkType::Udp;
-		assert_eq!(engine.route(&ctx).await.unwrap(), direct);
+		assert_eq!(engine.route(RouteRequest::Flow(&ctx)).await.unwrap().action, direct);
 		ctx.network = NetworkType::Tcp;
 		ctx.source = Some("203.0.113.1:10000".parse().unwrap());
-		assert_eq!(engine.route(&ctx).await.unwrap(), direct);
+		assert_eq!(engine.route(RouteRequest::Flow(&ctx)).await.unwrap().action, direct);
 		ctx.source = Some("192.0.2.12:9999".parse().unwrap());
-		assert_eq!(engine.route(&ctx).await.unwrap(), direct);
+		assert_eq!(engine.route(RouteRequest::Flow(&ctx)).await.unwrap().action, direct);
 	}
 }
 
@@ -115,13 +136,25 @@ async fn mixed_imports_keep_dns_phase_and_reject_ambiguous_names() {
 	};
 	let engine = builder().clash_rules(["RULE-SET,web,REJECT"]).unwrap().build().unwrap();
 	assert!(matches!(
-		engine.route(&request("first.example", 443)).await.unwrap(),
+		engine
+			.route(RouteRequest::Flow(&request("first.example", 443)))
+			.await
+			.unwrap()
+			.action,
 		RouteAction::Reject(_)
 	));
-	assert!(engine.route(&request("other.example", 443)).await.is_err());
+	assert!(
+		engine
+			.route(RouteRequest::Flow(&request("other.example", 443)))
+			.await
+			.is_err()
+	);
 	let mut ctx = request("other.example", 443);
 	ctx.target = TargetAddr::IPv4("192.0.2.2".parse().unwrap(), 443);
-	assert!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Reject(_)));
+	assert!(matches!(
+		engine.route(RouteRequest::Flow(&ctx)).await.unwrap().action,
+		RouteAction::Reject(_)
+	));
 	assert!(
 		builder()
 			.rule_set_bytes("WEB", Format::SingBoxJson, raw)
@@ -153,7 +186,10 @@ async fn classical_rules_match_without_an_embedded_action() {
 	for engine in engines("deny", format, bytes) {
 		for (name, port, yes) in [("x.test", 8080, true), ("x.example.org", 80, true), ("x.test", 80, false)] {
 			assert_eq!(
-				matches!(engine.route(&request(name, port)).await.unwrap(), RouteAction::Reject(_)),
+				matches!(
+					engine.route(RouteRequest::Flow(&request(name, port))).await.unwrap().action,
+					RouteAction::Reject(_)
+				),
 				yes
 			);
 		}
@@ -166,9 +202,15 @@ async fn classical_no_resolve_uses_only_known_addresses() {
 	let format = Format::ClashText(wind_geodata::ClashBehavior::Classical);
 	for engine in engines("lan", format, b"IP-CIDR,192.0.2.0/24,no-resolve") {
 		let mut flow = request("example.org", 443);
-		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Forward(_)));
+		assert!(matches!(
+			engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			RouteAction::Forward(_)
+		));
 		flow.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
-		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Reject(_)));
+		assert!(matches!(
+			engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			RouteAction::Reject(_)
+		));
 	}
 	for bad in ["DST-PORT,80,forward", "NOT,((RULE-SET,missing))", "AND,()"] {
 		let result = AclEngine::builder("direct")
@@ -188,11 +230,21 @@ async fn binary_logical_predicate_preserves_and_not() {
 	compressed.write_all(&bytes).unwrap();
 	for engine in engines("deny", Format::Srs, &compressed.finish().unwrap()) {
 		let mut ctx = request("example.org", 443);
-		assert!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Reject(_)));
-		ctx.network = NetworkType::Udp;
-		assert!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Forward(_)));
 		assert!(matches!(
-			engine.route(&request("example.org", 80)).await.unwrap(),
+			engine.route(RouteRequest::Flow(&ctx)).await.unwrap().action,
+			RouteAction::Reject(_)
+		));
+		ctx.network = NetworkType::Udp;
+		assert!(matches!(
+			engine.route(RouteRequest::Flow(&ctx)).await.unwrap().action,
+			RouteAction::Forward(_)
+		));
+		assert!(matches!(
+			engine
+				.route(RouteRequest::Flow(&request("example.org", 80)))
+				.await
+				.unwrap()
+				.action,
 			RouteAction::Forward(_)
 		));
 	}
@@ -203,12 +255,18 @@ async fn binary_logical_predicate_preserves_and_not() {
 async fn program_preserves_dns_boundary_and_outer_negation() {
 	let raw = br#"{"version":2,"rules":[{"ip_cidr":"192.0.2.1","port":80}]}"#;
 	for engine in engines("web", Format::SingBoxJson, raw) {
-		assert!(engine.route(&request("a.test", 80)).await.is_err());
+		assert!(engine.route(RouteRequest::Flow(&request("a.test", 80))).await.is_err());
 		let mut flow = request("a.test", 80);
 		flow.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 80);
-		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Reject(_)));
+		assert!(matches!(
+			engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			RouteAction::Reject(_)
+		));
 		flow.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
-		assert!(matches!(engine.route(&flow).await.unwrap(), RouteAction::Forward(_)));
+		assert!(matches!(
+			engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			RouteAction::Forward(_)
+		));
 	}
 	let data = Arc::new(
 		GeoData::builder()
@@ -223,7 +281,7 @@ async fn program_preserves_dns_boundary_and_outer_negation() {
 		.build()
 		.unwrap();
 	assert!(matches!(
-		engine.route(&request("a.test", 80)).await.unwrap(),
+		engine.route(RouteRequest::Flow(&request("a.test", 80))).await.unwrap().action,
 		RouteAction::Reject(_)
 	));
 }
@@ -264,11 +322,19 @@ async fn classical_program_binds_referenced_blocks_and_propagates_damage() {
 	};
 	let engine = compile(GeoData::open(&path).unwrap()).unwrap();
 	assert!(matches!(
-		engine.route(&request("WWW.Example.ORG.", 443)).await.unwrap(),
+		engine
+			.route(RouteRequest::Flow(&request("WWW.Example.ORG.", 443)))
+			.await
+			.unwrap()
+			.action,
 		RouteAction::Forward(_)
 	));
 	assert!(matches!(
-		engine.route(&request("example.org", 443)).await.unwrap(),
+		engine
+			.route(RouteRequest::Flow(&request("example.org", 443)))
+			.await
+			.unwrap()
+			.action,
 		RouteAction::Reject(_)
 	));
 	drop(engine);

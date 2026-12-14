@@ -10,7 +10,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use geosite_rs::{Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain::Type, encode_geoip, encode_geosite};
 use wind_acl::{AclEngine, Ruleset, compile};
 use wind_core::{
-	FlowContext, RouteAction, Router,
+	FlowContext, RouteAction, RouteDecision, RouteRequest, Router,
 	hooks::Protocol,
 	rule::{MatchContext, NetworkType, Rule},
 	types::TargetAddr,
@@ -62,8 +62,8 @@ fn flow(target: TargetAddr) -> FlowContext {
 }
 
 // None of these rules requires DNS. Poll once without timing an executor.
-fn route<'a>(engine: &'a AclEngine, ctx: &FlowContext) -> RouteAction<'a> {
-	let Poll::Ready(action) = pin!(engine.route(ctx)).poll(&mut Context::from_waker(Waker::noop())) else {
+fn route<'a>(engine: &'a AclEngine, ctx: &FlowContext) -> RouteDecision<'a> {
+	let Poll::Ready(action) = pin!(engine.route(RouteRequest::Flow(ctx))).poll(&mut Context::from_waker(Waker::noop())) else {
 		panic!("routing without DNS should complete synchronously");
 	};
 	action.unwrap()
@@ -94,12 +94,6 @@ fn site_engine(count: usize, width: usize) -> AclEngine {
 
 fn geosite_chain(c: &mut Criterion) {
 	let engine = site_engine(16, 2);
-	let dispatch = |ctx: &FlowContext| {
-		let Poll::Ready(result) = pin!(engine.route_with_target(ctx)).poll(&mut Context::from_waker(Waker::noop())) else {
-			panic!("GeoSite-only dispatch should complete synchronously");
-		};
-		result.unwrap()
-	};
 	for (case, host, expected) in [
 		("first_hit", "www.site00.test", "out00"),
 		("first_hit_mixed_case", "WWW.Site00.Test", "out00"),
@@ -109,13 +103,11 @@ fn geosite_chain(c: &mut Criterion) {
 		("miss_mixed_case", "WWW.Site16.Test", "fallback"),
 	] {
 		let ctx = flow(TargetAddr::Domain(host.into(), 443));
-		assert!(matches!(route(&engine, &ctx), RouteAction::Forward(ref name) if name == expected));
-		assert!(matches!(dispatch(&ctx), (RouteAction::Forward(std::borrow::Cow::Borrowed(name)), None) if name == expected));
+		assert!(matches!(route(&engine, &ctx), RouteDecision {
+			action: RouteAction::Forward(std::borrow::Cow::Borrowed(name)), checked_target: None
+		} if name == expected));
 		c.bench_function(&format!("acl/route/geosite_16/{case}"), |b| {
 			b.iter(|| route(&engine, black_box(&ctx)))
-		});
-		c.bench_function(&format!("acl/dispatch/geosite_16/{case}"), |b| {
-			b.iter(|| dispatch(black_box(&ctx)))
 		});
 	}
 }
@@ -147,7 +139,7 @@ fn geoip_chain(c: &mut Criterion) {
 	let engine = ip_engine(16);
 	for (case, subnet, expected) in [("first_hit", 0, "out00"), ("last_hit", 15, "out15"), ("miss", 16, "fallback")] {
 		let ctx = flow(TargetAddr::IPv4([10, subnet, 0, 1].into(), 443));
-		assert!(matches!(route(&engine, &ctx), RouteAction::Forward(ref name) if name == expected));
+		assert!(matches!(route(&engine, &ctx).action, RouteAction::Forward(ref name) if name == expected));
 		c.bench_function(&format!("acl/route/geoip_16/{case}"), |b| {
 			b.iter(|| route(&engine, black_box(&ctx)))
 		});
@@ -166,7 +158,7 @@ fn chain_scaling(c: &mut Criterion) {
 				("ip", &ips, TargetAddr::IPv4([10, i as u8, (i >> 8) as u8, 1].into(), 443)),
 			] {
 				let ctx = flow(target);
-				assert!(matches!(route(engine, &ctx), RouteAction::Forward(ref name) if name == &expected));
+				assert!(matches!(route(engine, &ctx).action, RouteAction::Forward(ref name) if name == &expected));
 				c.bench_function(&format!("acl/scale/{kind}/{case}/{count}"), |b| {
 					b.iter(|| route(engine, black_box(&ctx)))
 				});

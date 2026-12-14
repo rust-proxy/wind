@@ -8,7 +8,9 @@ use std::{
 };
 
 use wind_acl::AclEngine;
-use wind_core::{FlowContext, RouteAction, Router, StackPrefer, SystemResolver, hooks::Protocol, types::TargetAddr};
+use wind_core::{
+	FlowContext, RouteAction, RouteRequest, Router, StackPrefer, SystemResolver, hooks::Protocol, types::TargetAddr,
+};
 use wind_rule::{NetworkType, RuleParseError};
 
 fn ipv4(addr: &str, port: u16) -> TargetAddr {
@@ -53,7 +55,11 @@ fn forwarded<'a>(action: &'a RouteAction<'_>) -> Option<&'a str> {
 #[tokio::test]
 async fn default_fallback_when_no_rule_matches() {
 	let engine = AclEngine::builder("direct").build().unwrap();
-	let action = engine.route(&fc(&ipv4("8.8.8.8", 443), true)).await.unwrap();
+	let action = engine
+		.route(RouteRequest::Flow(&fc(&ipv4("8.8.8.8", 443), true)))
+		.await
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&action), Some("direct"));
 }
 
@@ -65,10 +71,18 @@ async fn clash_domain_suffix_forwards() {
 		.build()
 		.unwrap();
 
-	let hit = engine.route(&fc(&domain("www.google.com", 443), true)).await.unwrap();
+	let hit = engine
+		.route(RouteRequest::Flow(&fc(&domain("www.google.com", 443), true)))
+		.await
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("proxy"));
 
-	let miss = engine.route(&fc(&domain("example.org", 443), true)).await.unwrap();
+	let miss = engine
+		.route(RouteRequest::Flow(&fc(&domain("example.org", 443), true)))
+		.await
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&miss), Some("direct"));
 }
 
@@ -80,7 +94,11 @@ async fn reject_keyword_rejects() {
 		.build()
 		.unwrap();
 
-	let action = engine.route(&fc(&ipv4("10.1.2.3", 80), true)).await.unwrap();
+	let action = engine
+		.route(RouteRequest::Flow(&fc(&ipv4("10.1.2.3", 80), true)))
+		.await
+		.unwrap()
+		.action;
 	assert!(matches!(action, RouteAction::Reject(_)), "private IP should be rejected");
 }
 
@@ -127,7 +145,11 @@ async fn drop_loopback_rejects_mapped_and_unspecified_local_targets() {
 		"::",
 		"::ffff:0.0.0.0",
 	] {
-		let action = engine.route(&fc(&ip(addr, 8080), true)).await.unwrap();
+		let action = engine
+			.route(RouteRequest::Flow(&fc(&ip(addr, 8080), true)))
+			.await
+			.unwrap()
+			.action;
 		assert!(
 			matches!(action, RouteAction::Reject(_)),
 			"{addr} addresses the local host and must be rejected by drop_loopback, got {action:?}"
@@ -137,7 +159,11 @@ async fn drop_loopback_rejects_mapped_and_unspecified_local_targets() {
 	// Public destinations — including a mapped one — must still route, so the
 	// guard rejects locality rather than IPv6 in general.
 	for addr in ["8.8.8.8", "::ffff:8.8.8.8", "2001:db8::1"] {
-		let action = engine.route(&fc(&ip(addr, 8080), true)).await.unwrap();
+		let action = engine
+			.route(RouteRequest::Flow(&fc(&ip(addr, 8080), true)))
+			.await
+			.unwrap()
+			.action;
 		assert_eq!(forwarded(&action), Some("direct"), "{addr} must still route");
 	}
 }
@@ -158,12 +184,20 @@ async fn drop_private_alone_leaves_loopback_to_drop_loopback() {
 		.unwrap();
 
 	// Private unicast space is rejected...
-	let private = engine.route(&fc(&ip("10.0.0.1", 8080), true)).await.unwrap();
+	let private = engine
+		.route(RouteRequest::Flow(&fc(&ip("10.0.0.1", 8080), true)))
+		.await
+		.unwrap()
+		.action;
 	assert!(matches!(private, RouteAction::Reject(_)), "10.0.0.1 must be rejected");
 
 	// ...while loopback is not: only the loopback guard covers it.
 	for addr in ["127.0.0.1", "::1"] {
-		let action = engine.route(&fc(&ip(addr, 8080), true)).await.unwrap();
+		let action = engine
+			.route(RouteRequest::Flow(&fc(&ip(addr, 8080), true)))
+			.await
+			.unwrap()
+			.action;
 		assert_eq!(
 			forwarded(&action),
 			Some("direct"),
@@ -199,7 +233,7 @@ async fn private_guard_classifies_native_and_mapped_range_boundaries() {
 				(TargetAddr::IPv6(addr.to_ipv6_mapped(), 80), net.contains(&addr)),
 				(TargetAddr::IPv6(Ipv6Addr::from_bits(u128::from(bits)), 80), false),
 			] {
-				let action = engine.route(&fc(&target, true)).await.unwrap();
+				let action = engine.route(RouteRequest::Flow(&fc(&target, true))).await.unwrap().action;
 				assert_eq!(matches!(action, RouteAction::Reject(_)), rejected, "{cidr}, {target}");
 			}
 		}
@@ -210,7 +244,11 @@ async fn private_guard_classifies_native_and_mapped_range_boundaries() {
 		let last = net.broadcast().to_bits();
 		for bits in [first - 1, first, last, last + 1] {
 			let addr = Ipv6Addr::from_bits(bits);
-			let action = engine.route(&fc(&TargetAddr::IPv6(addr, 80), true)).await.unwrap();
+			let action = engine
+				.route(RouteRequest::Flow(&fc(&TargetAddr::IPv6(addr, 80), true)))
+				.await
+				.unwrap()
+				.action;
 			assert_eq!(
 				matches!(action, RouteAction::Reject(_)),
 				net.contains(&addr),
@@ -229,7 +267,7 @@ async fn ipv6_target_routes() {
 		.unwrap();
 
 	let target = TargetAddr::IPv6("2001:db8::1".parse::<Ipv6Addr>().unwrap(), 443);
-	let action = engine.route(&fc(&target, true)).await.unwrap();
+	let action = engine.route(RouteRequest::Flow(&fc(&target, true))).await.unwrap().action;
 	assert_eq!(forwarded(&action), Some("proxy"));
 }
 
@@ -244,15 +282,27 @@ async fn apernet_acl_compiles_and_matches() {
 		.unwrap();
 
 	// Private destination → rejected by the first ACL rule.
-	let priv_action = engine.route(&fc(&ipv4("10.1.2.3", 1234), true)).await.unwrap();
+	let priv_action = engine
+		.route(RouteRequest::Flow(&fc(&ipv4("10.1.2.3", 1234), true)))
+		.await
+		.unwrap()
+		.action;
 	assert!(matches!(priv_action, RouteAction::Reject(_)));
 
 	// 1.1.1.1:443/tcp → proxy.
-	let proxy_action = engine.route(&fc(&ipv4("1.1.1.1", 443), true)).await.unwrap();
+	let proxy_action = engine
+		.route(RouteRequest::Flow(&fc(&ipv4("1.1.1.1", 443), true)))
+		.await
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&proxy_action), Some("proxy"));
 
 	// 1.1.1.1:443/udp → no ACL match (tcp-only), falls through to default.
-	let udp_action = engine.route(&fc(&ipv4("1.1.1.1", 443), false)).await.unwrap();
+	let udp_action = engine
+		.route(RouteRequest::Flow(&fc(&ipv4("1.1.1.1", 443), false)))
+		.await
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&udp_action), Some("direct"));
 }
 
@@ -268,7 +318,11 @@ async fn apernet_rules_precede_clash_rules() {
 		.build()
 		.unwrap();
 
-	let action = engine.route(&fc(&ipv4("1.1.1.1", 443), true)).await.unwrap();
+	let action = engine
+		.route(RouteRequest::Flow(&fc(&ipv4("1.1.1.1", 443), true)))
+		.await
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&action), Some("aclwin"));
 }
 
@@ -310,12 +364,17 @@ async fn non_empty_keyword_still_rejects_only_its_domains() {
 		.unwrap();
 
 	let blocked = engine
-		.route(&fc(&domain("tracker.ads.example.com", 443), true))
+		.route(RouteRequest::Flow(&fc(&domain("tracker.ads.example.com", 443), true)))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert!(matches!(blocked, RouteAction::Reject(_)), "keyword 'ads' should reject");
 
-	let allowed = engine.route(&fc(&domain("good.test", 443), true)).await.unwrap();
+	let allowed = engine
+		.route(RouteRequest::Flow(&fc(&domain("good.test", 443), true)))
+		.await
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&allowed), Some("direct"));
 }
 

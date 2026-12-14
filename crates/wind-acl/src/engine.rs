@@ -15,7 +15,7 @@ use std::{
 
 use tracing::Instrument as _;
 use wind_core::{
-	FlowContext, RouteAction, Router, is_private_ip,
+	FlowContext, RouteAction, RouteDecision, RouteRequest, Router, is_private_ip,
 	resolve::{Resolver, resolve_target},
 	types::TargetAddr,
 };
@@ -159,19 +159,22 @@ impl AclEngine {
 		Ok((Some(resolved.into()), None))
 	}
 
-	async fn do_route(&self, ctx: &FlowContext, domain: Option<&str>) -> eyre::Result<(RouteAction<'_>, Option<TargetAddr>)> {
+	async fn do_route(&self, ctx: &FlowContext, domain: Option<&str>) -> eyre::Result<RouteDecision<'_>> {
 		// Reject empty labels before resolution, including malformed names
 		// from a sniffer. A single terminal DNS root label is valid.
 		let invalid = |name: &str| wind_rule::policy_domain(name).split('.').any(str::is_empty);
 		if domain.is_some_and(invalid) || matches!(&ctx.target,TargetAddr::Domain(name,_) if invalid(name)) {
-			return Ok((RouteAction::Reject("invalid domain".into()), None));
+			return Ok(RouteDecision::reject("invalid domain"));
 		}
 
 		// Resolve and check once; rules still see the original domain, while
 		// the outbound receives only the exact address that passed the guards.
 		let (mut target, rejected) = self.guarded_target(ctx).await?;
 		if let Some(reason) = rejected {
-			return Ok((RouteAction::Reject(reason.into()), target));
+			return Ok(RouteDecision {
+				action: RouteAction::Reject(reason.into()),
+				checked_target: target,
+			});
 		}
 
 		// Keep one lazy key through both phases. Only GeoSite sees the folded
@@ -184,7 +187,10 @@ impl AclEngine {
 			.map(GeoSiteDomain::new);
 		if let Some(prefix) = &self.before_dns {
 			if let Some(action) = Self::classify(prefix, ctx, domain.as_ref(), target.as_ref().unwrap_or(&ctx.target)) {
-				return Ok((action, target));
+				return Ok(RouteDecision {
+					action,
+					checked_target: target,
+				});
 			}
 			if target.is_none() && matches!(ctx.target, TargetAddr::Domain(..)) {
 				let resolver = self
@@ -196,7 +202,10 @@ impl AclEngine {
 		}
 		let action = Self::classify(&self.ruleset, ctx, domain.as_ref(), target.as_ref().unwrap_or(&ctx.target))
 			.ok_or_else(|| eyre::eyre!("missing terminal ACL policy"))?;
-		Ok((action, target))
+		Ok(RouteDecision {
+			action,
+			checked_target: target,
+		})
 	}
 
 	fn classify<'a>(
@@ -219,21 +228,10 @@ impl AclEngine {
 }
 
 impl Router for AclEngine {
-	async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
-		Ok(self.route_with_target(ctx).await?.0)
-	}
-
-	async fn route_with_target(&self, ctx: &FlowContext) -> eyre::Result<(RouteAction<'_>, Option<TargetAddr>)> {
+	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		let ctx = request.context();
 		let span = tracing::debug_span!("acl_route", target = %ctx.target, proto = if ctx.is_tcp() { "tcp" } else { "udp" });
-		self.do_route(ctx, None).instrument(span).await
-	}
-
-	async fn route_with_sniffed_domain(
-		&self,
-		ctx: &FlowContext,
-		domain: &str,
-	) -> eyre::Result<(RouteAction<'_>, Option<TargetAddr>)> {
-		self.do_route(ctx, Some(domain)).await
+		self.do_route(ctx, request.match_domain()).instrument(span).await
 	}
 }
 

@@ -7,7 +7,7 @@
 //! # Design
 //!
 //! * [`Router`] – an **async** trait that inspects the destination and returns
-//!   a [`RouteAction`].  Implementations live in the application crate (e.g.
+//!   a [`RouteDecision`].  Implementations live in the application crate (e.g.
 //!   `tuic-server`) where ACL rules and outbound configs are known.
 //! * [`Outbound`] – an **object-safe** trait representing a concrete outbound
 //!   handler (direct, socks5, …).  Handlers are keyed by name string.
@@ -35,58 +35,84 @@ pub enum RouteAction<'a> {
 	Forward(Cow<'a, str>),
 }
 
-/// Determines which outbound handler should serve a connection.
-///
-/// Implementations are free to perform DNS resolution, consult ACL tables, or
-/// apply any other policy.
-pub trait Router: Send + Sync + 'static {
-	/// Classify a TCP or UDP connection from its full [`FlowContext`].
-	/// This returns only a verdict; use [`Self::route_with_target`] or
-	/// [`Dispatcher`] when forwarding to preserve resolved-address checks.
-	fn route(&self, ctx: &FlowContext) -> impl Future<Output = eyre::Result<RouteAction<'_>>> + Send;
+/// The policy input for one routing operation. A wrapper can pass this
+/// request on unchanged, including the reason for the lookup.
+#[derive(Clone, Copy, Debug)]
+pub enum RouteRequest<'a> {
+	/// Select the handler for TCP or the first packet of a UDP session.
+	Flow(&'a FlowContext),
+	/// Match domain rules against the inspected name while checking the
+	/// actual destination in the context.
+	Sniffed { context: &'a FlowContext, domain: &'a str },
+	/// Authorize a later packet without changing the session's handler.
+	UdpPacket(&'a FlowContext),
+}
 
-	/// Classify a flow. `None` keeps the original destination. `Some` replaces
-	/// it with the exact target that must be handed to the outbound.
-	///
-	/// Policies that validate resolved addresses must override this method to
-	/// pin the checked address, while evaluating rules against the original
-	/// context. The default preserves the original target.
-	/// Wrappers around another router must delegate this method as well as
-	/// [`Self::route`] to preserve that router's address checks.
-	fn route_with_target(
-		&self,
-		ctx: &FlowContext,
-	) -> impl Future<Output = eyre::Result<(RouteAction<'_>, Option<TargetAddr>)>> + Send {
-		async move { Ok((self.route(ctx).await?, None)) }
-	}
-
-	/// Classify TCP using a sniffed domain for domain rules. Guards and IP
-	/// rules still receive the actual destination. Routers without domain
-	/// rules inherit their normal forwarding and address-pinning behavior.
-	fn route_with_sniffed_domain(
-		&self,
-		ctx: &FlowContext,
-		_domain: &str,
-	) -> impl Future<Output = eyre::Result<(RouteAction<'_>, Option<TargetAddr>)>> + Send {
-		self.route_with_target(ctx)
-	}
-
-	/// Validate and prepare a later packet's target in an existing UDP session.
-	///
-	/// Evaluate the same destination policy as the first packet. Rejection
-	/// or lookup failure drops only this packet. A Forward verdict permits
-	/// delivery to its checked target through the already selected handler,
-	/// even if a new session would select another outbound. Overrides must
-	/// preserve both authorization and address pinning. As with
-	/// [`Self::route_with_target`], `None` preserves the packet destination.
-	fn prepare_udp_target(&self, ctx: &FlowContext) -> impl Future<Output = eyre::Result<Option<TargetAddr>>> + Send {
-		async move {
-			match self.route_with_target(ctx).await? {
-				(RouteAction::Forward(_), target) => Ok(target),
-				(RouteAction::Reject(reason), _) => eyre::bail!("{reason}"),
-			}
+impl<'a> RouteRequest<'a> {
+	pub fn context(self) -> &'a FlowContext {
+		match self {
+			Self::Flow(ctx) | Self::Sniffed { context: ctx, .. } | Self::UdpPacket(ctx) => ctx,
 		}
 	}
+
+	pub fn match_domain(self) -> Option<&'a str> {
+		match self {
+			Self::Sniffed { domain, .. } => Some(domain),
+			_ => None,
+		}
+	}
+}
+
+/// The verdict and any address checked by the policy travel together.
+/// Forward to the checked address when present to avoid a second lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteDecision<'a> {
+	pub action: RouteAction<'a>,
+	pub checked_target: Option<TargetAddr>,
+}
+
+impl<'a> RouteDecision<'a> {
+	pub fn forward(outbound: impl Into<Cow<'a, str>>) -> Self {
+		Self {
+			action: RouteAction::Forward(outbound.into()),
+			checked_target: None,
+		}
+	}
+
+	pub fn reject(reason: impl Into<Cow<'a, str>>) -> Self {
+		Self {
+			action: RouteAction::Reject(reason.into()),
+			checked_target: None,
+		}
+	}
+
+	/// For later UDP packets only the destination may change. Rejection
+	/// drops this packet and leaves the session open.
+	pub fn into_udp_target(self) -> eyre::Result<Option<TargetAddr>> {
+		match self.action {
+			RouteAction::Forward(_) => Ok(self.checked_target),
+			RouteAction::Reject(reason) => eyre::bail!("{reason}"),
+		}
+	}
+}
+
+/// Determine the handler and checked destination in one operation.
+/// Transparent wrappers should forward the whole request and decision.
+///
+/// ```
+/// use wind_core::{RouteDecision, RouteRequest, Router};
+///
+/// struct Logged<R>(R);
+///
+/// impl<R: Router> Router for Logged<R> {
+///     async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+///         tracing::debug!(target = %request.context().target, "routing");
+///         self.0.route(request).await
+///     }
+/// }
+/// ```
+pub trait Router: Send + Sync + 'static {
+	fn route(&self, request: RouteRequest<'_>) -> impl Future<Output = eyre::Result<RouteDecision<'_>>> + Send;
 }
 
 /// Routes inbound connections to named [`Outbound`] handlers.
@@ -159,10 +185,14 @@ impl<R: Router> Dispatcher<R> {
 		match &self.fixed_outbound {
 			Some(name) => Ok(RouteAction::Forward(name.as_str().into())),
 			None => {
-				let (decision, target) = match domain {
-					Some(domain) => self.router.route_with_sniffed_domain(ctx, domain).await?,
-					None => self.router.route_with_target(ctx).await?,
+				let input = match domain {
+					Some(domain) => RouteRequest::Sniffed { context: ctx, domain },
+					None => RouteRequest::Flow(ctx),
 				};
+				let RouteDecision {
+					action: decision,
+					checked_target: target,
+				} = self.router.route(input).await?;
 				if let Some(target) = target {
 					ctx.target = target;
 				}
@@ -330,12 +360,12 @@ impl<R: Router> Dispatcher<R> {
 						if !fixed {
 							std::mem::swap(&mut packet_ctx.target, &mut packet.target);
 							let result = tokio::select! {
-								result = router.prepare_udp_target(&packet_ctx) => result,
+								result = router.route(RouteRequest::UdpPacket(&packet_ctx)) => result,
 								_ = proxy_tx.closed() => break,
 								_ = token.cancelled() => break,
 							};
 							std::mem::swap(&mut packet_ctx.target, &mut packet.target);
-							match result {
+							match result.and_then(RouteDecision::into_udp_target) {
 								Ok(Some(target)) => packet.target = target,
 								Ok(None) => {}
 								Err(error) => {
@@ -383,9 +413,11 @@ mod tests {
 	}
 
 	impl Router for StubRouter {
-		fn route(&self, _ctx: &FlowContext) -> impl Future<Output = eyre::Result<RouteAction<'_>>> + Send {
-			let action = self.action.clone();
-			async move { Ok(action) }
+		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+			Ok(RouteDecision {
+				action: self.action.clone(),
+				checked_target: None,
+			})
 		}
 	}
 

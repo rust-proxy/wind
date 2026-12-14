@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use tokio::sync::mpsc;
-use wind_core::{Dispatcher, InboundCallback, RouteAction, Router, udp::UdpPacket};
+use wind_core::{Dispatcher, InboundCallback, RouteAction, RouteDecision, RouteRequest, Router, udp::UdpPacket};
 
 use super::*;
 
@@ -10,17 +10,15 @@ const BLOCKED: TargetAddr = TargetAddr::IPv4(std::net::Ipv4Addr::new(192, 0, 2, 
 struct TestRouter;
 
 impl Router for TestRouter {
-	async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
-		Ok(if ctx.target == BLOCKED {
-			RouteAction::Reject("blocked".into())
-		} else {
-			RouteAction::Forward("group".into())
+	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		let ctx = request.context();
+		if ctx.target == BLOCKED {
+			return Ok(RouteDecision::reject("blocked"));
+		}
+		Ok(RouteDecision {
+			action: RouteAction::Forward("group".into()),
+			checked_target: matches!(ctx.target, TargetAddr::Domain(..)).then_some(PINNED),
 		})
-	}
-
-	async fn route_with_target(&self, ctx: &FlowContext) -> eyre::Result<(RouteAction<'_>, Option<TargetAddr>)> {
-		let rewrite = matches!(ctx.target, TargetAddr::Domain(..)).then_some(PINNED);
-		Ok((self.route(ctx).await?, rewrite))
 	}
 }
 

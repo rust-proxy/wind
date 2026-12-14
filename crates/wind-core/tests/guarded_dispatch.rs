@@ -11,10 +11,11 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use support::LoggingRouter;
 use tokio::sync::{Notify, mpsc};
 use wind_acl::{AclEngine, GuardConfig};
 use wind_core::{
-	AppContext, Dispatcher, FlowContext, InboundCallback, Outbound, RouteAction, Router,
+	AppContext, Dispatcher, FlowContext, InboundCallback, Outbound, RouteAction, RouteDecision, RouteRequest, Router,
 	hooks::{Protocol, UserId},
 	resolve::{Resolver, resolve_target_with_preference},
 	rule::{InboundType, NetworkType},
@@ -23,6 +24,8 @@ use wind_core::{
 	udp::{UdpPacket, UdpStream},
 	utils::StackPrefer,
 };
+
+mod support;
 
 fn flow(target: TargetAddr, network: NetworkType) -> FlowContext {
 	FlowContext {
@@ -44,6 +47,7 @@ fn target(addr: &str, port: u16) -> TargetAddr {
 /// A second lookup or an outbound IP-family override selects a local address.
 struct ChangingResolver {
 	first: IpAddr,
+	resolve_calls: AtomicUsize,
 	rebind_calls: AtomicUsize,
 	all_calls: AtomicUsize,
 }
@@ -52,6 +56,7 @@ impl ChangingResolver {
 	fn new(first: &str) -> Self {
 		Self {
 			first: first.parse().unwrap(),
+			resolve_calls: AtomicUsize::new(0),
 			rebind_calls: AtomicUsize::new(0),
 			all_calls: AtomicUsize::new(0),
 		}
@@ -61,6 +66,7 @@ impl ChangingResolver {
 impl Resolver for ChangingResolver {
 	fn resolve<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>> {
 		Box::pin(async move {
+			self.resolve_calls.fetch_add(1, Ordering::SeqCst);
 			match host {
 				"rebind.example" => Ok(if self.rebind_calls.fetch_add(1, Ordering::SeqCst) == 0 {
 					self.first
@@ -93,6 +99,31 @@ fn engine(resolver: Arc<ChangingResolver>, enabled: bool) -> AclEngine {
 		.resolver(resolver)
 		.build()
 		.unwrap()
+}
+
+#[tokio::test]
+async fn logging_preserves_acl_decisions() -> eyre::Result<()> {
+	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
+	let logged = LoggingRouter(engine(resolver.clone(), true));
+	let acl = &logged.0;
+	let ctx = flow(TargetAddr::Domain("other.example".into(), 443), NetworkType::Tcp);
+	let sni = "rebind.example";
+	let plain = RouteRequest::Flow(&ctx);
+	let inspected = RouteRequest::Sniffed {
+		context: &ctx,
+		domain: sni,
+	};
+	let direct = acl.route(plain).await?;
+	let sniffed = acl.route(inspected).await?;
+	assert_eq!(direct.action, RouteAction::Forward("other".into()));
+	assert_eq!(direct.checked_target, Some(target("2001:db8::1", 443)));
+	assert_eq!(sniffed.action, RouteAction::Forward("guarded".into()));
+	assert_eq!(sniffed.checked_target, direct.checked_target);
+	assert_eq!(logged.route(plain).await?, direct);
+	assert_eq!(logged.route(inspected).await?, sniffed);
+	assert_eq!(resolver.resolve_calls.load(Ordering::SeqCst), 4, "one lookup per call");
+	assert_eq!(resolver.rebind_calls.load(Ordering::SeqCst), 0, "SNI is only a match key");
+	Ok(())
 }
 
 #[derive(Default)]
@@ -155,7 +186,7 @@ async fn guarded_tcp_pins_checked_ip_and_matches_original_domain() {
 	for public in ["203.0.113.1", "2001:db8::1"] {
 		let resolver = Arc::new(ChangingResolver::new(public));
 		let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
-		let mut dispatcher = Dispatcher::new(engine(resolver.clone(), true), Default::default());
+		let mut dispatcher = Dispatcher::new(LoggingRouter(engine(resolver.clone(), true)), Default::default());
 		dispatcher.add_handler("guarded", handler.clone());
 		let (stream, _peer) = tokio::io::duplex(64);
 		dispatcher
@@ -286,6 +317,21 @@ async fn guarded_dispatch_rejects_resolved_local_and_private_targets_before_outb
 	}
 }
 
+async fn dispatch_packets<const N: usize>(dispatcher: &Dispatcher<impl Router>, targets: [TargetAddr; N]) -> eyre::Result<()> {
+	let (tx, _rx) = mpsc::channel(1);
+	let (input, rx) = mpsc::channel(N);
+	for (index, target) in targets.into_iter().enumerate() {
+		input.try_send(UdpPacket {
+			source: None,
+			target,
+			payload: Bytes::from(vec![index as u8]),
+		})?;
+	}
+	drop(input);
+	let ctx = flow(target("0.0.0.0", 0), NetworkType::Udp);
+	tokio::time::timeout(Duration::from_secs(5), dispatcher.handle_udpstream(ctx, UdpStream { tx, rx })).await?
+}
+
 #[tokio::test]
 async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
@@ -307,15 +353,13 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 		.resolver(resolver.clone())
 		.build()
 		.unwrap();
-	let mut dispatcher = Dispatcher::new(acl, Default::default());
+	let mut dispatcher = Dispatcher::new(LoggingRouter(acl), Default::default());
 	dispatcher.add_handler("guarded", handler.clone());
 	dispatcher.add_handler("other", other.clone());
 	let domain = TargetAddr::Domain("rebind.example".into(), 53);
-	let (tx, _rx) = mpsc::channel(1);
-	let (input, rx) = mpsc::channel(16);
 	let targets = [
 		domain.clone(),
-		domain.clone(), // DNS has rebound to loopback.
+		domain, // DNS has rebound to loopback.
 		target("127.0.0.1", 53),
 		target("10.0.0.1", 53),
 		TargetAddr::Domain("private.example".into(), 53),
@@ -325,24 +369,7 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 		target("203.0.113.1", 9000),
 		TargetAddr::Domain("other.example".into(), 5353),
 	];
-	for (index, target) in targets.into_iter().enumerate() {
-		input
-			.send(UdpPacket {
-				source: None,
-				target,
-				payload: Bytes::from(vec![index as u8]),
-			})
-			.await
-			.unwrap();
-	}
-	drop(input);
-	tokio::time::timeout(
-		Duration::from_secs(5),
-		dispatcher.handle_udpstream(flow(domain, NetworkType::Udp), UdpStream { tx, rx }),
-	)
-	.await
-	.unwrap()
-	.unwrap();
+	dispatch_packets(&dispatcher, targets).await.unwrap();
 	let seen = handler.seen.lock().unwrap();
 	assert_eq!(seen.context, Some(target("203.0.113.1", 53)));
 	assert_eq!(
@@ -362,18 +389,67 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 	assert_eq!(resolver.all_calls.load(Ordering::SeqCst), 0);
 }
 
+struct PacketRouter(Arc<Mutex<Vec<&'static str>>>);
+
+impl Router for PacketRouter {
+	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		let ctx = request.context();
+		if !matches!(request, RouteRequest::UdpPacket(_)) {
+			self.0.lock().unwrap().push("route");
+			return Ok(RouteDecision::forward("missing"));
+		}
+		self.0.lock().unwrap().push("prepare");
+		if ctx.target == target("192.0.2.2", 53) {
+			return Ok(RouteDecision::reject("packet rejected"));
+		}
+		Ok(RouteDecision {
+			action: RouteAction::Forward("fixed".into()),
+			checked_target: Some(target("2001:db8::1", 5353)),
+		})
+	}
+}
+
+#[tokio::test]
+async fn only_routed_udp_uses_fallback_and_custom_packet_checks() -> eyre::Result<()> {
+	let calls = Arc::new(Mutex::new(Vec::new()));
+	let mut dispatcher = Dispatcher::new(LoggingRouter(PacketRouter(calls.clone())), Default::default());
+	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
+	let fallback = Arc::new(ResolvingOutbound::new(resolver.clone()));
+	let fixed = Arc::new(ResolvingOutbound::new(resolver));
+	dispatcher.add_handler("default", fallback.clone());
+	dispatcher.add_handler("fixed", fixed.clone());
+	let packets = [target("192.0.2.1", 53), target("192.0.2.2", 53), target("192.0.2.3", 53)];
+
+	assert!(dispatcher.with_outbound("missing").is_err());
+	dispatch_packets(&dispatcher.with_outbound("fixed")?, packets.clone()).await?;
+	assert!(calls.lock().unwrap().is_empty());
+	assert!(fallback.seen.lock().unwrap().context.is_none());
+	{
+		let seen = fixed.seen.lock().unwrap();
+		assert_eq!(seen.packets.iter().map(|p| &p.0).collect::<Vec<_>>(), packets.each_ref());
+	}
+
+	dispatch_packets(&dispatcher, packets.clone()).await?;
+	assert_eq!(*calls.lock().unwrap(), ["route", "prepare", "prepare"]);
+	let seen = fallback.seen.lock().unwrap();
+	assert_eq!(seen.packets.len(), 2);
+	assert_eq!(seen.packets[0].0, packets[0]);
+	assert_eq!(seen.packets[1].0, target("2001:db8::1", 5353));
+	assert_eq!(seen.packets[1].2.as_ref(), &[2]);
+	Ok(())
+}
+
 struct PendingTargetRouter {
 	started: Arc<Notify>,
 }
 
 impl Router for PendingTargetRouter {
-	async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
-		Ok(RouteAction::Forward("default".into()))
-	}
-
-	async fn prepare_udp_target(&self, _ctx: &FlowContext) -> eyre::Result<Option<TargetAddr>> {
-		self.started.notify_one();
-		std::future::pending().await
+	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		if matches!(request, RouteRequest::UdpPacket(_)) {
+			self.started.notify_one();
+			return std::future::pending().await;
+		}
+		Ok(RouteDecision::forward("default"))
 	}
 }
 
@@ -491,7 +567,10 @@ async fn ip_rules_resolve_once_and_pin_the_checked_address() {
 			.build()
 			.unwrap();
 		let ctx = flow(TargetAddr::Domain("rebind.example".into(), 443), NetworkType::Tcp);
-		let (action, pinned) = acl.route_with_target(&ctx).await.unwrap();
+		let RouteDecision {
+			action,
+			checked_target: pinned,
+		} = acl.route(RouteRequest::Flow(&ctx)).await.unwrap();
 		assert_eq!(matches!(action,RouteAction::Forward(ref name) if name == "allowed"), allowed);
 		assert_eq!(pinned, Some(target(addr, 443)));
 		assert_eq!(resolver.rebind_calls.load(Ordering::SeqCst), 1);
@@ -510,9 +589,30 @@ async fn ip_rules_preserve_prefix_order_and_no_resolve() {
 		.build()
 		.unwrap();
 	let ctx = |name: &str| flow(TargetAddr::Domain(name.into(), 53), NetworkType::Udp);
-	assert!(acl.prepare_udp_target(&ctx("192.0.2.4")).await.is_err());
-	assert!(acl.prepare_udp_target(&ctx("203.0.113.1")).await.is_err());
-	assert!(acl.prepare_udp_target(&ctx("late.example")).await.is_err());
+	assert!(
+		acl.route(RouteRequest::UdpPacket(&ctx("192.0.2.4")))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.is_err()
+	);
+	assert!(
+		acl.route(RouteRequest::UdpPacket(&ctx("203.0.113.1")))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.is_err()
+	);
+	assert!(
+		acl.route(RouteRequest::UdpPacket(&ctx("late.example")))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.is_err()
+	);
 	let early = ctx("early.example");
-	assert_eq!(acl.prepare_udp_target(&early).await.unwrap(), None);
+	assert_eq!(
+		acl.route(RouteRequest::UdpPacket(&early))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.unwrap(),
+		None
+	);
 }

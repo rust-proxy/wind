@@ -1,5 +1,5 @@
 use tokio::{io::AsyncWriteExt, net::UdpSocket, sync::oneshot, time::timeout};
-use wind_core::{App, Outbound, RouteAction, TrafficSink, UserTraffic};
+use wind_core::{App, Outbound, RouteDecision, RouteRequest, TrafficSink, UserTraffic};
 
 use super::*;
 
@@ -60,8 +60,8 @@ async fn udp_counters_release_idle_and_blocked_channels_on_session_cancel() {
 struct Forward;
 
 impl Router for Forward {
-	async fn route(&self, _: &FlowContext) -> eyre::Result<RouteAction<'_>> {
-		Ok(RouteAction::Forward("relay".into()))
+	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		Ok(RouteDecision::forward("relay"))
 	}
 }
 

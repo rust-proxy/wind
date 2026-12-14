@@ -17,7 +17,7 @@ use tracing::{Instrument as _, warn};
 #[cfg(test)]
 use wind_core::AppContext;
 #[cfg(test)]
-use wind_core::{Dispatcher, RouteAction, Router};
+use wind_core::{Dispatcher, RouteDecision, RouteRequest, Router};
 use wind_core::{
 	FlowContext, Outbound,
 	tcp::AbstractTcpStream,
@@ -155,9 +155,8 @@ struct DirectRouter;
 
 #[cfg(test)]
 impl Router for DirectRouter {
-	#[allow(clippy::manual_async_fn)]
-	fn route(&self, _ctx: &FlowContext) -> impl std::future::Future<Output = eyre::Result<RouteAction<'_>>> + Send {
-		async { Ok(RouteAction::Forward("default".into())) }
+	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		Ok(RouteDecision::forward("default"))
 	}
 }
 

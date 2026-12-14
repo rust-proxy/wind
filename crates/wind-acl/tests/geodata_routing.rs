@@ -7,7 +7,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use geosite_rs::{Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, encode_geoip, encode_geosite};
 use wind_acl::{AclEngine, Ruleset};
-use wind_core::{FlowContext, RouteAction, Router, hooks::Protocol, types::TargetAddr};
+use wind_core::{FlowContext, RouteAction, RouteDecision, RouteRequest, Router, hooks::Protocol, types::TargetAddr};
 use wind_geodata::GeoData;
 use wind_rule::{MatchContext, NetworkType, Rule};
 
@@ -138,9 +138,15 @@ async fn mmdb_sources_bind_in_both_directions_and_preserve_bucket_rows() {
 			.build()
 			.unwrap();
 		let mut flow = fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443));
-		assert_eq!(engine.route(&flow).await.unwrap(), RouteAction::Forward("high".into()));
+		assert_eq!(
+			engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			RouteAction::Forward("high".into())
+		);
 		flow.source = Some("1.1.1.1:5000".parse().unwrap());
-		assert_eq!(engine.route(&flow).await.unwrap(), RouteAction::Forward("src".into()));
+		assert_eq!(
+			engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			RouteAction::Forward("src".into())
+		);
 	}
 	let db = Arc::new(GeoData::open(&path).unwrap());
 	let engine = AclEngine::builder("miss")
@@ -151,9 +157,10 @@ async fn mmdb_sources_bind_in_both_directions_and_preserve_bucket_rows() {
 		.unwrap();
 	assert_eq!(
 		engine
-			.route(&fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443)))
+			.route(RouteRequest::Flow(&fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443))))
 			.await
-			.unwrap(),
+			.unwrap()
+			.action,
 		RouteAction::Forward("high".into())
 	);
 }
@@ -198,34 +205,52 @@ async fn rule_sets_bind_before_dns_respect_no_resolve_and_preserve_negation() {
 		.unwrap();
 	let domain = |s: &str| fc(&TargetAddr::Domain(s.into(), 443));
 	assert_eq!(
-		engine.route(&domain("FIRST.example.")).await.unwrap(),
+		engine
+			.route(RouteRequest::Flow(&domain("FIRST.example.")))
+			.await
+			.unwrap()
+			.action,
 		RouteAction::Forward("first".into())
 	);
 	assert_eq!(
-		engine.route(&domain("www.example.org")).await.unwrap(),
+		engine
+			.route(RouteRequest::Flow(&domain("www.example.org")))
+			.await
+			.unwrap()
+			.action,
 		RouteAction::Forward("middle".into())
 	);
 	assert!(
 		engine
-			.route(&domain("other.test"))
+			.route(RouteRequest::Flow(&domain("other.test")))
 			.await
 			.unwrap_err()
 			.to_string()
 			.contains("resolver")
 	);
 	let ip = fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443));
-	assert_eq!(engine.route(&ip).await.unwrap(), RouteAction::Forward("middle".into()));
+	assert_eq!(
+		engine.route(RouteRequest::Flow(&ip)).await.unwrap().action,
+		RouteAction::Forward("middle".into())
+	);
 	let neg = AclEngine::builder("hit")
 		.geodata(db.clone())
 		.clash_rules(["NOT,((RULE-SET,mixed)),REJECT"])
 		.unwrap()
 		.build()
 		.unwrap();
-	assert_eq!(neg.route(&ip).await.unwrap(), RouteAction::Forward("hit".into()));
+	assert_eq!(
+		neg.route(RouteRequest::Flow(&ip)).await.unwrap().action,
+		RouteAction::Forward("hit".into())
+	);
 	assert!(matches!(
-		neg.route(&fc(&TargetAddr::IPv4("203.0.113.1".parse().unwrap(), 443)))
-			.await
-			.unwrap(),
+		neg.route(RouteRequest::Flow(&fc(&TargetAddr::IPv4(
+			"203.0.113.1".parse().unwrap(),
+			443
+		))))
+		.await
+		.unwrap()
+		.action,
 		RouteAction::Reject(_)
 	));
 	let lookup = db.rule_set_lookup();
@@ -313,17 +338,23 @@ async fn geoip_rule_matches_when_geodata_is_wired() {
 	// 1.2.3.4 is in the CN block → rejected.
 	let cn = TargetAddr::IPv4("1.2.3.4".parse().unwrap(), 443);
 	assert!(
-		matches!(engine.route(&fc(&cn)).await.unwrap(), RouteAction::Reject(_)),
+		matches!(
+			engine.route(RouteRequest::Flow(&fc(&cn))).await.unwrap().action,
+			RouteAction::Reject(_)
+		),
 		"CN IP should be rejected by geoip:cn"
 	);
 
 	let numeric = TargetAddr::Domain("1.2.3.4".into(), 443);
-	assert!(matches!(engine.route(&fc(&numeric)).await.unwrap(), RouteAction::Reject(_)));
+	assert!(matches!(
+		engine.route(RouteRequest::Flow(&fc(&numeric))).await.unwrap().action,
+		RouteAction::Reject(_)
+	));
 
 	// 9.9.9.9 is outside CN → falls through to the default outbound.
 	let other = TargetAddr::IPv4("9.9.9.9".parse().unwrap(), 443);
 	assert!(
-		matches!(engine.route(&fc(&other)).await.unwrap(), RouteAction::Forward(o) if o == "direct"),
+		matches!(engine.route(RouteRequest::Flow(&fc(&other))).await.unwrap().action, RouteAction::Forward(o) if o == "direct"),
 		"non-CN IP should reach the default outbound"
 	);
 }
@@ -340,13 +371,16 @@ async fn geosite_rule_matches_when_geodata_is_wired() {
 
 	let g = TargetAddr::Domain("mail.google.com".to_string(), 443);
 	assert!(
-		matches!(engine.route(&fc(&g)).await.unwrap(), RouteAction::Reject(_)),
+		matches!(
+			engine.route(RouteRequest::Flow(&fc(&g))).await.unwrap().action,
+			RouteAction::Reject(_)
+		),
 		"google.com subdomain should be rejected by geosite:google"
 	);
 
 	let other = TargetAddr::Domain("example.com".to_string(), 443);
 	assert!(
-		matches!(engine.route(&fc(&other)).await.unwrap(), RouteAction::Forward(o) if o == "direct"),
+		matches!(engine.route(RouteRequest::Flow(&fc(&other))).await.unwrap().action, RouteAction::Forward(o) if o == "direct"),
 		"non-google domain should reach the default outbound"
 	);
 }
@@ -362,23 +396,55 @@ async fn dispatch_borrows_verdict_text_and_only_replaces_changed_targets() {
 		.unwrap();
 	let mut ctx = fc(&TargetAddr::Domain("Mail.Google.Com.".into(), 443));
 	assert!(matches!(
-		engine.route_with_target(&ctx).await.unwrap(),
-		(RouteAction::Forward(Cow::Borrowed("proxy")), None)
+		engine.route(RouteRequest::Flow(&ctx)).await.unwrap(),
+		RouteDecision {
+			action: RouteAction::Forward(Cow::Borrowed("proxy")),
+			checked_target: None
+		}
 	));
 	ctx.network = NetworkType::Udp;
-	assert_eq!(engine.prepare_udp_target(&ctx).await.unwrap(), None);
+	assert_eq!(
+		engine
+			.route(RouteRequest::UdpPacket(&ctx))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.unwrap(),
+		None
+	);
 	ctx.target = TargetAddr::Domain("1.2.3.4".into(), 443);
 	let pinned = TargetAddr::IPv4("1.2.3.4".parse().unwrap(), 443);
-	let (action, replacement) = engine.route_with_target(&ctx).await.unwrap();
+	let RouteDecision {
+		action,
+		checked_target: replacement,
+	} = engine.route(RouteRequest::Flow(&ctx)).await.unwrap();
 	assert!(matches!(action, RouteAction::Reject(Cow::Borrowed(_))));
 	assert_eq!(replacement, Some(pinned.clone()));
-	assert!(engine.prepare_udp_target(&ctx).await.is_err());
-	let (action, replacement) = engine.route_with_sniffed_domain(&ctx, "mail.google.com").await.unwrap();
+	assert!(
+		engine
+			.route(RouteRequest::UdpPacket(&ctx))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.is_err()
+	);
+	let RouteDecision {
+		action,
+		checked_target: replacement,
+	} = engine
+		.route(RouteRequest::Sniffed {
+			context: &ctx,
+			domain: "mail.google.com",
+		})
+		.await
+		.unwrap();
 	assert!(matches!(action, RouteAction::Forward(Cow::Borrowed("proxy"))));
 	assert_eq!(replacement, Some(pinned));
 	ctx.target = TargetAddr::Domain("192.0.2.1.".into(), 53);
 	assert_eq!(
-		engine.prepare_udp_target(&ctx).await.unwrap(),
+		engine
+			.route(RouteRequest::UdpPacket(&ctx))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.unwrap(),
 		Some(TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 53))
 	);
 }
@@ -420,7 +486,10 @@ async fn geosite_attribute_filters_reach_regex_rules_in_both_acl_dialects() {
 		for (host, reject) in [("Edge42.Test.", true), ("other.test", false), ("edge.test", false)] {
 			let target = TargetAddr::Domain(host.into(), 443);
 			assert_eq!(
-				matches!(engine.route(&fc(&target)).await.unwrap(), RouteAction::Reject(_)),
+				matches!(
+					engine.route(RouteRequest::Flow(&fc(&target))).await.unwrap().action,
+					RouteAction::Reject(_)
+				),
 				reject,
 				"{host}"
 			);
@@ -453,7 +522,13 @@ async fn reverse_geoip_applies_to_source_and_destination_rules() {
 	] {
 		let mut ctx = fc(&TargetAddr::IPv4(dst.parse().unwrap(), 443));
 		ctx.source = Some(src.parse().unwrap());
-		assert_eq!(matches!(engine.route(&ctx).await.unwrap(), RouteAction::Reject(_)), reject);
+		assert_eq!(
+			matches!(
+				engine.route(RouteRequest::Flow(&ctx)).await.unwrap().action,
+				RouteAction::Reject(_)
+			),
+			reject
+		);
 	}
 }
 
@@ -503,7 +578,16 @@ async fn indexed_runs_preserve_mixed_priority_and_fallthrough() {
 				ctx.domain = Some(name);
 				ctx.geosite_lookup = Some(&site);
 				ctx.geoip_lookup = Some(&ip);
-				let (action, replacement) = engine.route_with_sniffed_domain(&flow, name).await.unwrap();
+				let RouteDecision {
+					action,
+					checked_target: replacement,
+				} = engine
+					.route(RouteRequest::Sniffed {
+						context: &flow,
+						domain: name,
+					})
+					.await
+					.unwrap();
 				assert_eq!(action, reference.route(&ctx), "{target:?} {source:?} {name}");
 				assert_eq!(replacement, None);
 			}
@@ -532,14 +616,14 @@ async fn indexed_runs_do_not_move_matches_across_dns() {
 		.unwrap();
 	let domain = |name: &str| fc(&TargetAddr::Domain(name.into(), 443));
 	assert_eq!(
-		engine.route(&domain("google.com")).await.unwrap(),
+		engine.route(RouteRequest::Flow(&domain("google.com"))).await.unwrap().action,
 		RouteAction::Forward(Cow::Borrowed("early"))
 	);
 	// The unresolved destination must still require DNS before the later
 	// DOMAIN.
 	assert!(
 		engine
-			.route(&domain("other.test"))
+			.route(RouteRequest::Flow(&domain("other.test")))
 			.await
 			.unwrap_err()
 			.to_string()
@@ -577,20 +661,36 @@ async fn mixed_port_indexes_preserve_first_match_and_dns_boundary() {
 	] {
 		let mut flow = fc(&TargetAddr::Domain(host.into(), dst));
 		flow.source = src.map(|p| ([192, 0, 2, 1], p).into());
-		assert_eq!(engine.route(&flow).await.unwrap(), RouteAction::Forward(target.into()));
+		assert_eq!(
+			engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			RouteAction::Forward(target.into())
+		);
 	}
 	assert!(matches!(
-		engine.route(&fc(&TargetAddr::Domain("a.test".into(), 65535))).await.unwrap(),
+		engine
+			.route(RouteRequest::Flow(&fc(&TargetAddr::Domain("a.test".into(), 65535))))
+			.await
+			.unwrap()
+			.action,
 		RouteAction::Reject(_)
 	));
-	assert!(engine.route(&fc(&TargetAddr::Domain("a.test".into(), 22))).await.is_err());
+	assert!(
+		engine
+			.route(RouteRequest::Flow(&fc(&TargetAddr::Domain("a.test".into(), 22))))
+			.await
+			.is_err()
+	);
 	for (ip, dst, target) in [
 		([1, 2, 3, 4], 22, "country"),
 		([192, 0, 2, 1], 22, "ssh"),
 		([192, 0, 2, 1], 9, "other"),
 	] {
 		assert_eq!(
-			engine.route(&fc(&TargetAddr::IPv4(ip.into(), dst))).await.unwrap(),
+			engine
+				.route(RouteRequest::Flow(&fc(&TargetAddr::IPv4(ip.into(), dst))))
+				.await
+				.unwrap()
+				.action,
 			RouteAction::Forward(target.into())
 		);
 	}
@@ -630,10 +730,13 @@ async fn bound_chains_agree_with_ordered_callback_rules() {
 		flow.source = from_cn.then(|| "1.2.3.5:1234".parse().unwrap());
 		let mut ctx = MatchContext::default();
 		flow.apply_to_match_context(&mut ctx);
-		assert_eq!(unbound.route(&flow).await.unwrap(), reference.route(&ctx));
+		assert_eq!(
+			unbound.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+			reference.route(&ctx)
+		);
 		ctx.geosite_lookup = Some(&site);
 		ctx.geoip_lookup = Some(&ip);
-		let action = engine.route(&flow).await.unwrap();
+		let action = engine.route(RouteRequest::Flow(&flow)).await.unwrap().action;
 		assert_eq!(action, reference.route(&ctx));
 		assert_eq!(action, RouteAction::Forward(Cow::Borrowed(expected)));
 	}
@@ -657,7 +760,14 @@ async fn bound_nested_selectors_keep_the_original_name_across_routing_phases() {
 	let mut ctx = fc(&TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443));
 	ctx.source = Some("1.2.3.4:1234".parse().unwrap());
 	for (host, accepted) in [("Mail.Google.Com.", true), ("other.test", false)] {
-		let action = engine.route_with_sniffed_domain(&ctx, host).await.unwrap().0;
+		let action = engine
+			.route(RouteRequest::Sniffed {
+				context: &ctx,
+				domain: host,
+			})
+			.await
+			.unwrap()
+			.action;
 		assert_eq!(matches!(action, RouteAction::Forward(ref tag) if tag == "accepted"), accepted);
 	}
 }
@@ -675,7 +785,7 @@ async fn geoip_rule_never_matches_without_geodata() {
 
 	let cn = TargetAddr::IPv4("1.2.3.4".parse().unwrap(), 443);
 	assert!(
-		matches!(engine.route(&fc(&cn)).await.unwrap(), RouteAction::Forward(o) if o == "direct"),
+		matches!(engine.route(RouteRequest::Flow(&fc(&cn))).await.unwrap().action, RouteAction::Forward(o) if o == "direct"),
 		"without geodata the geoip rule must not match"
 	);
 }
@@ -696,21 +806,48 @@ async fn ordinary_absolute_and_sniffed_domains_share_the_same_policy() {
 	for name in ["exact.test", "x.suffix.test", "mail.google.com"] {
 		for host in [name.to_owned(), format!("{name}.")] {
 			let target = TargetAddr::Domain(host.clone(), 443);
-			assert!(matches!(engine.route(&fc(&target)).await.unwrap(), RouteAction::Reject(_)));
-			let ip = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
 			assert!(matches!(
-				engine.route_with_sniffed_domain(&fc(&ip), &host).await.unwrap().0,
+				engine.route(RouteRequest::Flow(&fc(&target))).await.unwrap().action,
 				RouteAction::Reject(_)
 			));
-			assert!(engine.prepare_udp_target(&fc(&target)).await.is_err());
+			let ip = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
+			assert!(matches!(
+				engine
+					.route(RouteRequest::Sniffed {
+						context: &fc(&ip),
+						domain: &host
+					})
+					.await
+					.unwrap()
+					.action,
+				RouteAction::Reject(_)
+			));
+			assert!(
+				engine
+					.route(RouteRequest::UdpPacket(&fc(&target)))
+					.await
+					.and_then(RouteDecision::into_udp_target)
+					.is_err()
+			);
 		}
 	}
 	for host in [".", "bad..", "bad..example"] {
 		assert!(matches!(
-			engine.route(&fc(&TargetAddr::Domain(host.into(), 443))).await.unwrap(),
+			engine
+				.route(RouteRequest::Flow(&fc(&TargetAddr::Domain(host.into(), 443))))
+				.await
+				.unwrap()
+				.action,
 			RouteAction::Reject(_)
 		));
 	}
 	let absolute = TargetAddr::Domain("allowed.test.".into(), 443);
-	assert_eq!(engine.prepare_udp_target(&fc(&absolute)).await.unwrap(), None);
+	assert_eq!(
+		engine
+			.route(RouteRequest::UdpPacket(&fc(&absolute)))
+			.await
+			.and_then(RouteDecision::into_udp_target)
+			.unwrap(),
+		None
+	);
 }

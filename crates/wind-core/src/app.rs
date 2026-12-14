@@ -6,9 +6,8 @@
 //! and drives traffic reporting and graceful shutdown.
 //!
 //! The `App` is generic over the concrete [`Router`] type so the router is
-//! dispatched statically (no vtable). Application crates typically wrap their
-//! router in an `enum` (with a hand-written `Router` impl) so a single App type
-//! can switch between routing policies without boxing.
+//! dispatched statically (no vtable). Transparent wrappers forward the complete
+//! [`RouteRequest`](crate::RouteRequest) and [`RouteDecision`](crate::RouteDecision).
 //!
 //! Inbounds are supplied as factory closures so the finalized [`InboundHooks`]
 //! bundle can be threaded into each one's opts at `run` time — this keeps the
@@ -512,14 +511,14 @@ mod tests {
 	use tokio::sync::Notify;
 
 	use super::*;
-	use crate::{FlowContext, RouteAction, UserId, UserTraffic};
+	use crate::{RouteDecision, RouteRequest, UserId, UserTraffic};
 
 	/// Minimal router for unit tests — rejects everything.
 	struct StubRouter;
 
 	impl Router for StubRouter {
-		async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction<'_>> {
-			Ok(RouteAction::Reject("unit test".into()))
+		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+			Ok(RouteDecision::reject("unit test"))
 		}
 	}
 

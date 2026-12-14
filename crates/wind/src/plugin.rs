@@ -13,7 +13,9 @@ use wind_base::{
 	load_balance::{LoadBalanceOpts, LoadBalanceOutbound},
 	tunnel::{TunnelTcpInbound, TunnelUdpInbound},
 };
-use wind_core::{AbstractInbound, App, AppContext, Dispatcher, InboundHooks, Outbound, Plugin, Router};
+use wind_core::{
+	AbstractInbound, App, AppContext, Dispatcher, InboundHooks, Outbound, Plugin, RouteDecision, RouteRequest, Router,
+};
 use wind_naive::NaiveOutbound;
 use wind_socks::{action::SocksOutbound, inbound::SocksInbound};
 use wind_tuic::quinn::outbound::TuicOutbound;
@@ -30,12 +32,8 @@ pub struct DefaultRouter {
 }
 
 impl Router for DefaultRouter {
-	#[allow(clippy::manual_async_fn)]
-	fn route(
-		&self,
-		_ctx: &wind_core::FlowContext,
-	) -> impl std::future::Future<Output = eyre::Result<wind_core::RouteAction<'_>>> + Send {
-		async move { Ok(wind_core::RouteAction::Forward(self.default.as_str().into())) }
+	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		Ok(RouteDecision::forward(self.default.as_str()))
 	}
 }
 
@@ -46,16 +44,10 @@ pub enum WindRouter {
 	Default(DefaultRouter),
 }
 
-#[allow(clippy::manual_async_fn)]
 impl Router for WindRouter {
-	fn route(
-		&self,
-		ctx: &wind_core::FlowContext,
-	) -> impl std::future::Future<Output = eyre::Result<wind_core::RouteAction<'_>>> + Send {
-		async move {
-			match self {
-				WindRouter::Default(r) => r.route(ctx).await,
-			}
+	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		match self {
+			Self::Default(router) => router.route(request).await,
 		}
 	}
 }
@@ -466,7 +458,7 @@ outbounds:
 			inbound_port: None,
 			inbound_type: None,
 		};
-		let action = router.route(&ctx).await.unwrap();
+		let action = router.route(RouteRequest::Flow(&ctx)).await.unwrap().action;
 		assert!(matches!(action, RouteAction::Forward(name) if name == "main"));
 	}
 }

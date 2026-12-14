@@ -13,7 +13,7 @@ use std::{
 };
 
 use wind_acl::AclEngine;
-use wind_core::{FlowContext, RouteAction, Router, hooks::Protocol, types::TargetAddr};
+use wind_core::{FlowContext, RouteAction, RouteRequest, Router, hooks::Protocol, types::TargetAddr};
 use wind_rule::{InboundType, NetworkType};
 
 fn build(rules: &[&str]) -> AclEngine {
@@ -52,9 +52,13 @@ async fn src_ip_cidr_matches_source_address() {
 
 	// Client inside the source range → lan.
 	let hit = engine
-		.route(&socks_ctx(&TargetAddr::IPv4(Ipv4Addr::new(1, 1, 1, 1), 443)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::IPv4(
+			Ipv4Addr::new(1, 1, 1, 1),
+			443,
+		))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("lan"));
 
 	// Client outside the range → default.
@@ -62,7 +66,7 @@ async fn src_ip_cidr_matches_source_address() {
 		source: Some("10.0.0.9:5555".parse::<SocketAddr>().unwrap()),
 		..socks_ctx(&TargetAddr::IPv4(Ipv4Addr::new(1, 1, 1, 1), 443))
 	};
-	let miss = engine.route(&outside).await.unwrap();
+	let miss = engine.route(RouteRequest::Flow(&outside)).await.unwrap().action;
 	assert_eq!(forwarded(&miss), Some("default"));
 }
 
@@ -71,16 +75,20 @@ async fn src_port_matches_source_port() {
 	let engine = build(&["SRC-PORT,43210,edge"]);
 
 	let hit = engine
-		.route(&socks_ctx(&TargetAddr::IPv4(Ipv4Addr::new(8, 8, 8, 8), 53)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::IPv4(
+			Ipv4Addr::new(8, 8, 8, 8),
+			53,
+		))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("edge"));
 
 	let other_port = FlowContext {
 		source: Some("192.168.1.50:53".parse::<SocketAddr>().unwrap()),
 		..socks_ctx(&TargetAddr::IPv4(Ipv4Addr::new(8, 8, 8, 8), 53))
 	};
-	let miss = engine.route(&other_port).await.unwrap();
+	let miss = engine.route(RouteRequest::Flow(&other_port)).await.unwrap().action;
 	assert_eq!(forwarded(&miss), Some("default"));
 }
 
@@ -89,16 +97,17 @@ async fn in_name_matches_inbound_tag() {
 	let engine = build(&["IN-NAME,socks-main,ss"]);
 
 	let hit = engine
-		.route(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("ss"));
 
 	let other_tag = FlowContext {
 		inbound_tag: Arc::from("tuic-main"),
 		..socks_ctx(&TargetAddr::Domain("example.com".into(), 443))
 	};
-	let miss = engine.route(&other_tag).await.unwrap();
+	let miss = engine.route(RouteRequest::Flow(&other_tag)).await.unwrap().action;
 	assert_eq!(forwarded(&miss), Some("default"));
 }
 
@@ -107,16 +116,17 @@ async fn in_user_matches_authenticated_user() {
 	let engine = build(&["IN-USER,alice,userout"]);
 
 	let hit = engine
-		.route(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("userout"));
 
 	let anonymous = FlowContext {
 		user: None,
 		..socks_ctx(&TargetAddr::Domain("example.com".into(), 443))
 	};
-	let miss = engine.route(&anonymous).await.unwrap();
+	let miss = engine.route(RouteRequest::Flow(&anonymous)).await.unwrap().action;
 	assert_eq!(forwarded(&miss), Some("default"));
 }
 
@@ -125,16 +135,17 @@ async fn in_port_matches_inbound_listen_port() {
 	let engine = build(&["IN-PORT,1080,lan"]);
 
 	let hit = engine
-		.route(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("lan"));
 
 	let other_port = FlowContext {
 		inbound_port: Some(2080),
 		..socks_ctx(&TargetAddr::Domain("example.com".into(), 443))
 	};
-	let miss = engine.route(&other_port).await.unwrap();
+	let miss = engine.route(RouteRequest::Flow(&other_port)).await.unwrap().action;
 	assert_eq!(forwarded(&miss), Some("default"));
 }
 
@@ -144,9 +155,10 @@ async fn in_type_matches_socks_but_not_others() {
 
 	// SOCKS5 inbound → bypass.
 	let hit = engine
-		.route(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::Domain("example.com".into(), 443))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("bypass"));
 
 	// TUIC / Naive have no inbound type → default.
@@ -154,7 +166,7 @@ async fn in_type_matches_socks_but_not_others() {
 		inbound_type: None,
 		..socks_ctx(&TargetAddr::Domain("example.com".into(), 443))
 	};
-	let miss = engine.route(&no_type).await.unwrap();
+	let miss = engine.route(RouteRequest::Flow(&no_type)).await.unwrap().action;
 	assert_eq!(forwarded(&miss), Some("default"));
 }
 
@@ -164,14 +176,19 @@ async fn combined_in_user_and_domain_rule() {
 	let engine = build(&["AND,((IN-USER,alice),(DOMAIN-SUFFIX,example.com)),user-web"]);
 
 	let hit = engine
-		.route(&socks_ctx(&TargetAddr::Domain("www.example.com".into(), 443)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::Domain(
+			"www.example.com".into(),
+			443,
+		))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&hit), Some("user-web"));
 
 	let wrong_domain = engine
-		.route(&socks_ctx(&TargetAddr::Domain("other.org".into(), 443)))
+		.route(RouteRequest::Flow(&socks_ctx(&TargetAddr::Domain("other.org".into(), 443))))
 		.await
-		.unwrap();
+		.unwrap()
+		.action;
 	assert_eq!(forwarded(&wrong_domain), Some("default"));
 }

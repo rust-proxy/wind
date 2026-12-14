@@ -19,8 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, Dispatcher, FlowContext, Outbound, RouteAction, Router, tcp::AbstractTcpStream, types::TargetAddr,
-	udp::UdpStream,
+	AbstractInbound, Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, Router, tcp::AbstractTcpStream,
+	types::TargetAddr, udp::UdpStream,
 };
 use wind_socks::inbound::{AuthMode, InboundMode, SocksInbound, SocksInboundOpt};
 
@@ -28,9 +28,8 @@ use wind_socks::inbound::{AuthMode, InboundMode, SocksInbound, SocksInboundOpt};
 struct ForwardRouter;
 
 impl Router for ForwardRouter {
-	#[allow(clippy::manual_async_fn)]
-	fn route(&self, _ctx: &FlowContext) -> impl std::future::Future<Output = eyre::Result<RouteAction<'_>>> + Send {
-		async { Ok(RouteAction::Forward("default".into())) }
+	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		Ok(RouteDecision::forward("default"))
 	}
 }
 
