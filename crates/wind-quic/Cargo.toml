@@ -11,6 +11,7 @@ default = ["quiche"]
 
 quiche = [
     "dep:tokio-quiche",
+    "dep:socket2",
     "dep:tokio-util",
     "dep:futures-util",
     "dep:boring",
@@ -66,6 +67,7 @@ h3 = { version = "0.0.8", optional = true }
 # `quiche::Config::set_custom_bbr_params` (gated behind quiche's `internal`
 # feature) so the quiche backend can apply per-connection BBR tuning.
 tokio-quiche = { workspace = true, features = ["quiche_internal"], optional = true }
+socket2 = { version = "0.6", optional = true }
 # `boring-sys` uses `links = "boringssl"`, so the whole graph resolves to one
 # major version. Pin 5 here (the version `wind-quiche` already adapts to via
 # its `cfg(boring_v5)` build detection) instead of leaving the choice implicit.

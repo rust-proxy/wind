@@ -145,6 +145,21 @@ fn quic_settings(t: QuicheTransport<'_>) -> QuicSettings {
 	s
 }
 
+// A 64 KiB UDP buffer fills in under 1 ms at 700 Mbit/s. Leave room for
+// bursts while the reader is off CPU, before quiche can see the packets.
+fn tune_datagram_receive_buffer(socket: &UdpSocket, transport: &TransportConfig) {
+	const TARGET: usize = 2 * 1024 * 1024;
+	if !transport.enable_datagram {
+		return;
+	}
+	let socket = socket2::SockRef::from(socket);
+	if socket.recv_buffer_size().is_ok_and(|size| size < TARGET)
+		&& let Err(error) = socket.set_recv_buffer_size(TARGET)
+	{
+		tracing::debug!(%error, "could not increase quiche UDP receive buffer");
+	}
+}
+
 /// A quiche server acceptor yielding established [`QuicheConnection`]s.
 ///
 /// The listener loop runs in a background task; handshakes complete off-loop
@@ -206,6 +221,9 @@ pub async fn bind_server(
 }
 
 /// Bind a server using an already configured UDP socket.
+///
+/// When DATAGRAM reception is enabled, Wind requests a 2 MiB UDP receive
+/// buffer if the existing buffer is smaller. The OS may limit this request.
 pub async fn bind_server_with_socket(
 	socket: UdpSocket,
 	tls_cfg: &ServerTlsConfig,
@@ -237,6 +255,7 @@ pub async fn bind_server_with_socket(
 		hooks,
 	);
 
+	tune_datagram_receive_buffer(&socket, transport);
 	let listeners = tokio_quiche::listen([socket], params, DefaultMetrics)
 		.map_err(|e| QuicError::Endpoint(format!("tokio-quiche listen: {e}")))?;
 	let mut stream = take_listener(listeners)?;
@@ -320,6 +339,9 @@ pub async fn connect_with_session(
 }
 
 /// Optional caller-owned UDP socket factory, also used for reconnects.
+///
+/// Sockets receive the same best-effort DATAGRAM buffer tuning as
+/// [`bind_server_with_socket`].
 pub type UdpSocketFactory = Arc<dyn Fn(SocketAddr) -> std::io::Result<std::net::UdpSocket> + Send + Sync + 'static>;
 
 pub async fn connect_with_session_and_socket(
@@ -353,6 +375,7 @@ pub async fn connect_with_session_and_socket_and_pq(
 			.await
 			.map_err(|e| QuicError::Endpoint(format!("bind client {bind_addr}: {e}")))?
 	};
+	tune_datagram_receive_buffer(&udp, transport);
 	udp.connect(peer)
 		.await
 		.map_err(|e| QuicError::Endpoint(format!("connect socket {peer}: {e}")))?;
@@ -392,6 +415,35 @@ mod tests {
 	use super::*;
 
 	const MIB: u64 = 1024 * 1024;
+
+	#[tokio::test]
+	async fn datagram_receive_buffer_respects_host_limits_and_existing_capacity() {
+		let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+		let options = socket2::SockRef::from(&socket);
+		let mut transport = TransportConfig {
+			enable_datagram: false,
+			..Default::default()
+		};
+
+		// Measure the target since the OS may cap or double SO_RCVBUF.
+		let target = options
+			.set_recv_buffer_size(2 * 1024 * 1024)
+			.map(|()| options.recv_buffer_size().unwrap());
+		options.set_recv_buffer_size(64 * 1024).unwrap();
+		let small = options.recv_buffer_size().unwrap();
+		tune_datagram_receive_buffer(&socket, &transport);
+		assert_eq!(options.recv_buffer_size().unwrap(), small);
+
+		transport.enable_datagram = true;
+		tune_datagram_receive_buffer(&socket, &transport);
+		assert_eq!(options.recv_buffer_size().unwrap(), target.unwrap_or(small));
+
+		if options.set_recv_buffer_size(4 * 1024 * 1024).is_ok() {
+			let large = options.recv_buffer_size().unwrap();
+			tune_datagram_receive_buffer(&socket, &transport);
+			assert_eq!(options.recv_buffer_size().unwrap(), large);
+		}
+	}
 
 	#[test]
 	fn quiche_client_takes_alpn_and_verification_from_tls_but_early_data_from_transport() {
