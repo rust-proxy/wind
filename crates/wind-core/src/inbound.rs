@@ -3,7 +3,7 @@ use std::{
 	future::{Future, poll_fn},
 	net::IpAddr,
 	pin::Pin,
-	sync::{Arc, Mutex, OnceLock},
+	sync::{Arc, Mutex},
 	task::{Context, Poll},
 };
 
@@ -21,13 +21,24 @@ use crate::InboundCallback;
 #[must_use = "call ready() after binding, or return the startup error"]
 pub struct InboundStart {
 	callback: InboundCallback,
+	tcp_admission: TcpAdmission,
 	ready: Option<oneshot::Sender<()>>,
 }
 
 impl InboundStart {
 	/// Start an independent listener without an application readiness observer.
 	pub fn standalone(callback: InboundCallback) -> Self {
-		Self { callback, ready: None }
+		Self {
+			callback,
+			tcp_admission: TcpAdmission::default(),
+			ready: None,
+		}
+	}
+
+	/// Shared across the application's TCP listeners, or local to this
+	/// standalone listener. Clone it once before calling [`Self::ready`].
+	pub fn tcp_admission(&self) -> &TcpAdmission {
+		&self.tcp_admission
 	}
 
 	/// Notify the supervisor once and take the cloneable flow callback.
@@ -57,16 +68,19 @@ impl RunningInbound {
 		ctx: &Arc<crate::AppContext>,
 		inbound: Box<dyn AbstractInbound>,
 		callback: InboundCallback,
+		tcp_admission: &TcpAdmission,
 		scope: Option<DropGuard>,
 	) -> Self {
 		let tag = inbound.tag().to_owned();
 		let (tx, rx) = oneshot::channel();
 		let context = ctx.clone();
+		let start = InboundStart {
+			callback,
+			tcp_admission: tcp_admission.clone(),
+			ready: Some(tx),
+		};
 		let task = ctx.spawn(async move {
-			let listen = inbound.listen(InboundStart {
-				callback,
-				ready: Some(tx),
-			});
+			let listen = inbound.listen(start);
 			// Ordinary listeners own their graceful drain. Only early transport
 			// dependencies have a separate, independently cancellable scope.
 			if let Some(_guard) = scope {
@@ -217,8 +231,7 @@ struct Counts {
 
 impl Default for TcpAdmission {
 	fn default() -> Self {
-		static GLOBAL: OnceLock<TcpAdmission> = OnceLock::new();
-		GLOBAL.get_or_init(|| Self::new(4096, 512)).clone()
+		Self::new(4096, 512)
 	}
 }
 
@@ -272,6 +285,17 @@ impl Drop for TcpPermit {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn default_admission_is_independent_per_owner() {
+		let first = TcpAdmission::default();
+		let second = TcpAdmission::default();
+		let source = "192.0.2.1".parse().unwrap();
+		assert_eq!((first.max_sessions, first.max_per_source), (4096, 512));
+		let _permits: Vec<_> = (0..512).map(|_| first.try_admit(source).unwrap()).collect();
+		assert!(first.try_admit(source).is_none());
+		assert!(second.try_admit(source).is_some());
+	}
 
 	#[tokio::test]
 	async fn shared_admission_releases_source_and_global_capacity_on_abort() {

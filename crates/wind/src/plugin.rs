@@ -391,6 +391,75 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn eager_tunnel_and_mixed_listener_share_only_their_own_app_budget() -> eyre::Result<()> {
+		use std::{io::ErrorKind, time::Duration};
+
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::{TcpListener, TcpStream},
+			sync::watch,
+		};
+
+		let upstream = TcpListener::bind("127.0.0.1:0").await?;
+		let tunnel = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+		let make_app = |extra: &str| -> eyre::Result<_> {
+			let mut cfg = local_config(&format!(
+				"  - type: mixed\n    tag: local\n    listen_addr: 127.0.0.1:0\n{extra}"
+			))?;
+			let ResolvedOutbound::Socks { opts, .. } = &mut cfg.outbounds[0] else {
+				unreachable!()
+			};
+			opts.addr = upstream.local_addr()?.to_string();
+			let ResolvedInboundOpts::Socks(opts, _) = &mut cfg.inbounds[0].opts else {
+				unreachable!()
+			};
+			let (tx, rx) = watch::channel(None);
+			opts.bound_addr = Some(tx);
+			let app = App::new()
+				.add_plugin(WindPlugin::new(cfg))
+				.set_tcp_admission(wind_core::TcpAdmission::new(1, 1));
+			Ok((app, rx))
+		};
+		let (first, mut local) = make_app(&format!(
+			r#"  - type: tunnel
+    tag: transport
+    listen_addr: {tunnel}
+    network: tcp
+    remote_addr: 127.0.0.1:9
+    outbound: upstream"#
+		))?;
+		let (second, mut other) = make_app("")?;
+		let handles = [first.handle(), second.handle()];
+		let probe = async {
+			let local = local.wait_for(Option::is_some).await?.unwrap();
+			let other = other.wait_for(Option::is_some).await?.unwrap();
+			// Hold the tunnel's single permit in a pending SOCKS handshake.
+			let _client = TcpStream::connect(tunnel).await?;
+			let _server = upstream.accept().await?;
+			let mut blocked = TcpStream::connect(local).await?;
+			match blocked.read(&mut [0]).await {
+				Ok(0) => {}
+				Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
+				result => panic!("mixed listener did not reject excess connection: {result:?}"),
+			}
+			let mut independent = TcpStream::connect(other).await?;
+			independent.write_all(&[5, 1, 0]).await?;
+			let mut reply = [0; 2];
+			independent.read_exact(&mut reply).await?;
+			assert_eq!(reply, [5, 0]);
+			for handle in handles {
+				handle.cancel();
+			}
+			Ok(())
+		};
+		tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::try_join!(first.run(), second.run(), probe)
+		})
+		.await??;
+		Ok(())
+	}
+
+	#[tokio::test]
 	async fn ready_socks_and_tunnel_release_both_ports_on_cancel() -> eyre::Result<()> {
 		let first = std::net::TcpListener::bind("127.0.0.1:0")?;
 		let socks = first.local_addr()?;

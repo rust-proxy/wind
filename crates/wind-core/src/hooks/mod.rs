@@ -90,6 +90,9 @@ pub enum Protocol {
 	Naive,
 	/// Fixed-target port forwarder (tunnel inbound).
 	Tunnel,
+	/// A third-party protocol identifier for connection hooks and flows.
+	/// It does not imply a rule-layer [`InboundType`](crate::rule::InboundType).
+	Custom(&'static str),
 }
 
 /// Per-connection context handed to [`ConnectionHooks`].

@@ -182,3 +182,40 @@ async fn host_cancellation_interrupts_startup_and_ready_apps_outlive_the_deadlin
 		assert_eq!(host.task_count(), 0);
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn one_host_future_can_stop_a_plugin_or_a_running_listener() {
+	for seconds in [1, 5] {
+		let sink = Arc::new(Sink::default());
+		let app = App::new()
+			.set_router(Policy)
+			.set_traffic_sink(sink.clone())
+			.add_plugin(SlowPlugin)
+			.add_inbound_with(|hooks, ctx| Sampling(ctx, hooks.stats.unwrap()));
+		let host = app.handle();
+		let start = Instant::now();
+		// This future starts during plugin build. Polling it after completion
+		// would panic, and restarting it after build would shift the deadline.
+		let shutdown = async { sleep(Duration::from_secs(seconds)).await };
+		if seconds == 1 {
+			app.run_until(shutdown).await.unwrap();
+			assert_eq!(sink.0.load(Ordering::Relaxed), 0);
+		} else {
+			let mut ready = false;
+			app.run_until_with_ready(shutdown, || ready = true).await.unwrap();
+			assert!(ready);
+			assert_eq!(sink.0.load(Ordering::Relaxed), 41);
+		}
+		let elapsed = Duration::from_secs(if seconds == 1 { 1 } else { 6 });
+		assert!(start.elapsed().abs_diff(elapsed) < Duration::from_millis(10));
+		assert!(host.is_cancelled() && host.task_count() == 0);
+	}
+}
+
+#[test]
+fn embedded_app_needs_no_os_signal_driver() {
+	let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+	let app = App::new().set_router(Policy);
+	let host = app.handle();
+	runtime.block_on(app.run_with_ready(|| host.cancel())).unwrap();
+}

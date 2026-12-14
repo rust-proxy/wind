@@ -63,7 +63,7 @@ const MAX_UDP_TUNNEL_SESSIONS: usize = 4096;
 /// Each accepted connection is handed to the dispatcher via
 /// [`InboundCallback::handle_tcpstream`] with the configured remote target.
 pub struct TunnelTcpInbound {
-	admission: wind_core::TcpAdmission,
+	admission: Option<wind_core::TcpAdmission>,
 	remote: TargetAddr,
 	tag: Arc<str>,
 	listener: TcpListener,
@@ -81,7 +81,7 @@ impl TunnelTcpInbound {
 		socket.set_nonblocking(true)?;
 		Ok(Self {
 			remote,
-			admission: wind_core::TcpAdmission::default(),
+			admission: None,
 			tag: "tunnel".into(),
 			listener: TcpListener::from_std(socket)?,
 			cancel,
@@ -94,7 +94,7 @@ impl TunnelTcpInbound {
 
 	/// Use a dedicated limit or share one with other TCP inbounds.
 	pub fn with_admission(mut self, admission: wind_core::TcpAdmission) -> Self {
-		self.admission = admission;
+		self.admission = Some(admission);
 		self
 	}
 
@@ -112,6 +112,7 @@ impl AbstractInbound for TunnelTcpInbound {
 
 	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		let listen_addr = self.local_addr()?;
+		let admission = self.admission.as_ref().unwrap_or_else(|| start.tcp_admission()).clone();
 		let cb = start.ready();
 		info!(
 			"[tunnel-tcp] listening on {listen} -> {remote:?}",
@@ -128,7 +129,7 @@ impl AbstractInbound for TunnelTcpInbound {
 				}
 				res = self.listener.accept() => match res {
 					Ok((stream, peer)) => {
-						let Some(permit) = self.admission.try_admit(peer.ip()) else { continue };
+						let Some(permit) = admission.try_admit(peer.ip()) else { continue };
 						let cb = cb.clone();
 						let target = self.remote.clone();
 						let ctx = FlowContext {

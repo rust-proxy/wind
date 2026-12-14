@@ -7,12 +7,14 @@ use tokio::{
 	time::timeout,
 };
 use wind_core::{
-	AbstractInbound, App, AppContext, BoxTcpStream, FlowContext, InboundStart, Outbound, Plugin, Protocol, RouteDecision,
-	RouteRequest, RoutedFlow, Router, Startup,
+	AbstractInbound, App, AppContext, BoxTcpStream, ConnInfo, ConnectionHooks, ConnectionPermit, FlowContext, InboundStart,
+	Outbound, Plugin, Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, Startup,
 	rule::NetworkType,
 	types::TargetAddr,
 	udp::{UdpChannels, UdpPacket, UdpStream},
 };
+
+const PROTOCOL: Protocol = Protocol::Custom("probe-v1");
 
 fn flow(network: NetworkType, port: u16) -> FlowContext {
 	FlowContext {
@@ -20,14 +22,25 @@ fn flow(network: NetworkType, port: u16) -> FlowContext {
 		network,
 		source: None,
 		inbound_tag: "probe".into(),
-		protocol: Protocol::Socks5,
+		protocol: PROTOCOL,
 		user: Some("alice".into()),
 		inbound_port: None,
 		inbound_type: None,
 	}
 }
 
+struct RequireProbe;
+
+#[async_trait]
+impl ConnectionHooks for RequireProbe {
+	async fn on_connect(&self, info: &ConnInfo) -> Result<ConnectionPermit, String> {
+		assert_eq!(info.protocol, PROTOCOL);
+		Ok(ConnectionPermit::default())
+	}
+}
+
 struct Probe {
+	hooks: Arc<dyn ConnectionHooks>,
 	ctx: Arc<AppContext>,
 	ready: Arc<Notify>,
 	done: Arc<Notify>,
@@ -38,6 +51,12 @@ impl AbstractInbound for Probe {
 	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		let callback = start.ready();
 		self.ready.notified().await;
+		let info = ConnInfo {
+			remote_addr: (Ipv4Addr::LOCALHOST, 5555).into(),
+			protocol: PROTOCOL,
+			conn_id: wind_core::hooks::next_conn_id(),
+		};
+		let _permit = self.hooks.on_connect(&info).await.unwrap();
 		let tcp = callback.clone();
 		let (mut client, stream) = duplex(8);
 		let (input, rx) = mpsc::channel(1);
@@ -90,7 +109,8 @@ struct Listeners(Arc<Notify>, Arc<Notify>);
 impl Plugin for Listeners {
 	async fn build(self, app: &mut Startup) -> eyre::Result<()> {
 		app.add_inbound_with_outbound("echo", |_, ctx| Idle(ctx));
-		app.add_inbound_with(move |_, ctx| Probe {
+		app.add_inbound_with(move |hooks, ctx| Probe {
+			hooks: hooks.connection.unwrap(),
 			ctx,
 			ready: self.0,
 			done: self.1,
@@ -105,6 +125,8 @@ impl Router for Policy {
 	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
 		let ctx = request.context();
 		assert_eq!(ctx.inbound_tag.as_ref(), "probe");
+		assert_eq!(ctx.protocol, PROTOCOL);
+		assert!(ctx.inbound_type.is_none());
 		assert_eq!(ctx.user, Some("alice".into()));
 		let port = if ctx.is_tcp() { 80 } else { 53 };
 		assert_eq!(ctx.target, TargetAddr::IPv4(Ipv4Addr::LOCALHOST, port));
@@ -116,7 +138,8 @@ struct Echo;
 
 #[async_trait]
 impl Outbound for Echo {
-	async fn handle_tcp(&self, _: RoutedFlow, mut stream: BoxTcpStream) -> eyre::Result<()> {
+	async fn handle_tcp(&self, flow: RoutedFlow, mut stream: BoxTcpStream) -> eyre::Result<()> {
+		assert_eq!(flow.routing_context().protocol, PROTOCOL);
 		let mut data = [0; 3];
 		stream.read_exact(&mut data).await?;
 		stream.write_all(&data).await?;
@@ -124,6 +147,7 @@ impl Outbound for Echo {
 	}
 
 	async fn handle_udp(&self, flow: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+		assert_eq!(flow.routing_context().protocol, PROTOCOL);
 		let packet = stream.rx.recv().await.unwrap();
 		assert_eq!(flow.forward_target(), &packet.target);
 		stream.tx.send(packet).await?;
@@ -137,6 +161,7 @@ async fn heterogeneous_listeners_submit_tcp_and_udp_from_cloned_callbacks() -> e
 	let done = Arc::new(Notify::new());
 	let app = App::new()
 		.add_plugin(Listeners(ready.clone(), done.clone()))
+		.add_connection_hooks(Arc::new(RequireProbe))
 		.set_router(Policy)
 		.add_outbound("echo", Arc::new(Echo));
 	let ctx = app.handle();

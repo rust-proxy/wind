@@ -24,7 +24,7 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::{
-	AbstractInbound, AppContext, AppHandle, Dispatcher, InboundCallback, Outbound, Router,
+	AbstractInbound, AppContext, AppHandle, Dispatcher, InboundCallback, Outbound, Router, TcpAdmission,
 	dispatcher::OutboundRegistry,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, UserTraffic},
 	inbound::RunningInbound,
@@ -88,12 +88,14 @@ pub struct App {
 	_cancel: tokio_util::sync::DropGuard,
 	steps: Vec<Step>,
 	startup_timeout: Duration,
+	tcp_admission: TcpAdmission,
 }
 
 /// Registration state borrowed by plugins while starting the application.
 /// The runtime retains the latest settings even if a plugin fails.
 pub struct Startup {
 	ctx: Arc<AppContext>,
+	tcp_admission: TcpAdmission,
 	bind_inbound: Option<BindInbound>,
 	conn_hooks: Vec<Arc<dyn ConnectionHooks>>,
 	traffic_sink: Option<Arc<dyn TrafficSink>>,
@@ -122,6 +124,7 @@ impl App {
 			handle,
 			steps: Vec::new(),
 			startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+			tcp_admission: TcpAdmission::default(),
 		}
 	}
 
@@ -204,6 +207,13 @@ impl App {
 		self
 	}
 
+	/// Set the default budget for all TCP listeners, including eager plugin
+	/// dependencies. Each app starts with 4096 sessions and 512 per source.
+	pub fn set_tcp_admission(mut self, admission: TcpAdmission) -> Self {
+		self.tcp_admission = admission;
+		self
+	}
+
 	/// Register [`Startup::set_shutdown_timeout`] in declaration order.
 	pub fn set_shutdown_timeout(self, timeout: Duration) -> Self {
 		self.configure(move |startup| startup.set_shutdown_timeout(timeout))
@@ -228,22 +238,41 @@ impl App {
 		self.configure(move |startup| startup.add_inbound_with_outbound(outbound, factory))
 	}
 
+	/// Run until the host cancels the [`AppHandle`]. No OS signal handlers
+	/// are installed. See [`Self::run_until`] for custom shutdown triggers.
+	///
 	/// All listeners are required. A startup failure or unexpected exit
 	/// shuts down the group and returns the offending tag and cause.
 	/// On normal cancellation, a shutdown timeout or an undelivered final
 	/// traffic report also returns an error.
 	pub async fn run(self) -> eyre::Result<()> {
-		self.run_with_ready(|| {}).await
+		self.run_until(std::future::pending()).await
 	}
 
 	/// Like [`Self::run`], invoking `on_ready` once every listener has called
 	/// [`InboundStart::ready`](crate::InboundStart::ready).
 	pub async fn run_with_ready(self, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
+		self.run_until_with_ready(std::future::pending(), on_ready).await
+	}
+
+	/// Shut down when the host future resolves or the handle is cancelled.
+	/// The same future is polled throughout plugin startup and serving.
+	pub async fn run_until(self, shutdown: impl Future<Output = ()> + Send) -> eyre::Result<()> {
+		self.run_until_with_ready(shutdown, || {}).await
+	}
+
+	/// Like [`Self::run_until`], with a callback once all listeners are ready.
+	pub async fn run_until_with_ready(
+		self,
+		shutdown_signal: impl Future<Output = ()> + Send,
+		on_ready: impl FnOnce() + Send,
+	) -> eyre::Result<()> {
 		let Self {
 			handle,
 			_cancel,
 			steps,
 			startup_timeout,
+			tcp_admission,
 		} = self;
 		eyre::ensure!(!startup_timeout.is_zero(), "startup_timeout must be greater than zero");
 		// Validate even the settings declared after an eager plugin without
@@ -255,9 +284,9 @@ impl App {
 		}
 		let deadline = tokio::time::sleep(startup_timeout).deadline();
 		let ctx = handle.context();
-		let mut signal = std::pin::pin!(crate::shutdown_signal());
+		let mut signal = std::pin::pin!(shutdown_signal);
 		let (tx, mut early) = mpsc::unbounded_channel();
-		let mut startup = Startup::new(ctx.clone(), tx);
+		let mut startup = Startup::new(ctx.clone(), tx, tcp_admission);
 		let mut running = Vec::new();
 		let mut result = Ok(());
 		for step in steps {
@@ -325,9 +354,10 @@ impl App {
 }
 
 impl Startup {
-	fn new(ctx: Arc<AppContext>, early: mpsc::UnboundedSender<RunningInbound>) -> Self {
+	fn new(ctx: Arc<AppContext>, early: mpsc::UnboundedSender<RunningInbound>, tcp_admission: TcpAdmission) -> Self {
 		Self {
 			ctx,
+			tcp_admission,
 			bind_inbound: None,
 			conn_hooks: Vec::new(),
 			traffic_sink: None,
@@ -465,7 +495,7 @@ impl Startup {
 		let (scope, guard) = self.ctx.child_scope();
 		let callback = bind(&self.registry, scope.clone(), fixed)?;
 		let inbound = factory(scope.clone())?;
-		let listener = RunningInbound::spawn(&scope, Box::new(inbound), callback, Some(guard));
+		let listener = RunningInbound::spawn(&scope, Box::new(inbound), callback, &self.tcp_admission, Some(guard));
 		self.early
 			.send(listener)
 			.map_err(|_| eyre::eyre!("startup supervisor stopped"))
@@ -532,6 +562,7 @@ impl Startup {
 	) -> eyre::Result<()> {
 		let Self {
 			ctx,
+			tcp_admission,
 			bind_inbound,
 			conn_hooks,
 			stats_collector,
@@ -567,7 +598,7 @@ impl Startup {
 		RunningInbound::wait_for_startup(running, deadline).await?;
 		for (callback, factory) in factories {
 			let inbound = factory(hooks.clone(), ctx.clone());
-			running.push(RunningInbound::spawn(&ctx, inbound, callback, None));
+			running.push(RunningInbound::spawn(&ctx, inbound, callback, &tcp_admission, None));
 			RunningInbound::wait_for_startup(running, deadline).await?;
 		}
 
@@ -1030,8 +1061,13 @@ mod tests {
 			let app = App::new().add_plugin(PendingPlugin(started.clone()));
 			let ctx = app.handle();
 			assert!(ctx.task_count() == 0);
+			let signal_dropped = tokio_util::sync::CancellationToken::new();
 			{
-				let mut run = std::pin::pin!(app.run());
+				let shutdown = async {
+					let _guard = signal_dropped.clone().drop_guard();
+					std::future::pending().await
+				};
+				let mut run = std::pin::pin!(app.run_until(shutdown));
 				tokio::select! {
 					_ = started.notified() => {}
 					_ = tokio::time::sleep(Duration::from_secs(1)) => panic!("plugin did not start"),
@@ -1043,6 +1079,7 @@ mod tests {
 					assert!(ctx.task_count() == 0);
 				}
 			}
+			assert!(signal_dropped.is_cancelled());
 			assert!(ctx.is_cancelled());
 			tokio::time::timeout(Duration::from_secs(1), ctx.wait()).await.unwrap();
 		}
@@ -1468,7 +1505,11 @@ mod tests {
 
 	#[test]
 	fn default_intervals_and_timeout() {
-		let app = Startup::new(AppHandle::new().context(), mpsc::unbounded_channel().0);
+		let app = Startup::new(
+			AppHandle::new().context(),
+			mpsc::unbounded_channel().0,
+			TcpAdmission::default(),
+		);
 		assert_eq!(app.sample_interval, Duration::from_secs(60));
 		assert_eq!(app.flush_interval, Duration::from_secs(60));
 		assert_eq!(app.shutdown_timeout, Duration::from_secs(10));

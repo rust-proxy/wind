@@ -107,7 +107,7 @@ impl InboundMode {
 }
 
 pub struct SocksInbound {
-	admission: wind_core::TcpAdmission,
+	admission: Option<wind_core::TcpAdmission>,
 	handshake_timeout: Duration,
 	mode: InboundMode,
 	dual_stack: Option<bool>,
@@ -149,6 +149,7 @@ impl AbstractInbound for SocksInbound {
 			let _ = tx.send_replace(Some(local_addr));
 		}
 		info!(target: "wind_boot", "inbound '{}' [{:?}] ({local_addr}) listening", self.opts.inbound_tag, self.mode);
+		let admission = self.admission.as_ref().unwrap_or_else(|| start.tcp_admission()).clone();
 		let cb = start.ready();
 		// Track per-connection tasks so shutdown can wait for them instead of
 		// leaving in-flight sessions to be killed by runtime teardown. Each
@@ -174,7 +175,7 @@ impl AbstractInbound for SocksInbound {
 						Ok(conn) => conn,
 					};
 
-					let Some(permit) = self.admission.try_admit(client_addr.ip()) else { continue };
+					let Some(permit) = admission.try_admit(client_addr.ip()) else { continue };
 					let handshake_timeout = self.handshake_timeout;
 					let Some(deadline) = Instant::now().checked_add(handshake_timeout) else { continue };
 					let opts = self.opts.clone();
@@ -257,7 +258,7 @@ impl AbstractInbound for SocksInbound {
 impl SocksInbound {
 	/// Use a dedicated limit or share one with other TCP inbounds.
 	pub fn with_admission(mut self, admission: wind_core::TcpAdmission) -> Self {
-		self.admission = admission;
+		self.admission = Some(admission);
 		self
 	}
 
@@ -285,7 +286,7 @@ impl SocksInbound {
 	// `async`. Callers update from `.await` to plain call.
 	pub fn new(opts: SocksInboundOpt, cancel: CancellationToken) -> Self {
 		Self {
-			admission: wind_core::TcpAdmission::default(),
+			admission: None,
 			handshake_timeout: Duration::from_secs(15),
 			opts: Arc::new(opts),
 			mode: InboundMode::Socks5,
