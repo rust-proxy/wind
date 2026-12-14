@@ -1,7 +1,7 @@
 // Real QUIC, including the production TUIC dialer, decoder and admission hooks.
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 use uuid::Uuid;
-use wind_core::{ConnInfo, ConnectDecision, ConnectMode, ConnectRequest, ConnectionHooks, UserId};
+use wind_core::{ConnInfo, ConnectionPermit, ConnectMode, ConnectRequest, ConnectionHooks, UserId};
 
 use super::*;
 use crate::{
@@ -30,9 +30,9 @@ impl TuicAuthenticator for Observer {
 
 #[async_trait]
 impl ConnectionHooks for Observer {
-	async fn on_authenticated(&self, _: &ConnInfo, user: &UserId) -> ConnectDecision {
+	async fn on_authenticated(&self, _: &ConnInfo, user: &UserId) -> Result<ConnectionPermit, String> {
 		self.1.send(Event::Admitted(user.clone())).unwrap();
-		ConnectDecision::Accept
+		Ok(ConnectionPermit::default())
 	}
 }
 

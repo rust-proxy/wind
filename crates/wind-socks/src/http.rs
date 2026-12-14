@@ -11,9 +11,9 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{net::TcpStream, task::JoinSet};
-use wind_core::{FlowContext, InboundCallback, UserId, types::TargetAddr};
+use wind_core::{FlowContext, InboundCallback, types::TargetAddr};
 
-use crate::inbound::{SocksInboundOpt, dispatch_tcp};
+use crate::inbound::{SessionAdmission, SocksInboundOpt, dispatch_tcp};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -97,25 +97,28 @@ pub(super) async fn serve(
 	cb: InboundCallback,
 	ctx: FlowContext,
 	opts: &SocksInboundOpt,
-	record_auth: impl Fn(&UserId) + Sync,
+	admission: &mut SessionAdmission<'_>,
 	handshake_timeout: std::time::Duration,
 ) -> eyre::Result<()> {
 	// The connection owns its upstream drivers. Dropping it cancels the
 	// drivers even if a client disconnects in the middle of a streamed body.
 	let drivers = Mutex::new(JoinSet::new());
 	let phase = Mutex::new(HttpPhase::Forwarding);
+	let admission = tokio::sync::Mutex::new(admission);
 	let service = service_fn(|mut req: Request<Incoming>| {
 		let cb = cb.clone();
 		let mut ctx = ctx.clone();
-		let (drivers, phase, record_auth) = (&drivers, &phase, &record_auth);
+		let (drivers, phase, admission) = (&drivers, &phase, &admission);
 		async move {
 			if let Some(auth) = &opts.authenticator {
 				if let Some((user, pass)) = credentials(req.headers()) {
-					ctx.user = tokio::time::timeout(handshake_timeout, auth.authenticate(&user, &pass))
-						.await
-						.unwrap_or(None);
+					ctx.user = tokio::time::timeout(handshake_timeout, async {
+						admission.lock().await.authenticate(auth.as_ref(), &user, &pass).await
+					})
+					.await
+					.unwrap_or(None);
 				}
-				let Some(user) = &ctx.user else {
+				if ctx.user.is_none() {
 					let mut res = empty(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
 					// Do not retain an unauthenticated keep-alive connection to
 					// drain a body.
@@ -124,8 +127,7 @@ pub(super) async fn serve(
 					res.headers_mut()
 						.insert(header::PROXY_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"Wind\""));
 					return Ok::<_, Infallible>(res);
-				};
-				record_auth(user);
+				}
 			}
 			let connect = req.method() == Method::CONNECT;
 			let Some(target) = destination(req.uri(), connect) else {

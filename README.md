@@ -125,6 +125,8 @@ Before starting an application, save [`let handle = app.handle()`](crates/wind-c
 
 To start a transport dependency during plugin setup, register its router and outbounds first. Call `startup.start_dependency(Some(name), factory)?` for a fixed outbound or pass `None` to route traffic. Wind creates a child scope and passes its `Arc<AppContext>` to the factory. Use `TunnelTcpInbound::bind` to reserve a port during setup or `from_socket` to supply a bound socket.
 
+[`ConnectionHooks::on_connect` and `on_authenticated`](crates/wind-core/src/hooks/mod.rs) return `Result<ConnectionPermit, String>`. Return `Err(reason)` to reject a connection or `Ok(ConnectionPermit::default())` to allow it without reserving resources. Use [`ConnectionPermit::new(move || ...)`](crates/wind-test/examples/hooks.rs) to release a reservation on drop, including when a later hook rejects the connection or the operation is cancelled. Use `on_disconnect` for notifications.
+
 Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy. For [routed TCP dials](crates/wind-core/src/connector.rs), set `ConnectRequest.destination` to `ConnectTarget::Routed(&flow)` and dial `request.target()`. Use `RoutedFlow::direct(ctx)` only when deliberately bypassing routing.
 
 [`App::set_flush_interval` and `App::set_sample_interval`](crates/wind-core/src/app.rs) now operate independently. Both default to 60 seconds. Set both to keep the same custom interval. `App::run` and `run_with_ready` return an error if shutdown times out or the final traffic report exhausts its retries. Earlier application errors take precedence.

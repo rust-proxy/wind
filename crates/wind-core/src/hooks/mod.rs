@@ -3,8 +3,8 @@
 //!
 //! * **Traffic statistics** — a central, lock-free [`StatsCollector`] written
 //!   as bytes flow, drained periodically to a [`TrafficSink`].
-//! * **Connection management** — [`ConnectionHooks`] lifecycle callbacks with a
-//!   veto ([`ConnectDecision`]) for per-user limits.
+//! * **Connection management** — [`ConnectionHooks`] admit connections and
+//!   grant [`ConnectionPermit`]s for the lifetime of each connection.
 
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -101,16 +101,28 @@ pub struct ConnInfo {
 	pub conn_id: u64,
 }
 
-/// A [`ConnectionHooks`] veto.
-#[derive(Clone, Debug)]
-pub enum ConnectDecision {
-	Accept,
-	Reject(String),
+/// A connection's reservation. Dropping it releases the reservation
+/// synchronously, including when a later hook rejects the connection or a task
+/// is cancelled. Use [`ConnectionPermit::default()`] to admit without reserving
+/// resources.
+#[must_use = "keep the permit until the connection ends"]
+#[derive(Default)]
+pub struct ConnectionPermit(Option<Box<dyn FnOnce() + Send>>);
+
+impl ConnectionPermit {
+	/// Register a nonblocking release action. Hooks that suspend after
+	/// reserving resources should create the permit before their first
+	/// subsequent await.
+	pub fn new(release: impl FnOnce() + Send + 'static) -> Self {
+		Self(Some(Box::new(release)))
+	}
 }
 
-impl ConnectDecision {
-	pub fn is_accept(&self) -> bool {
-		matches!(self, ConnectDecision::Accept)
+impl Drop for ConnectionPermit {
+	fn drop(&mut self) {
+		if let Some(release) = self.0.take() {
+			release();
+		}
 	}
 }
 
@@ -119,17 +131,20 @@ impl ConnectDecision {
 pub trait ConnectionHooks: Send + Sync + 'static {
 	/// A new connection was accepted (post-handshake, pre-auth — no `UserId`
 	/// yet). Reject to drop it.
-	async fn on_connect(&self, _info: &ConnInfo) -> ConnectDecision {
-		ConnectDecision::Accept
+	async fn on_connect(&self, _info: &ConnInfo) -> Result<ConnectionPermit, String> {
+		Ok(ConnectionPermit::default())
 	}
 
-	/// The connection authenticated as `user`. Reject to drop it (e.g. a
-	/// per-user concurrent-connection limit).
-	async fn on_authenticated(&self, _info: &ConnInfo, _user: &UserId) -> ConnectDecision {
-		ConnectDecision::Accept
+	/// Called once per verified identity on a connection, before publishing it.
+	/// Reject to drop the connection (e.g. a per-user concurrent-connection
+	/// limit).
+	async fn on_authenticated(&self, _info: &ConnInfo, _user: &UserId) -> Result<ConnectionPermit, String> {
+		Ok(ConnectionPermit::default())
 	}
 
-	/// The connection closed. `user` is `None` if it never authenticated.
+	/// Best-effort notification after connection admission. `user` is the last
+	/// admitted identity, or `None` if there was none. Keep resource cleanup in
+	/// the permit because rejection or cancellation can skip this notification.
 	async fn on_disconnect(&self, _info: &ConnInfo, _user: Option<&UserId>) {}
 }
 
@@ -174,24 +189,34 @@ pub fn next_conn_id() -> u64 {
 /// disconnect fans out to all.
 pub struct FanOutConnectionHooks(pub Vec<Arc<dyn ConnectionHooks>>);
 
+impl FanOutConnectionHooks {
+	async fn admit(&self, info: &ConnInfo, user: Option<&UserId>) -> Result<ConnectionPermit, String> {
+		let mut permits = Vec::new();
+		for hook in &self.0 {
+			let permit = match user {
+				None => hook.on_connect(info).await?,
+				Some(user) => hook.on_authenticated(info, user).await?,
+			};
+			if permit.0.is_some() {
+				permits.push(permit);
+			}
+		}
+		Ok(if permits.is_empty() {
+			ConnectionPermit::default()
+		} else {
+			ConnectionPermit::new(move || drop(permits))
+		})
+	}
+}
+
 #[async_trait]
 impl ConnectionHooks for FanOutConnectionHooks {
-	async fn on_connect(&self, info: &ConnInfo) -> ConnectDecision {
-		for h in &self.0 {
-			if let ConnectDecision::Reject(r) = h.on_connect(info).await {
-				return ConnectDecision::Reject(r);
-			}
-		}
-		ConnectDecision::Accept
+	async fn on_connect(&self, info: &ConnInfo) -> Result<ConnectionPermit, String> {
+		self.admit(info, None).await
 	}
 
-	async fn on_authenticated(&self, info: &ConnInfo, user: &UserId) -> ConnectDecision {
-		for h in &self.0 {
-			if let ConnectDecision::Reject(r) = h.on_authenticated(info, user).await {
-				return ConnectDecision::Reject(r);
-			}
-		}
-		ConnectDecision::Accept
+	async fn on_authenticated(&self, info: &ConnInfo, user: &UserId) -> Result<ConnectionPermit, String> {
+		self.admit(info, Some(user)).await
 	}
 
 	async fn on_disconnect(&self, info: &ConnInfo, user: Option<&UserId>) {
@@ -210,14 +235,22 @@ mod tests {
 	struct Rejecter;
 	#[async_trait]
 	impl ConnectionHooks for Rejecter {
-		async fn on_connect(&self, _i: &ConnInfo) -> ConnectDecision {
-			ConnectDecision::Reject("nope".into())
+		async fn on_connect(&self, _i: &ConnInfo) -> Result<ConnectionPermit, String> {
+			Err("nope".into())
 		}
 	}
 
 	struct Counter(Arc<AtomicUsize>);
 	#[async_trait]
 	impl ConnectionHooks for Counter {
+		async fn on_connect(&self, _info: &ConnInfo) -> Result<ConnectionPermit, String> {
+			let count = self.0.clone();
+			count.fetch_add(1, Ordering::Relaxed);
+			Ok(ConnectionPermit::new(move || {
+				count.fetch_sub(1, Ordering::Relaxed);
+			}))
+		}
+
 		async fn on_disconnect(&self, _i: &ConnInfo, _u: Option<&UserId>) {
 			self.0.fetch_add(1, Ordering::Relaxed);
 		}
@@ -232,9 +265,16 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn fanout_rejects_if_any_rejects() {
-		let hooks = FanOutConnectionHooks(vec![Arc::new(Counter(Arc::new(AtomicUsize::new(0)))), Arc::new(Rejecter)]);
-		assert!(!hooks.on_connect(&info()).await.is_accept());
+	async fn fanout_retains_all_permits_and_rolls_back_on_rejection() {
+		let count = Arc::new(AtomicUsize::new(0));
+		let mut hooks = FanOutConnectionHooks(vec![Arc::new(Counter(count.clone())), Arc::new(Counter(count.clone()))]);
+		let accepted = hooks.on_connect(&info()).await.unwrap();
+		assert_eq!(count.load(Ordering::Relaxed), 2);
+		hooks.0.push(Arc::new(Rejecter));
+		assert_eq!(hooks.on_connect(&info()).await.err().as_deref(), Some("nope"));
+		assert_eq!(count.load(Ordering::Relaxed), 2);
+		drop(accepted);
+		assert_eq!(count.load(Ordering::Relaxed), 0);
 	}
 
 	#[tokio::test]

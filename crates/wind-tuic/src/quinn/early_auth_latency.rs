@@ -24,9 +24,9 @@ impl TuicAuthenticator for Timing {
 
 #[async_trait]
 impl ConnectionHooks for Timing {
-	async fn on_authenticated(&self, _: &ConnInfo, _: &UserId) -> ConnectDecision {
+	async fn on_authenticated(&self, _: &ConnInfo, _: &UserId) -> Result<ConnectionPermit, String> {
 		self.0.send(Instant::now()).unwrap();
-		ConnectDecision::Accept
+		Ok(ConnectionPermit::default())
 	}
 }
 

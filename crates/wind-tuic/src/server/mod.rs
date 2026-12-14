@@ -14,7 +14,7 @@
 use std::{
 	future::Future,
 	net::SocketAddr,
-	sync::{Arc, OnceLock},
+	sync::{Arc, Mutex, OnceLock},
 	time::Duration,
 };
 
@@ -28,7 +28,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument as _, error, info, warn};
 use uuid::Uuid;
 use wind_core::{
-	ConnInfo, ConnectDecision, FlowContext, InboundCallback, InboundHooks, Protocol, StatsCollector, UserId,
+	ConnInfo, ConnectionPermit, FlowContext, InboundCallback, InboundHooks, Protocol, StatsCollector, UserId,
 	rule::NetworkType,
 	udp::{UdpPacket, UdpStream as CoreUdpStream},
 };
@@ -171,6 +171,9 @@ struct InboundCtx<C: QuicConnection> {
 	/// stream, datagram, relay — carries the user, not just the auth line.
 	conn_span: tracing::Span,
 	auth: watch::Sender<AuthState<UserId>>,
+	/// Installed only by the winning authentication turn. Stream tasks share
+	/// this context, but the connection owns the lifetime of the reservation.
+	auth_permit: Mutex<ConnectionPermit>,
 	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
 	udp_sessions: Cache<u16, UdpSession<C>>,
@@ -249,6 +252,30 @@ impl<C: QuicConnection> InboundCtx<C> {
 	}
 }
 
+/// Revoke pending authentication even if the server future itself is dropped
+/// while a child task still holds the shared context.
+struct ConnectionGuard<'a, C: QuicConnection> {
+	connection: &'a InboundCtx<C>,
+	acceptors: CancellationToken,
+}
+
+impl<C: QuicConnection> ConnectionGuard<'_, C> {
+	fn stop(&self) {
+		self.connection.finish_authentication();
+		self.acceptors.cancel();
+		self.connection.udp_root_cancel.cancel();
+	}
+}
+
+impl<C: QuicConnection> Drop for ConnectionGuard<'_, C> {
+	fn drop(&mut self) {
+		self.stop();
+		// Release after draining requests, outside the auth and permit locks.
+		let permit = std::mem::take(&mut *self.connection.auth_permit.lock().unwrap());
+		drop(permit);
+	}
+}
+
 /// A credential turn stays bound to the connection that admitted it across
 /// every await. Results are checked again under the watch lock.
 struct AuthAttempt<'a, C: QuicConnection> {
@@ -272,13 +299,14 @@ impl<C: QuicConnection> AuthAttempt<'_, C> {
 		}
 	}
 
-	fn publish_identity(&self, user: UserId) -> bool {
+	fn publish_identity(&self, user: UserId, mut permit: ConnectionPermit) -> bool {
 		let connection = self.connection;
 		connection.auth.send_if_modified(|state| {
 			if !state.publish(&self.turn, user.clone()) {
 				return false;
 			}
 			// Registration and publication share the watch lock with teardown.
+			*connection.auth_permit.lock().unwrap() = std::mem::take(&mut permit);
 			if let Some(active) = &connection.active {
 				active.register(connection.conn_info.conn_id, user, connection.conn_cancel.clone());
 			}
@@ -499,14 +527,31 @@ pub async fn serve_connection_with_gc<C>(
 	let conn_span = tracing::Span::current();
 	conn_span.record("id", conn_info.conn_id);
 
-	// Connection-level veto (pre-auth — no UserId yet).
-	if let Some(ch) = &hooks.connection
-		&& let ConnectDecision::Reject(reason) = ch.on_connect(&conn_info).await
-	{
-		info!("connection rejected by hook: {reason}");
-		conn.close(0, b"rejected");
-		return;
-	}
+	// Share the authentication deadline with pre-auth admission.
+	let auth_started = tokio::time::Instant::now();
+	let connection_permit = if let Some(ch) = &hooks.connection {
+		tokio::select! {
+			_ = cancel.cancelled() => {
+				conn.close(0, b"server shutdown");
+				return;
+			}
+			_ = conn.closed() => return,
+			decision = tokio::time::timeout(auth_timeout, ch.on_connect(&conn_info)) => match decision {
+				Ok(Ok(permit)) => permit,
+				Ok(Err(reason)) => {
+					info!("connection rejected by hook: {reason}");
+					conn.close(0, b"rejected");
+					return;
+				}
+				Err(_) => {
+					conn.close(0, b"auth timeout");
+					return;
+				}
+			}
+		}
+	} else {
+		ConnectionPermit::default()
+	};
 
 	let udp_root_cancel = cancel.child_token();
 
@@ -531,6 +576,7 @@ pub async fn serve_connection_with_gc<C>(
 		conn_span,
 		traffic_baseline: OnceLock::new(),
 		auth: watch::Sender::new(AuthState::initial()),
+		auth_permit: Mutex::default(),
 		authenticator,
 		auth_timeout,
 		udp_sessions,
@@ -542,23 +588,29 @@ pub async fn serve_connection_with_gc<C>(
 		conn_cancel: cancel.clone(),
 	});
 
+	let acceptor_cancel = cancel.child_token();
+	let guard = ConnectionGuard {
+		connection: &connection,
+		acceptors: acceptor_cancel.clone(),
+	};
+
 	// Per-connection HTTP/3 masquerade router: a parked `run_masquerade` task
 	// plus two channels the acceptor loops feed. `None` when masquerade is
 	// disabled. The router becomes active once any stream classifies as h3 so
 	// the auth-timeout guard knows not to close what is actually an HTTP/3
 	// connection.
-	let h3 = spawn_h3_router(connection.conn.clone(), masq, cancel.clone());
+	let h3 = spawn_h3_router(connection.conn.clone(), masq, acceptor_cancel.clone());
 
 	// Authentication timeout: close the connection if it never authenticated
 	// AND never turned out to be an HTTP/3 (masquerade) connection.
 	{
 		let conn_auth = connection.clone();
-		let auth_cancel = cancel.clone();
+		let auth_cancel = acceptor_cancel.clone();
 		let h3_phase = h3.as_ref().map(|router| router.phase.subscribe());
 		tokio::spawn(
 			async move {
 				tokio::select! {
-					_ = tokio::time::sleep(auth_timeout) => {
+					_ = tokio::time::sleep(auth_timeout.saturating_sub(auth_started.elapsed())) => {
 						if !h3_phase.as_ref().is_some_and(|phase| *phase.borrow() == H3Phase::Active)
 							&& conn_auth.close_pending_auth(None, b"auth timeout")
 						{
@@ -576,11 +628,6 @@ pub async fn serve_connection_with_gc<C>(
 	// Count accept loops as well as their children: an accept already in
 	// progress can still spawn a request-count writer during cancellation.
 	let requests = TaskTracker::new();
-
-	// One cancellation token shared by all acceptor tasks; fired after the
-	// parent loop exits so `InboundCtx` (with its per-connection UDP session
-	// cache) is dropped instead of leaking until server shutdown.
-	let acceptor_cancel = cancel.child_token();
 
 	// Datagram acceptor. Classify each datagram by its first two bytes: TUIC
 	// datagrams (heartbeat / native-mode UDP) are handled inline pre-auth (so
@@ -726,9 +773,7 @@ pub async fn serve_connection_with_gc<C>(
 		}
 		// Revoke outstanding credential turns before any asynchronous UDP
 		// cleanup.
-		connection.finish_authentication();
-		acceptor_cancel.cancel();
-		connection.udp_root_cancel.cancel();
+		guard.stop();
 		requests.close();
 		requests.wait().await;
 	};
@@ -737,6 +782,8 @@ pub async fn serve_connection_with_gc<C>(
 	tokio::join!(drain, run_traffic_sampler(&connection));
 	connection.udp_sessions.invalidate_all();
 	connection.udp_sessions.run_pending_tasks().await;
+	drop(guard);
+	drop(connection_permit);
 
 	// Connection lifecycle: notify the disconnect hook (user is `None` if the
 	// connection never authenticated).
@@ -997,19 +1044,24 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 	// per-user concurrent-connection limit). A rejected connection is closed
 	// and never publishes its auth state, so `ensure_authed` drops all
 	// subsequent streams.
-	if let Some(ch) = &connection.hooks.connection
-		&& let ConnectDecision::Reject(reason) = ch.on_authenticated(&connection.conn_info, &user).await
-	{
-		info!(uuid = %uuid, "authenticated user rejected by hook: {}", reason);
-		attempt.abort(b"rejected");
-		return Ok(());
-	}
+	let permit = if let Some(ch) = &connection.hooks.connection {
+		match ch.on_authenticated(&connection.conn_info, &user).await {
+			Ok(permit) => permit,
+			Err(reason) => {
+				info!(uuid = %uuid, "authenticated user rejected by hook: {}", reason);
+				attempt.abort(b"rejected");
+				return Ok(());
+			}
+		}
+	} else {
+		ConnectionPermit::default()
+	};
 
 	if connection.hooks.stats.is_some() {
 		let baseline = connection.conn.byte_stats().await.unwrap_or_default();
 		let _ = connection.traffic_baseline.set(baseline);
 	}
-	if attempt.publish_identity(user.clone()) {
+	if attempt.publish_identity(user.clone(), permit) {
 		connection.conn_span.record("user", tracing::field::display(&user));
 		info!(uuid = %uuid, "authenticated");
 	}
@@ -1487,6 +1539,24 @@ pub(super) mod tests {
 		release: Notify,
 	}
 
+	#[derive(Default)]
+	struct Reservations(Arc<AtomicUsize>);
+
+	#[async_trait::async_trait]
+	impl ConnectionHooks for Reservations {
+		async fn on_connect(&self, _: &ConnInfo) -> Result<ConnectionPermit, String> {
+			let count = self.0.clone();
+			count.fetch_add(1, Ordering::SeqCst);
+			Ok(ConnectionPermit::new(move || {
+				count.fetch_sub(1, Ordering::SeqCst);
+			}))
+		}
+
+		async fn on_authenticated(&self, info: &ConnInfo, _: &UserId) -> Result<ConnectionPermit, String> {
+			self.on_connect(info).await
+		}
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn connection_waits_for_final_wire_counters() {
 		for peer_close in [false, true] {
@@ -1499,6 +1569,7 @@ pub(super) mod tests {
 				..Default::default()
 			};
 			let stats = Arc::new(StatsCollector::new());
+			let reservations = Arc::new(Reservations::default());
 			let cancel = CancellationToken::new();
 			let mut task = tokio::spawn(serve_connection(
 				conn,
@@ -1509,6 +1580,7 @@ pub(super) mod tests {
 				cancel.clone(),
 				None,
 				InboundHooks {
+					connection: Some(reservations.clone()),
 					stats: Some(stats.clone()),
 					..Default::default()
 				},
@@ -1528,8 +1600,14 @@ pub(super) mod tests {
 			traffic.closed.cancel();
 			tokio::time::timeout(limit, traffic.sampling.notified()).await.unwrap();
 			assert!(tokio::time::timeout(limit, &mut task).await.is_err(), "final read is blocked");
+			assert_eq!(
+				reservations.0.load(Ordering::SeqCst),
+				2,
+				"both permits must survive the drain"
+			);
 			traffic.release.notify_one();
 			tokio::time::timeout(limit, task).await.unwrap().unwrap();
+			assert_eq!(reservations.0.load(Ordering::SeqCst), 0);
 			let row = stats.snapshot_user(&UserId::new(traffic.user.into_bytes())).unwrap();
 			assert_eq!((row.upload, row.download), (41, 73));
 		}
@@ -1640,6 +1718,7 @@ pub(super) mod tests {
 			conn_span: tracing::Span::none(),
 			traffic_baseline: OnceLock::new(),
 			auth: watch::Sender::new(AuthState::Authenticated(UserId::from("test-user"))),
+			auth_permit: Mutex::default(),
 			authenticator: Arc::new(crate::StaticTuicAuth::default()),
 			auth_timeout: Duration::from_secs(1),
 			udp_sessions: Cache::builder()
@@ -2114,6 +2193,7 @@ pub(super) mod tests {
 			conn_span: tracing::Span::none(),
 			traffic_baseline: OnceLock::new(),
 			auth: watch::Sender::new(AuthState::initial()),
+			auth_permit: Mutex::default(),
 			authenticator: auth,
 			auth_timeout: Duration::from_secs(1),
 			udp_sessions: Cache::builder().max_capacity(MAX_UDP_SESSIONS_PER_CONN).build(),
@@ -2144,11 +2224,11 @@ pub(super) mod tests {
 			ctx.active = Some(active.clone());
 			let attempt = ctx.claim_authentication().await.unwrap();
 			if publish_first {
-				assert!(attempt.publish_identity(user.clone()));
+				assert!(attempt.publish_identity(user.clone(), ConnectionPermit::default()));
 				assert_eq!(active.count_for(&user), 1);
 			}
 			ctx.finish_authentication();
-			assert!(!attempt.publish_identity(user.clone()));
+			assert!(!attempt.publish_identity(user.clone(), ConnectionPermit::default()));
 			assert_eq!(active.count_for(&user), 0);
 			assert_eq!(ctx.user(), publish_first.then(|| user.clone()));
 			assert!(!ensure_authed(&ctx).await);
@@ -2277,8 +2357,8 @@ pub(super) mod tests {
 		struct RejectUser;
 		#[async_trait::async_trait]
 		impl ConnectionHooks for RejectUser {
-			async fn on_authenticated(&self, _info: &ConnInfo, _user: &UserId) -> ConnectDecision {
-				ConnectDecision::Reject("connection limit".into())
+			async fn on_authenticated(&self, _info: &ConnInfo, _user: &UserId) -> Result<ConnectionPermit, String> {
+				Err("connection limit".into())
 			}
 		}
 
@@ -2308,10 +2388,10 @@ pub(super) mod tests {
 
 	#[async_trait::async_trait]
 	impl ConnectionHooks for CountingConnectionHooks {
-		async fn on_authenticated(&self, _info: &ConnInfo, _user: &UserId) -> ConnectDecision {
+		async fn on_authenticated(&self, _info: &ConnInfo, _user: &UserId) -> Result<ConnectionPermit, String> {
 			self.authenticated.fetch_add(1, Ordering::SeqCst);
 			tokio::task::yield_now().await;
-			ConnectDecision::Accept
+			Ok(ConnectionPermit::default())
 		}
 	}
 

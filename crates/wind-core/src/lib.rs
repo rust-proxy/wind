@@ -21,7 +21,7 @@ pub use context::{AppContext, AppHandle};
 pub use dispatcher::{Dispatcher, InboundCallback, RouteAction, RouteDecision, RouteRequest, Router};
 pub use flow::{FlowContext, RoutedFlow};
 pub use hooks::{
-	ConnInfo, ConnectDecision, ConnectionHooks, InboundHooks, Protocol, StatsCollector, TrafficSink, UserId, UserTraffic,
+	ConnInfo, ConnectionHooks, ConnectionPermit, InboundHooks, Protocol, StatsCollector, TrafficSink, UserId, UserTraffic,
 };
 pub use inbound::*;
 pub use interface::*;

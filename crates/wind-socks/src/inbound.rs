@@ -1,4 +1,5 @@
 use std::{
+	collections::{HashMap, hash_map::Entry},
 	net::{Ipv4Addr, SocketAddr},
 	sync::Arc,
 	time::Duration,
@@ -15,8 +16,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, error, info, warn};
 use wind_core::{
-	AbstractInbound, ConnInfo, ConnectDecision, FlowContext, InboundCallback, InboundHooks, InboundStart, Protocol,
-	StatsCollector, UserId,
+	AbstractInbound, ConnInfo, ConnectionHooks, ConnectionPermit, FlowContext, InboundCallback, InboundHooks, InboundStart,
+	Protocol, StatsCollector, UserId,
 	hooks::{CountingStream, next_conn_id},
 	rule::{InboundType, NetworkType},
 	tcp::AbstractTcpStream,
@@ -198,33 +199,29 @@ impl AbstractInbound for SocksInbound {
 							// Pre-auth connection veto — no identity exists yet, so
 							// it is reported as a plain accept/reject and never as a
 							// disconnected session.
-							if let Some(ch) = &opts.hooks.connection {
+							let hooks = opts.hooks.connection.as_deref();
+							let connection_permit = if let Some(ch) = hooks {
 								tokio::select! {
 									_ = conn_cancel.cancelled() => return,
 									decision = timeout_at(deadline, ch.on_connect(&conn_info)) => match decision {
-										Ok(ConnectDecision::Accept) => (),
-										Ok(ConnectDecision::Reject(reason)) => {
+										Ok(Ok(permit)) => permit,
+										Ok(Err(reason)) => {
 											info!(target: "socks_in_handler", "connection from {} rejected by hook: {}", client_addr, reason);
 											return;
 										}
 										Err(_) => return,
 									}
 								}
-							}
-
-							// The identity only exists inside the session, which
-							// cancellation may drop mid-flight; record it here so the
-							// disconnect hook below still reports who the session was,
-							// whatever ends it.
-							let authenticated: std::sync::Mutex<Option<UserId>> = std::sync::Mutex::new(None);
-							let record_auth = |id: &UserId| {
-								*authenticated.lock().unwrap() = Some(id.clone());
+							} else {
+								ConnectionPermit::default()
 							};
-
-							// The disconnect hook is cloned out of `opts` first: the
-							// session future below borrows `opts`, so `opts` itself is
-							// gone by the time the post-select hook runs.
-							let connection_hooks = opts.hooks.connection.clone();
+							// Retain admitted identities across cancellation of the session.
+							let mut admission = SessionAdmission {
+								info: &conn_info,
+								hooks,
+								permits: HashMap::new(),
+								last_user: None,
+							};
 
 							let result = tokio::select! {
 								_ = conn_cancel.cancelled() => {
@@ -232,7 +229,7 @@ impl AbstractInbound for SocksInbound {
 									Ok(())
 								}
 								res = handle_session(
-									opts, stream, client_addr, cb, protocol, record_auth, max_packet_size,
+									&opts, stream, client_addr, cb, protocol, &mut admission, max_packet_size,
 									dual_stack, deadline, handshake_timeout,
 								) => res,
 							};
@@ -240,12 +237,10 @@ impl AbstractInbound for SocksInbound {
 								error!(target: "socks_in_handler" , "{:}", err);
 							}
 
-							// Connection lifecycle: the hook runs on every exit path —
-							// normal completion, error, or cancellation — so a shutdown
-							// that aborts an in-flight session is still observable.
-							if let Some(ch) = &connection_hooks {
-								let user = authenticated.lock().unwrap().clone();
-								ch.on_disconnect(&conn_info, user.as_ref()).await;
+							drop(admission.permits);
+							drop(connection_permit);
+							if let Some(ch) = hooks {
+								ch.on_disconnect(&conn_info, admission.last_user.as_ref()).await;
 							}
 						}
 						.in_current_span(),
@@ -315,19 +310,51 @@ pub(crate) async fn dispatch_tcp(
 	}
 }
 
+/// HTTP keep-alive requests may switch identities. Check credentials on every
+/// request but reserve at most one slot for each identity on this connection.
+pub(super) struct SessionAdmission<'a> {
+	info: &'a ConnInfo,
+	hooks: Option<&'a dyn ConnectionHooks>,
+	permits: HashMap<UserId, ConnectionPermit>,
+	last_user: Option<UserId>,
+}
+
+impl SessionAdmission<'_> {
+	pub(super) async fn authenticate(&mut self, auth: &dyn UserPassAuthenticator, name: &str, pass: &str) -> Option<UserId> {
+		let user = auth.authenticate(name, pass).await?;
+		if let Some(hooks) = self.hooks {
+			if let Entry::Vacant(entry) = self.permits.entry(user.clone()) {
+				match hooks.on_authenticated(self.info, &user).await {
+					Ok(permit) => entry.insert(permit),
+					Err(reason) => {
+						info!(target: "socks_in_handler", "authenticated connection rejected by hook: {reason}");
+						return None;
+					}
+				};
+			}
+			self.last_user = Some(user.clone());
+		}
+		Some(user)
+	}
+}
+
 enum Socks5Admission {
 	Rejected,
 	Admitted { stream: TcpStream, user: Option<UserId> },
 }
 
-async fn negotiate_socks5(mut stream: TcpStream, opts: &SocksInboundOpt) -> eyre::Result<Socks5Admission> {
+async fn negotiate_socks5(
+	mut stream: TcpStream,
+	opts: &SocksInboundOpt,
+	admission: &mut SessionAdmission<'_>,
+) -> eyre::Result<Socks5Admission> {
 	let Some(auth) = &opts.authenticator else {
 		wire::select_method(&mut stream, 0).await?;
 		return Ok(Socks5Admission::Admitted { stream, user: None });
 	};
 	wire::select_method(&mut stream, 2).await?;
 	let (name, pass) = wire::read_credentials(&mut stream).await?;
-	let user = auth.authenticate(&name, &pass).await;
+	let user = admission.authenticate(auth.as_ref(), &name, &pass).await;
 	wire::auth_status(&mut stream, user.is_some()).await?;
 	Ok(match user {
 		Some(user) => Socks5Admission::Admitted {
@@ -340,12 +367,12 @@ async fn negotiate_socks5(mut stream: TcpStream, opts: &SocksInboundOpt) -> eyre
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_session(
-	opts: Arc<SocksInboundOpt>,
+	opts: &SocksInboundOpt,
 	mut stream: TcpStream,
 	client_addr: SocketAddr,
 	cb: InboundCallback,
 	protocol: SessionProtocol,
-	record_auth: impl Fn(&UserId) + Send + Sync,
+	admission: &mut SessionAdmission<'_>,
 	max_packet_size: usize,
 	dual_stack: Option<bool>,
 	deadline: Instant,
@@ -365,7 +392,7 @@ async fn handle_session(
 	match protocol {
 		SessionProtocol::Http => {
 			ctx.inbound_type = Some(InboundType::Http);
-			return crate::http::serve(stream, cb, ctx, &opts, record_auth, handshake_timeout).await;
+			return crate::http::serve(stream, cb, ctx, opts, admission, handshake_timeout).await;
 		}
 		SessionProtocol::Socks4 => {
 			// SOCKS4 has a USERID but no password authentication.
@@ -380,12 +407,11 @@ async fn handle_session(
 		}
 		SessionProtocol::Socks5 => {}
 	}
-	let Socks5Admission::Admitted { mut stream, user } = timeout_at(deadline, negotiate_socks5(stream, &opts)).await?? else {
+	let Socks5Admission::Admitted { mut stream, user } =
+		timeout_at(deadline, negotiate_socks5(stream, opts, admission)).await??
+	else {
 		return Ok(());
 	};
-	if let Some(id) = &user {
-		record_auth(id);
-	}
 	ctx.user = user;
 	let (cmd, target) = match timeout_at(deadline, wire::read_command(&mut stream)).await? {
 		Ok(command) => command,

@@ -26,7 +26,7 @@ use dashmap::DashMap;
 use uuid::Uuid;
 use wind_acl::AclEngine;
 use wind_core::{
-	App, ConnInfo, ConnectDecision, ConnectionHooks, Outbound, RoutedFlow, TrafficSink, UserId, UserTraffic,
+	App, ConnInfo, ConnectionHooks, ConnectionPermit, Outbound, RoutedFlow, TrafficSink, UserId, UserTraffic,
 	tcp::AbstractTcpStream, udp::UdpStream,
 };
 use wind_tuic::{
@@ -65,44 +65,34 @@ impl TrafficSink for LoggingSink {
 
 /// Rejects a user's connection once it already has `limit` concurrent ones.
 ///
-/// `active` holds only users with at least one live connection: the last
-/// `on_disconnect` removes the row, so the map stays proportional to the live
-/// connections rather than to every user ever seen.
+/// Dropping a user's last permit removes the row, including when a later
+/// admission hook rejects the connection.
 struct PerUserLimit {
 	limit: usize,
-	active: DashMap<UserId, usize>,
+	active: Arc<DashMap<UserId, usize>>,
 	rejected: AtomicUsize,
 }
 
 #[async_trait]
 impl ConnectionHooks for PerUserLimit {
-	async fn on_authenticated(&self, _info: &ConnInfo, user: &UserId) -> ConnectDecision {
-		let mut count = self.active.entry(user.clone()).or_insert(0);
-		if *count >= self.limit {
-			self.rejected.fetch_add(1, Ordering::Relaxed);
-			return ConnectDecision::Reject(format!("user {user} over connection limit"));
+	async fn on_authenticated(&self, _info: &ConnInfo, user: &UserId) -> Result<ConnectionPermit, String> {
+		if self.limit > 0 {
+			let mut count = self.active.entry(user.clone()).or_insert(0);
+			if *count < self.limit {
+				*count += 1;
+				let active = self.active.clone();
+				let user = user.clone();
+				return Ok(ConnectionPermit::new(move || {
+					// Decrement and remove under a single shard lock.
+					active.remove_if_mut(&user, |_, count| {
+						*count -= 1;
+						*count == 0
+					});
+				}));
+			}
 		}
-		*count += 1;
-		ConnectDecision::Accept
-	}
-
-	async fn on_disconnect(&self, _info: &ConnInfo, user: Option<&UserId>) {
-		if let Some(user) = user
-			&& let Some(mut count) = self.active.get_mut(user)
-		{
-			*count = count.saturating_sub(1);
-		}
-		// `get_mut` above only counts down, so a user whose last connection
-		// closed would keep a zero entry forever: the map would grow by one row
-		// per distinct user ever seen, for the life of the process. Drop the
-		// row once the user has no live connection left. `remove_if`
-		// re-checks the value under the shard lock, so it cannot erase
-		// a count that a concurrent `on_authenticated` has already
-		// raised again — in that case the row is left in place and the
-		// map still matches the live count.
-		if let Some(user) = user {
-			self.active.remove_if(user, |_, count| *count == 0);
-		}
+		self.rejected.fetch_add(1, Ordering::Relaxed);
+		Err(format!("user {user} over connection limit"))
 	}
 }
 
@@ -149,7 +139,7 @@ async fn main() -> eyre::Result<()> {
 		.set_traffic_sink(Arc::new(LoggingSink))
 		.add_connection_hooks(Arc::new(PerUserLimit {
 			limit: 2,
-			active: DashMap::new(),
+			active: Arc::default(),
 			rejected: AtomicUsize::new(0),
 		}));
 	// Exercise the real listener, then shut down as soon as it is ready.
@@ -177,7 +167,7 @@ mod tests {
 	fn limiter(limit: usize) -> PerUserLimit {
 		PerUserLimit {
 			limit,
-			active: DashMap::new(),
+			active: Arc::default(),
 			rejected: AtomicUsize::new(0),
 		}
 	}
@@ -197,15 +187,17 @@ mod tests {
 		let limit = limiter(2);
 		let user = UserId::from("alice");
 
-		assert!(limit.on_authenticated(&info(1), &user).await.is_accept());
-		limit.on_disconnect(&info(1), Some(&user)).await;
+		let first = limit.on_authenticated(&info(1), &user).await.unwrap();
+		let second = limit.on_authenticated(&info(2), &user).await.unwrap();
+		drop(first);
+		assert_eq!(limit.active.get(&user).map(|c| *c), Some(1));
+		drop(second);
 		assert!(limit.active.is_empty(), "a fully disconnected user must not stay in the map");
 
 		// A one-shot user must not accumulate either.
 		for conn_id in 2..100 {
 			let one_shot = UserId::from(format!("user-{conn_id}"));
-			assert!(limit.on_authenticated(&info(conn_id), &one_shot).await.is_accept());
-			limit.on_disconnect(&info(conn_id), Some(&one_shot)).await;
+			drop(limit.on_authenticated(&info(conn_id), &one_shot).await.unwrap());
 		}
 		assert_eq!(limit.active.len(), 0);
 	}
@@ -217,29 +209,25 @@ mod tests {
 		let limit = limiter(1);
 		let user = UserId::from("bob");
 
-		assert!(limit.on_authenticated(&info(1), &user).await.is_accept());
+		let bob = limit.on_authenticated(&info(1), &user).await.unwrap();
 		// Another user disconnecting in between must not clear bob's count.
 		let other = UserId::from("carol");
-		assert!(limit.on_authenticated(&info(2), &other).await.is_accept());
-		limit.on_disconnect(&info(2), Some(&other)).await;
+		drop(limit.on_authenticated(&info(2), &other).await.unwrap());
 
-		assert!(!limit.on_authenticated(&info(3), &user).await.is_accept());
+		assert!(limit.on_authenticated(&info(3), &user).await.is_err());
 		assert_eq!(limit.rejected.load(Ordering::Relaxed), 1);
 		assert_eq!(limit.active.get(&user).map(|c| *c), Some(1));
 
 		// Only bob's own last disconnect frees the budget.
-		limit.on_disconnect(&info(1), Some(&user)).await;
+		drop(bob);
 		assert!(limit.active.is_empty());
-		assert!(limit.on_authenticated(&info(4), &user).await.is_accept());
+		drop(limit.on_authenticated(&info(4), &user).await.unwrap());
 	}
 
-	/// A disconnect that never authenticated (`user == None`) and a disconnect
-	/// for an unknown user must stay harmless: no insertion, no panic.
 	#[tokio::test]
-	async fn disconnect_without_a_user_is_a_no_op() {
-		let limit = limiter(1);
-		limit.on_disconnect(&info(1), None).await;
-		limit.on_disconnect(&info(2), Some(&UserId::from("ghost"))).await;
+	async fn zero_limit_rejects_without_reserving_a_row() {
+		let limit = limiter(0);
+		assert!(limit.on_authenticated(&info(1), &UserId::from("alice")).await.is_err());
 		assert!(limit.active.is_empty());
 	}
 }

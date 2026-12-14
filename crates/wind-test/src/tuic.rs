@@ -1459,29 +1459,25 @@ mod tests {
 	async fn test_tuic_hooks_stats_and_conn_limit() {
 		use std::sync::atomic::{AtomicUsize, Ordering};
 
-		use wind_core::{ConnInfo, ConnectDecision, ConnectionHooks, InboundHooks, StatsCollector, UserId};
+		use tokio::sync::Semaphore;
+		use wind_core::{
+			ConnInfo, ConnectionHooks, ConnectionPermit, InboundHooks, StatsCollector, UserId, hooks::FanOutConnectionHooks,
+		};
 
 		// Per-user concurrent-connection limiter.
 		struct Limiter {
-			limit: usize,
-			active: AtomicUsize,
+			slots: Arc<Semaphore>,
 			rejected: AtomicUsize,
 		}
 		#[async_trait::async_trait]
 		impl ConnectionHooks for Limiter {
-			async fn on_authenticated(&self, _i: &ConnInfo, _u: &UserId) -> ConnectDecision {
-				if self.active.fetch_add(1, Ordering::SeqCst) + 1 > self.limit {
-					self.active.fetch_sub(1, Ordering::SeqCst);
-					self.rejected.fetch_add(1, Ordering::SeqCst);
-					ConnectDecision::Reject("connection limit".into())
-				} else {
-					ConnectDecision::Accept
-				}
-			}
-
-			async fn on_disconnect(&self, _i: &ConnInfo, u: Option<&UserId>) {
-				if u.is_some() {
-					self.active.fetch_sub(1, Ordering::SeqCst);
+			async fn on_authenticated(&self, _i: &ConnInfo, _u: &UserId) -> Result<ConnectionPermit, String> {
+				match self.slots.clone().try_acquire_owned() {
+					Ok(slot) => Ok(ConnectionPermit::new(move || drop(slot))),
+					Err(_) => {
+						self.rejected.fetch_add(1, Ordering::SeqCst);
+						Err("connection limit".into())
+					}
 				}
 			}
 		}
@@ -1499,9 +1495,12 @@ mod tests {
 		});
 
 		let stats = Arc::new(StatsCollector::new());
+		let first = Arc::new(Limiter {
+			slots: Arc::new(Semaphore::new(2)),
+			rejected: AtomicUsize::new(0),
+		});
 		let limiter = Arc::new(Limiter {
-			limit: 1,
-			active: AtomicUsize::new(0),
+			slots: Arc::new(Semaphore::new(1)),
 			rejected: AtomicUsize::new(0),
 		});
 
@@ -1515,7 +1514,7 @@ mod tests {
 		let ctx = AppHandle::new();
 		let hooks = InboundHooks {
 			stats: Some(stats.clone()),
-			connection: Some(limiter.clone()),
+			connection: Some(Arc::new(FanOutConnectionHooks(vec![first.clone(), limiter.clone()]))),
 			sample_interval: Duration::from_millis(200),
 		};
 		let opts = TuicInboundOpts {
@@ -1612,6 +1611,8 @@ mod tests {
 		assert!(s.request_count >= 1, "expected >=1 request, got {}", s.request_count);
 		assert!(s.upload > 0, "expected upload > 0");
 		assert!(s.download > 0, "expected download > 0");
+		assert_eq!(first.slots.available_permits(), 1);
+		assert_eq!(limiter.slots.available_permits(), 0);
 
 		// Client 2 (same user) must be rejected by the per-user limit. Disable
 		// reconnect so it doesn't spin re-auth attempts.
@@ -1628,8 +1629,20 @@ mod tests {
 			limiter.rejected.load(Ordering::SeqCst) >= 1,
 			"a second connection for the same user must be rejected by the limit hook"
 		);
+		assert_eq!(
+			first.slots.available_permits(),
+			1,
+			"the first hook must roll back its second reservation"
+		);
+		assert_eq!(limiter.slots.available_permits(), 0);
 
 		ctx.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), listen).await;
+		tokio::time::timeout(Duration::from_secs(5), listen)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(first.slots.available_permits(), 2);
+		assert_eq!(limiter.slots.available_permits(), 1);
 	}
 }
