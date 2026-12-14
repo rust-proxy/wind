@@ -99,12 +99,8 @@ pub struct Bbr2gcConfig {
 	pub time_sent_set_to_now: Option<bool>,
 }
 
-/// Backend-neutral congestion-control tuning carried by [`TransportConfig`],
-/// alongside the algorithm selector ([`TransportConfig::congestion`]).
-///
-/// Each backend applies the subset it understands. Today only the quiche
-/// backend consumes these; the quinn backend reads
-/// [`TransportConfig::initial_window`] and ignores the rest.
+/// Quiche congestion tuning carried by [`TransportConfig`] independently of
+/// the selected Cargo features. Quinn uses [`TransportConfig::initial_window`].
 #[derive(Clone, Debug, Default)]
 pub struct CongestionTuning {
 	/// Maximum number of outstanding sent packets tracked per quiche
@@ -129,7 +125,13 @@ pub struct CongestionTuning {
 	pub bbr: Option<Bbr2gcConfig>,
 }
 
-/// QUIC transport tuning, shared by both backends.
+/// Flat QUIC configuration accepted by both backends.
+///
+/// Both use the stream limits, idle timeout and congestion selector. Quinn
+/// uses fixed windows, explicit MTU bounds and GSO. Quiche uses initial
+/// windows and auto-tuning ceilings, and keeps its own UDP payload size.
+/// See [`Self::enable_datagram`] and [`Self::enable_0rtt`] for role-specific
+/// behavior.
 #[derive(Clone, Debug)]
 pub struct TransportConfig {
 	/// Maximum number of concurrent peer-initiated bidirectional streams.
@@ -171,12 +173,11 @@ pub struct TransportConfig {
 	pub gso: bool = false,
 	/// Congestion-control algorithm.
 	pub congestion: QuicCongestionControl,
-	/// Initial congestion window in bytes. `None` uses the backend default.
-	/// (quinn; the quiche backend uses
-	/// [`CongestionTuning::initial_cwnd_packets`]).
+	/// Initial congestion window in bytes for an explicitly selected Quinn
+	/// algorithm. A supplied controller factory takes priority. Quiche reads
+	/// [`Self::cc`] instead.
 	pub initial_window: Option<u64> = None,
-	/// Per-algorithm congestion-control tuning. Each backend applies the subset
-	/// it supports.
+	/// Quiche tuning, including packet- and byte-based initial windows.
 	pub cc: CongestionTuning,
 	/// Advertise support for receiving QUIC DATAGRAM frames (RFC 9221).
 	/// Disabling this also disables sending on quinn. On quiche, sending
@@ -196,6 +197,86 @@ impl Default for TransportConfig {
 			cc: CongestionTuning::default(),
 			alpn: vec![b"h3".to_vec()],
 			..
+		}
+	}
+}
+
+/// Inputs with a common meaning before conversion to native transport types.
+/// DATAGRAM here only describes the local receive advertisement.
+#[cfg(any(feature = "quinn", feature = "quiche"))]
+pub(crate) struct CommonTransport {
+	pub max_concurrent_bidi_streams: u64,
+	pub max_concurrent_uni_streams: u64,
+	pub max_idle_timeout: Option<Duration>,
+	pub congestion: QuicCongestionControl,
+	pub enable_datagram: bool,
+}
+
+#[cfg(feature = "quinn")]
+pub(crate) struct QuinnTransport {
+	pub common: CommonTransport,
+	pub send_window: u64,
+	pub stream_receive_window: u64,
+	pub conn_receive_window: Option<u64>,
+	pub initial_mtu: u16,
+	pub min_mtu: u16,
+	pub gso: bool,
+	pub initial_window: Option<u64>,
+}
+
+#[cfg(feature = "quiche")]
+pub(crate) struct QuicheTransport<'a> {
+	pub common: CommonTransport,
+	pub init_stream_receive_window: u64,
+	pub init_conn_receive_window: u64,
+	pub max_stream_receive_window: Option<u64>,
+	pub max_conn_receive_window: Option<u64>,
+	pub cc: &'a CongestionTuning,
+	pub alpn: &'a [Vec<u8>],
+	pub enable_0rtt: bool,
+	pub verify_peer: Option<bool>,
+}
+
+#[cfg(any(feature = "quinn", feature = "quiche"))]
+impl TransportConfig {
+	fn common(&self) -> CommonTransport {
+		CommonTransport {
+			max_concurrent_bidi_streams: self.max_concurrent_bidi_streams,
+			max_concurrent_uni_streams: self.max_concurrent_uni_streams,
+			max_idle_timeout: self.max_idle_timeout,
+			congestion: self.congestion,
+			enable_datagram: self.enable_datagram,
+		}
+	}
+
+	#[cfg(feature = "quinn")]
+	pub(crate) fn quinn(&self) -> QuinnTransport {
+		QuinnTransport {
+			common: self.common(),
+			send_window: self.send_window,
+			// Only the fixed stream window inherits the legacy value.
+			stream_receive_window: self.max_stream_receive_window.unwrap_or(self.receive_window),
+			conn_receive_window: self.max_conn_receive_window,
+			initial_mtu: self.initial_mtu,
+			min_mtu: self.min_mtu,
+			gso: self.gso,
+			initial_window: self.initial_window,
+		}
+	}
+
+	#[cfg(feature = "quiche")]
+	pub(crate) fn quiche<'a>(&'a self, client: Option<&'a ClientTlsConfig>) -> QuicheTransport<'a> {
+		QuicheTransport {
+			common: self.common(),
+			// Only the initial windows inherit the legacy value.
+			init_stream_receive_window: self.init_stream_receive_window.unwrap_or(self.receive_window),
+			init_conn_receive_window: self.init_conn_receive_window.unwrap_or(self.receive_window),
+			max_stream_receive_window: self.max_stream_receive_window,
+			max_conn_receive_window: self.max_conn_receive_window,
+			cc: &self.cc,
+			alpn: client.map_or(&self.alpn, |tls| &tls.alpn),
+			enable_0rtt: self.enable_0rtt,
+			verify_peer: client.map(|tls| tls.verify_certificate),
 		}
 	}
 }

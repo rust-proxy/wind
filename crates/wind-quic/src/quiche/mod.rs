@@ -30,7 +30,7 @@ use tokio_quiche::{
 use tracing::warn;
 
 use crate::{
-	config::{CertSource, ClientTlsConfig, ServerTlsConfig, TransportConfig},
+	config::{CertSource, ClientTlsConfig, QuicheTransport, ServerTlsConfig, TransportConfig},
 	error::QuicError,
 	quiche::driver::BridgeDriver,
 };
@@ -89,36 +89,32 @@ pub fn quiche_bbr_params(c: &crate::config::Bbr2gcConfig) -> tokio_quiche::quich
 	}
 }
 
-/// Translate the backend-neutral [`TransportConfig`] into a [`QuicSettings`].
-fn quic_settings(t: &TransportConfig) -> QuicSettings {
+fn quic_settings(t: QuicheTransport<'_>) -> QuicSettings {
 	let mut s = QuicSettings::default();
-	s.max_idle_timeout = t.max_idle_timeout;
-	s.initial_max_streams_bidi = t.max_concurrent_bidi_streams;
-	s.initial_max_streams_uni = t.max_concurrent_uni_streams;
-	s.cc_algorithm = cc_name(t.congestion).to_string();
-	// Size the flow-control windows. The per-direction overrides take
-	// precedence; each falls back to the legacy single `receive_window`. The
-	// `max_*` windows are quiche's auto-tuning ceilings — only set when
-	// explicitly configured so the default leaves quiche's built-in ceiling in
-	// place.
-	let conn_init = t.init_conn_receive_window.unwrap_or(t.receive_window);
-	let stream_init = t.init_stream_receive_window.unwrap_or(t.receive_window);
-	s.initial_max_data = conn_init;
-	s.initial_max_stream_data_bidi_local = stream_init;
-	s.initial_max_stream_data_bidi_remote = stream_init;
-	s.initial_max_stream_data_uni = stream_init;
+	s.max_idle_timeout = t.common.max_idle_timeout;
+	s.initial_max_streams_bidi = t.common.max_concurrent_bidi_streams;
+	s.initial_max_streams_uni = t.common.max_concurrent_uni_streams;
+	s.cc_algorithm = cc_name(t.common.congestion).to_string();
+	s.initial_max_data = t.init_conn_receive_window;
+	s.initial_max_stream_data_bidi_local = t.init_stream_receive_window;
+	s.initial_max_stream_data_bidi_remote = t.init_stream_receive_window;
+	s.initial_max_stream_data_uni = t.init_stream_receive_window;
 	if let Some(max_conn) = t.max_conn_receive_window {
 		s.max_connection_window = max_conn;
 	}
 	if let Some(max_stream) = t.max_stream_receive_window {
 		s.max_stream_window = max_stream;
 	}
-	s.enable_dgram = t.enable_datagram;
+	// Sending remains possible when only the peer advertises DATAGRAM.
+	s.enable_dgram = t.common.enable_datagram;
 	s.enable_early_data = t.enable_0rtt;
-	s.alpn = t.alpn.clone();
+	s.alpn = t.alpn.to_vec();
+	if let Some(verify) = t.verify_peer {
+		s.verify_peer = verify;
+	}
 
 	// Per-algorithm congestion-control tuning. `None` leaves quiche's default.
-	let cc = &t.cc;
+	let cc = t.cc;
 	if let Some(limit) = cc.max_outstanding_sent_packets {
 		s.max_outstanding_sent_packets = Some(limit.get());
 	}
@@ -232,7 +228,7 @@ pub async fn bind_server_with_socket(
 	let hooks = cert_store.map(CertStore::server_hooks).unwrap_or_default();
 
 	let params = ConnectionParams::new_server(
-		quic_settings(transport),
+		quic_settings(transport.quiche(None)),
 		TlsCertificatePaths {
 			cert: &cert,
 			private_key: &key,
@@ -364,9 +360,7 @@ pub async fn connect_with_session_and_socket_and_pq(
 		.try_into()
 		.map_err(|e: std::io::Error| QuicError::Endpoint(format!("socket: {e}")))?;
 
-	let mut settings = quic_settings(transport);
-	settings.verify_peer = tls_cfg.verify_certificate;
-	settings.alpn = tls_cfg.alpn.clone();
+	let settings = quic_settings(transport.quiche(Some(tls_cfg)));
 	let hooks = Hooks {
 		connection_hook: (prefer_post_quantum || tls_cfg.ech_config_list.is_some()).then(|| {
 			Arc::new(tls::ClientTlsHook {
@@ -400,50 +394,115 @@ mod tests {
 	const MIB: u64 = 1024 * 1024;
 
 	#[test]
+	fn quiche_client_takes_alpn_and_verification_from_tls_but_early_data_from_transport() {
+		let t = TransportConfig {
+			alpn: vec![b"server".to_vec()],
+			enable_0rtt: true,
+			..Default::default()
+		};
+		let server = quic_settings(t.quiche(None));
+		assert_eq!(server.alpn, t.alpn);
+		assert!(server.enable_early_data);
+		assert_eq!(server.verify_peer, QuicSettings::default().verify_peer);
+
+		let mut tls = ClientTlsConfig::new("localhost");
+		for verify in [true, false] {
+			tls.verify_certificate = verify;
+			let client = quic_settings(t.quiche(Some(&tls)));
+			assert_eq!(client.alpn, tls.alpn);
+			assert_eq!(client.verify_peer, verify);
+			assert!(client.enable_early_data);
+		}
+	}
+
+	#[test]
+	fn maps_quiche_transport_without_quinn_tuning() {
+		let t = TransportConfig {
+			max_concurrent_bidi_streams: 7,
+			max_concurrent_uni_streams: 13,
+			max_idle_timeout: None,
+			enable_datagram: false,
+			initial_mtu: 1500,
+			min_mtu: 1450,
+			initial_window: Some(36_000),
+			cc: crate::CongestionTuning {
+				initial_cwnd_bytes: Some(40_500),
+				pacing: Some(false),
+				max_pacing_rate: Some(123_456),
+				hystart: Some(false),
+				cubic_idle_restart_fix: Some(true),
+				bbr: Some(crate::Bbr2gcConfig {
+					startup_cwnd_gain: Some(1.5),
+					..Default::default()
+				}),
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let s = quic_settings(t.quiche(None));
+		assert_eq!((s.initial_max_streams_bidi, s.initial_max_streams_uni), (7, 13));
+		assert_eq!(s.max_idle_timeout, None);
+		assert!(!s.enable_dgram);
+		assert_eq!(s.max_send_udp_payload_size, QuicSettings::default().max_send_udp_payload_size);
+		assert_eq!(s.initial_congestion_window_packets, 30);
+		assert!(!s.enable_pacing);
+		assert_eq!(s.max_pacing_rate, Some(123_456));
+		assert!(!s.enable_hystart);
+		assert!(s.enable_cubic_idle_restart_fix);
+		assert_eq!(s.custom_bbr_params.0.unwrap().startup_cwnd_gain, Some(1.5));
+		use crate::QuicCongestionControl::{Bbr, BbrV2, Cubic, Reno};
+		assert_eq!(s.cc_algorithm, "cubic");
+		for (congestion, expected) in [(Bbr, "bbr"), (BbrV2, "bbr2"), (Cubic, "cubic"), (Reno, "reno")] {
+			let config = TransportConfig { congestion, ..t.clone() };
+			assert_eq!(quic_settings(config.quiche(None)).cc_algorithm, expected);
+		}
+	}
+
+	#[test]
 	fn quiche_outstanding_packet_limit() {
 		let mut t = TransportConfig::default();
 		assert_eq!(
-			quic_settings(&t).max_outstanding_sent_packets,
+			quic_settings(t.quiche(None)).max_outstanding_sent_packets,
 			QuicSettings::default().max_outstanding_sent_packets
 		);
 		t.cc.max_outstanding_sent_packets = std::num::NonZeroUsize::new(100_000);
-		assert_eq!(quic_settings(&t).max_outstanding_sent_packets, Some(100_000));
+		assert_eq!(quic_settings(t.quiche(None)).max_outstanding_sent_packets, Some(100_000));
 	}
 
 	#[test]
 	fn quiche_initial_window_in_bytes() {
 		let mut t = TransportConfig::default();
 		assert_eq!(
-			quic_settings(&t).initial_congestion_window_packets,
+			quic_settings(t.quiche(None)).initial_congestion_window_packets,
 			QuicSettings::default().initial_congestion_window_packets
 		);
 		t.cc.initial_cwnd_bytes = Some(40_500);
-		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 30);
+		assert_eq!(quic_settings(t.quiche(None)).initial_congestion_window_packets, 30);
 		t.cc.initial_cwnd_bytes = Some(u64::MAX);
-		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 20_000);
+		assert_eq!(quic_settings(t.quiche(None)).initial_congestion_window_packets, 20_000);
 		t.cc.initial_cwnd_bytes = Some(1);
-		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 1);
+		assert_eq!(quic_settings(t.quiche(None)).initial_congestion_window_packets, 1);
 		t.cc.initial_cwnd_packets = Some(12);
-		assert_eq!(quic_settings(&t).initial_congestion_window_packets, 12);
+		assert_eq!(quic_settings(t.quiche(None)).initial_congestion_window_packets, 12);
 	}
 
 	#[test]
 	fn quic_settings_window_overrides() {
 		let t = TransportConfig {
 			receive_window: 8 * MIB,
-			init_stream_receive_window: Some(8 * MIB),
+			init_stream_receive_window: Some(3 * MIB),
 			max_stream_receive_window: Some(8 * MIB),
-			init_conn_receive_window: Some(20 * MIB),
+			init_conn_receive_window: Some(11 * MIB),
 			max_conn_receive_window: Some(20 * MIB),
 			..Default::default()
 		};
-		let s = quic_settings(&t);
+		let s = quic_settings(t.quiche(None));
 		// Connection window from the conn overrides; stream windows from the
 		// stream overrides — independently.
-		assert_eq!(s.initial_max_data, 20 * MIB);
-		assert_eq!(s.initial_max_stream_data_bidi_local, 8 * MIB);
-		assert_eq!(s.initial_max_stream_data_bidi_remote, 8 * MIB);
-		assert_eq!(s.initial_max_stream_data_uni, 8 * MIB);
+		assert_eq!(s.initial_max_data, 11 * MIB);
+		assert_eq!(s.initial_max_stream_data_bidi_local, 3 * MIB);
+		assert_eq!(s.initial_max_stream_data_bidi_remote, 3 * MIB);
+		assert_eq!(s.initial_max_stream_data_uni, 3 * MIB);
 		assert_eq!(s.max_connection_window, 20 * MIB);
 		assert_eq!(s.max_stream_window, 8 * MIB);
 	}
@@ -458,7 +517,7 @@ mod tests {
 			receive_window: 5 * MIB,
 			..Default::default()
 		};
-		let s = quic_settings(&t);
+		let s = quic_settings(t.quiche(None));
 		assert_eq!(s.initial_max_data, 5 * MIB);
 		assert_eq!(s.initial_max_stream_data_bidi_local, 5 * MIB);
 		assert_eq!(s.initial_max_stream_data_uni, 5 * MIB);

@@ -19,15 +19,13 @@ use std::{
 };
 
 use bytes::Bytes;
-use quinn::{
-	ClientConfig, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TokioRuntime, TransportConfig as QuinnTransport, VarInt,
-};
+use quinn::{ClientConfig, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TokioRuntime, VarInt};
 pub use tls::provider_with_pq_preference;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use udp::wrap_server_socket;
 
 use crate::{
-	config::{ClientTlsConfig, ServerTlsConfig, TransportConfig},
+	config::{ClientTlsConfig, QuinnTransport, ServerTlsConfig, TransportConfig},
 	error::QuicError,
 	traits::{QuicConnection, QuicRecvStream, QuicSendStream},
 };
@@ -272,12 +270,13 @@ pub fn bind_server(
 	transport: &TransportConfig,
 ) -> Result<QuinnAcceptor, QuicError> {
 	tls::ensure_provider();
-	let crypto = tls::server_crypto(tls_cfg, transport)?;
+	let crypto = tls::server_crypto(tls_cfg, &transport.alpn, transport.enable_0rtt)?;
 	let mut server_config = ServerConfig::with_crypto(Arc::new(
 		quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
 			.map_err(|e| QuicError::Tls(format!("quinn server config: {e}")))?,
 	));
-	server_config.transport_config(Arc::new(build_transport(transport)?));
+	let transport = transport.quinn();
+	server_config.transport_config(Arc::new(build_transport(&transport, None)?));
 
 	let socket = std::net::UdpSocket::bind(addr).map_err(|e| QuicError::Endpoint(format!("bind {addr}: {e}")))?;
 	let socket = wrap_server_socket(socket).map_err(|e| QuicError::Endpoint(format!("wrap server socket: {e}")))?;
@@ -286,7 +285,7 @@ pub fn bind_server(
 			.map_err(|e| QuicError::Endpoint(format!("create endpoint: {e}")))?;
 	Ok(QuinnAcceptor {
 		endpoint,
-		datagrams_enabled: transport.enable_datagram,
+		datagrams_enabled: transport.common.enable_datagram,
 	})
 }
 
@@ -313,35 +312,10 @@ pub async fn connect(
 	tls_cfg: &ClientTlsConfig,
 	transport: &TransportConfig,
 ) -> Result<QuinnConnection, QuicError> {
-	tls::ensure_provider();
-	let crypto = tls::client_crypto(tls_cfg)?;
-	let mut client_config = ClientConfig::new(Arc::new(
-		quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
-			.map_err(|e| QuicError::Tls(format!("quinn client config: {e}")))?,
-	));
-	client_config.transport_config(Arc::new(build_transport(transport)?));
-
-	// Bind an ephemeral local socket on the unspecified address that matches
-	// `peer`'s family.
-	let bind_addr = client_bind_addr(peer);
-	let socket =
-		std::net::UdpSocket::bind(bind_addr).map_err(|e| QuicError::Endpoint(format!("bind client {bind_addr}: {e}")))?;
-	let endpoint = Endpoint::new(EndpointConfig::default(), None, socket, Arc::new(TokioRuntime))
-		.map_err(|e| QuicError::Endpoint(format!("create client endpoint: {e}")))?;
-	endpoint.set_default_client_config(client_config);
-
-	let connection = endpoint
-		.connect(peer, &tls_cfg.server_name)
-		.map_err(|e| QuicError::ConnectionLost(format!("connect {peer}: {e}")))?
-		.await?;
-	// Keep the endpoint alive alongside the connection: quinn drives connection
-	// I/O from the endpoint's task, so dropping it here would tear the
-	// connection down.
-	Ok(QuinnConnection::configured(
-		connection,
-		Some(endpoint),
-		transport.enable_datagram,
-	))
+	QuinnClient::new_bound(tls_cfg, transport, client_bind_addr(peer))
+		.await?
+		.connect(peer)
+		.await
 }
 
 /// A quinn client endpoint that reuses the same TLS [`ClientConfig`] across
@@ -356,7 +330,7 @@ pub async fn connect(
 /// The endpoint binds once, when the struct is built, so it cannot pick a
 /// socket family from the peer the way [`connect`] does. The default is
 /// `0.0.0.0:0` (IPv4-only, the historical behavior); call
-/// [`QuinnClient::with_bind_addr`] to reach IPv6 peers. See
+/// [`QuinnClient::new_bound`] to reach IPv6 peers. See
 /// [`client_bind_addr`] for why one wildcard socket cannot serve both
 /// families.
 pub struct QuinnClient {
@@ -388,7 +362,8 @@ impl QuinnClient {
 	}
 
 	/// Bind a client with an optional per-connection congestion controller
-	/// factory.
+	/// factory. When supplied, it overrides the configured algorithm and
+	/// initial congestion window.
 	pub async fn new_bound_with_controller(
 		tls_cfg: &ClientTlsConfig,
 		transport: &TransportConfig,
@@ -401,12 +376,8 @@ impl QuinnClient {
 			quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
 				.map_err(|e| QuicError::Tls(format!("quinn client config: {e}")))?,
 		));
-		let datagrams_enabled = transport.enable_datagram;
-		let mut transport = build_transport(transport)?;
-		if let Some(factory) = controller {
-			transport.congestion_controller_factory(factory);
-		}
-		client_config.transport_config(Arc::new(transport));
+		let transport = transport.quinn();
+		client_config.transport_config(Arc::new(build_transport(&transport, controller)?));
 
 		let socket =
 			std::net::UdpSocket::bind(bind_addr).map_err(|e| QuicError::Endpoint(format!("bind client {bind_addr}: {e}")))?;
@@ -417,7 +388,7 @@ impl QuinnClient {
 			endpoint,
 			client_config,
 			server_name: tls_cfg.server_name.clone(),
-			datagrams_enabled,
+			datagrams_enabled: transport.common.enable_datagram,
 		})
 	}
 
@@ -460,17 +431,17 @@ impl QuinnClient {
 	}
 }
 
-fn build_transport(t: &TransportConfig) -> Result<QuinnTransport, QuicError> {
-	let mut tr = QuinnTransport::default();
-	let bidi = VarInt::from_u64(t.max_concurrent_bidi_streams)
+fn build_transport(
+	t: &QuinnTransport,
+	controller: Option<Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>>,
+) -> Result<quinn::TransportConfig, QuicError> {
+	let mut tr = quinn::TransportConfig::default();
+	let bidi = VarInt::from_u64(t.common.max_concurrent_bidi_streams)
 		.map_err(|_| QuicError::Other("max_concurrent_bidi_streams out of range".into()))?;
-	let uni = VarInt::from_u64(t.max_concurrent_uni_streams)
+	let uni = VarInt::from_u64(t.common.max_concurrent_uni_streams)
 		.map_err(|_| QuicError::Other("max_concurrent_uni_streams out of range".into()))?;
-	// quinn's windows are fixed — it has no init/max auto-tuning — so the
-	// per-direction `max_*` overrides map straight onto them and each falls
-	// back to the legacy single `receive_window`.
-	let stream_window = VarInt::from_u64(t.max_stream_receive_window.unwrap_or(t.receive_window))
-		.map_err(|_| QuicError::Other("stream receive window out of range".into()))?;
+	let stream_window =
+		VarInt::from_u64(t.stream_receive_window).map_err(|_| QuicError::Other("stream receive window out of range".into()))?;
 
 	tr.max_concurrent_bidi_streams(bidi)
 		.max_concurrent_uni_streams(uni)
@@ -482,33 +453,34 @@ fn build_transport(t: &TransportConfig) -> Result<QuinnTransport, QuicError> {
 
 	// Connection-level receive window. Only set when explicitly configured, so
 	// the default keeps quinn's built-in ceiling in place.
-	if let Some(max_conn) = t.max_conn_receive_window {
+	if let Some(max_conn) = t.conn_receive_window {
 		let conn_window =
 			VarInt::from_u64(max_conn).map_err(|_| QuicError::Other("connection receive window out of range".into()))?;
 		tr.receive_window(conn_window);
 	}
 
 	let idle = t
+		.common
 		.max_idle_timeout
 		.map(IdleTimeout::try_from)
 		.transpose()
 		.map_err(|_| QuicError::Other("max_idle_timeout out of range".into()))?;
 	tr.max_idle_timeout(idle);
-	if !t.enable_datagram {
+	if !t.common.enable_datagram {
 		tr.datagram_receive_buffer_size(None);
 	}
 
-	if let Some(factory) = congestion_factory(t) {
+	if let Some(factory) = controller.or_else(|| congestion_factory(t)) {
 		tr.congestion_controller_factory(factory);
 	}
 
 	Ok(tr)
 }
 
-fn congestion_factory(t: &TransportConfig) -> Option<Arc<dyn quinn::congestion::ControllerFactory + Send + Sync + 'static>> {
+fn congestion_factory(t: &QuinnTransport) -> Option<Arc<dyn quinn::congestion::ControllerFactory + Send + Sync + 'static>> {
 	use crate::QuicCongestionControl::*;
 	let iw = t.initial_window;
-	match t.congestion {
+	match t.common.congestion {
 		// Use quinn's built-in default controller.
 		Default => None,
 		// `quinn-congestions` ships a single BBR implementation shared by both
@@ -544,12 +516,51 @@ mod tests {
 	const MIB: u64 = 1024 * 1024;
 
 	#[test]
+	fn maps_quinn_transport_without_quiche_tuning() {
+		let t = TransportConfig {
+			max_concurrent_bidi_streams: 7,
+			max_concurrent_uni_streams: 13,
+			send_window: 3 * MIB,
+			init_conn_receive_window: Some(u64::MAX),
+			init_stream_receive_window: Some(u64::MAX),
+			initial_mtu: 1400,
+			min_mtu: 1250,
+			gso: false,
+			enable_datagram: false,
+			cc: crate::CongestionTuning {
+				initial_cwnd_packets: Some(91),
+				..Default::default()
+			},
+			initial_window: Some(36_000),
+			..Default::default()
+		};
+		let tr = build_transport(&t.quinn(), None).unwrap();
+		assert_eq!(window_field(&tr, "max_concurrent_bidi_streams"), 7);
+		assert_eq!(window_field(&tr, "max_concurrent_uni_streams"), 13);
+		assert_eq!(window_field(&tr, "send_window"), 3 * MIB);
+		assert_eq!(window_field(&tr, "initial_mtu"), 1400);
+		assert_eq!(window_field(&tr, "min_mtu"), 1250);
+		assert!(format!("{tr:?}").contains("enable_segmentation_offload: false"));
+		assert!(format!("{tr:?}").contains("datagram_receive_buffer_size: None"));
+		assert!(congestion_factory(&t.quinn()).is_none());
+		use crate::QuicCongestionControl::{Bbr, BbrV2, Cubic, Reno};
+		for congestion in [Bbr, BbrV2, Cubic, Reno] {
+			let config = TransportConfig { congestion, ..t.clone() };
+			let factory = congestion_factory(&config.quinn()).unwrap();
+			assert_eq!(
+				factory.build(std::time::Instant::now(), t.initial_mtu).initial_window(),
+				36_000
+			);
+		}
+	}
+
+	#[test]
 	fn disables_the_default_idle_timeout() {
 		let t = TransportConfig {
 			max_idle_timeout: None,
 			..Default::default()
 		};
-		let tr = build_transport(&t).unwrap();
+		let tr = build_transport(&t.quinn(), None).unwrap();
 		assert!(format!("{tr:?}").contains(" max_idle_timeout: None,"), "{tr:?}");
 	}
 
@@ -561,7 +572,7 @@ mod tests {
 	/// observe what `build_transport` actually applied. The leading space in
 	/// the key keeps the lookup for `receive_window` from matching the tail of
 	/// `stream_receive_window`.
-	fn window_field(tr: &QuinnTransport, field: &str) -> u64 {
+	fn window_field(tr: &quinn::TransportConfig, field: &str) -> u64 {
 		let rendered = format!("{tr:?}");
 		let key = format!(" {field}: ");
 		let start = rendered
@@ -585,7 +596,7 @@ mod tests {
 			max_conn_receive_window: Some(conn_window),
 			..Default::default()
 		};
-		let tr = build_transport(&t).expect("transport config");
+		let tr = build_transport(&t.quinn(), None).expect("transport config");
 		assert_eq!(
 			window_field(&tr, "receive_window"),
 			conn_window,
@@ -602,7 +613,7 @@ mod tests {
 			max_stream_receive_window: Some(9 * MIB),
 			..Default::default()
 		};
-		let tr = build_transport(&t).expect("transport config");
+		let tr = build_transport(&t.quinn(), None).expect("transport config");
 		assert_eq!(
 			window_field(&tr, "stream_receive_window"),
 			9 * MIB,
@@ -619,8 +630,8 @@ mod tests {
 			receive_window: 5 * MIB,
 			..Default::default()
 		};
-		let tr = build_transport(&t).expect("transport config");
-		let default_conn = window_field(&QuinnTransport::default(), "receive_window");
+		let tr = build_transport(&t.quinn(), None).expect("transport config");
+		let default_conn = window_field(&quinn::TransportConfig::default(), "receive_window");
 		assert_eq!(window_field(&tr, "receive_window"), default_conn);
 		assert_eq!(window_field(&tr, "stream_receive_window"), 5 * MIB);
 	}
@@ -634,7 +645,7 @@ mod tests {
 			..Default::default()
 		};
 		assert!(
-			build_transport(&conn).is_err(),
+			build_transport(&conn.quinn(), None).is_err(),
 			"an out-of-range connection receive window must be rejected"
 		);
 
@@ -643,7 +654,7 @@ mod tests {
 			..Default::default()
 		};
 		assert!(
-			build_transport(&stream).is_err(),
+			build_transport(&stream.quinn(), None).is_err(),
 			"an out-of-range stream receive window must be rejected"
 		);
 	}

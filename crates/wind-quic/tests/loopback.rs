@@ -47,7 +47,12 @@ fn datagram_configs() -> impl Iterator<Item = (TransportConfig, TransportConfig)
 	};
 	[(true, true), (false, false), (true, false), (false, true)]
 		.into_iter()
-		.map(move |(server, client)| (config(server), config(client)))
+		.map(move |(server, client)| {
+			// Both backends must take the client ALPN from ClientTlsConfig.
+			let mut client = config(client);
+			client.alpn.clear();
+			(config(server), client)
+		})
 }
 
 async fn check_datagram<C: QuicConnection>(sender: &C, receiver: &C, available: bool) {
@@ -94,6 +99,35 @@ async fn quinn_datagram_settings() {
 				client.close(0, b"done");
 			}
 		}
+	})
+	.await
+	.unwrap();
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn quinn_controller_overrides_transport_for_its_client_only() {
+	use wind_quic::{QuicCongestionControl, quinn::QuinnClient};
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, mut client_tls, mut transport) = configs(&cert, &key);
+	transport.congestion = QuicCongestionControl::Cubic;
+	transport.initial_window = Some(36_000);
+	transport.alpn = vec![b"wind-test".to_vec()];
+	client_tls.alpn.clone_from(&transport.alpn);
+	let addr = ([127, 0, 0, 1], 0).into();
+	let acceptor = wind_quic::quinn::bind_server(addr, &server_tls, &transport).unwrap();
+	let mut controller = quinn::congestion::NewRenoConfig::default();
+	controller.initial_window(48_000);
+	let endpoint = QuinnClient::new_bound_with_controller(&client_tls, &transport, addr, Some(std::sync::Arc::new(controller)))
+		.await
+		.unwrap();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), endpoint.connect(acceptor.local_addr().unwrap()));
+		let (server, client) = (server.unwrap().unwrap(), client.unwrap());
+		assert_eq!(server.inner().congestion_state().initial_window(), 36_000);
+		assert_eq!(client.inner().congestion_state().initial_window(), 48_000);
+		client.close(0, b"done");
 	})
 	.await
 	.unwrap();

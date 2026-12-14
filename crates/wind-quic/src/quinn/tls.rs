@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::{
-	config::{CertSource, ClientTlsConfig, ServerTlsConfig, TransportConfig},
+	config::{CertSource, ClientTlsConfig, ServerTlsConfig},
 	error::QuicError,
 };
 
@@ -62,14 +62,18 @@ fn load_certs_and_key(src: &CertSource) -> Result<(Vec<CertificateDer<'static>>,
 	Ok((certs, key))
 }
 
-pub(super) fn server_crypto(cfg: &ServerTlsConfig, transport: &TransportConfig) -> Result<rustls::ServerConfig, QuicError> {
+pub(super) fn server_crypto(
+	cfg: &ServerTlsConfig,
+	alpn: &[Vec<u8>],
+	enable_0rtt: bool,
+) -> Result<rustls::ServerConfig, QuicError> {
 	let (certs, key) = load_certs_and_key(&cfg.cert)?;
 	let mut crypto = rustls::ServerConfig::builder()
 		.with_no_client_auth()
 		.with_single_cert(certs, key)
 		.map_err(|e| QuicError::Tls(format!("server with_single_cert: {e}")))?;
-	crypto.alpn_protocols = transport.alpn.clone();
-	crypto.max_early_data_size = if transport.enable_0rtt { u32::MAX } else { 0 };
+	crypto.alpn_protocols = alpn.to_vec();
+	crypto.max_early_data_size = if enable_0rtt { u32::MAX } else { 0 };
 	Ok(crypto)
 }
 
