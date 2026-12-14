@@ -434,7 +434,7 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 
 	impl Router for TestRouter {
 		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-			Ok(RouteDecision::forward("default"))
+			Ok(RouteDecision::forward_default())
 		}
 	}
 
@@ -480,7 +480,7 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 	let socks_inbound = Arc::new(wind_socks::inbound::SocksInbound::new(config.socks_opt, ctx.child_token()));
 
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
-	dispatcher.add_handler("default", Arc::new(TestManager) as Arc<dyn Outbound>);
+	dispatcher.add_handler("default", Arc::new(TestManager) as Arc<dyn Outbound>)?;
 
 	let callback = dispatcher.into_callback();
 	let tuic_callback = callback.clone();

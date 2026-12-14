@@ -73,14 +73,16 @@ async fn domain_rule_selects_outbound_and_only_explicit_override_changes_target(
 		} else {
 			ip_target()
 		};
-		dispatcher.add_handler(
-			"matched",
-			Arc::new(CheckOutbound {
-				target,
-				match_domain: (!fixed && !override_dest).then_some("sni.example"),
-				wire: wire.clone(),
-			}),
-		);
+		dispatcher
+			.add_handler(
+				"matched",
+				Arc::new(CheckOutbound {
+					target,
+					match_domain: (!fixed && !override_dest).then_some("sni.example"),
+					wire: wire.clone(),
+				}),
+			)
+			.unwrap();
 		if fixed {
 			dispatcher = dispatcher.with_outbound("matched").unwrap();
 		}

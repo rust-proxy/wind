@@ -216,7 +216,7 @@ mod tests {
 	#[tokio::test]
 	async fn dispatcher_reports_the_refused_udp_session_instead_of_success() {
 		let mut dispatcher = Dispatcher::new(ForwardSocks5, wind_core::AppHandle::new().context());
-		dispatcher.add_handler("socks5", Arc::new(outbound(Some(false))));
+		dispatcher.add_handler("socks5", Arc::new(outbound(Some(false)))).unwrap();
 
 		let (tx, _peer_receiver) = mpsc::channel::<UdpPacket>(4);
 		let (first_tx, rx) = mpsc::channel::<UdpPacket>(1);

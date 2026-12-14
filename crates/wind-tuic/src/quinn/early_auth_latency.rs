@@ -139,7 +139,7 @@ async fn measure() {
 	let addr = echo.local_addr().unwrap();
 	let target = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, addr.port());
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
-	dispatcher.add_handler("default", Arc::new(Forwarder(addr)));
+	dispatcher.add_handler("default", Arc::new(Forwarder(addr))).unwrap();
 	let exercise = async {
 		address.changed().await.unwrap();
 		let server = address.borrow().unwrap();

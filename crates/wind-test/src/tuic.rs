@@ -156,7 +156,7 @@ struct DirectRouter;
 #[cfg(test)]
 impl Router for DirectRouter {
 	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-		Ok(RouteDecision::forward("default"))
+		Ok(RouteDecision::forward_default())
 	}
 }
 
@@ -164,7 +164,7 @@ impl Router for DirectRouter {
 #[cfg(test)]
 fn direct_callback(ctx: Arc<wind_core::AppContext>) -> InboundCallback {
 	let mut d = Dispatcher::new(DirectRouter, ctx);
-	d.add_handler("default", Arc::new(DirectCallback));
+	d.add_handler("default", Arc::new(DirectCallback)).unwrap();
 	d.into_callback()
 }
 

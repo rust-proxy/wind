@@ -597,7 +597,7 @@ mod tests {
 
 	impl Router for TestRouter {
 		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-			Ok(RouteDecision::forward("default"))
+			Ok(RouteDecision::forward_default())
 		}
 	}
 

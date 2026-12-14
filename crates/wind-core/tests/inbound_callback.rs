@@ -193,6 +193,41 @@ async fn invalid_binding_fails_before_any_factory_runs() {
 }
 
 #[tokio::test]
+async fn duplicate_outbounds_fail_startup_in_registration_order() -> eyre::Result<()> {
+	struct RegisterEcho;
+
+	impl Plugin for RegisterEcho {
+		async fn build(self, startup: &mut Startup) -> eyre::Result<()> {
+			let original = startup.outbound("echo").cloned();
+			let result = startup.add_outbound("echo", Arc::new(Echo));
+			if let Some(original) = original {
+				assert!(Arc::ptr_eq(startup.outbound("echo").unwrap(), &original));
+			}
+			result?;
+			startup.start_dependency(Some("echo"), |scope| Ok(Idle(scope)))
+		}
+	}
+
+	for app in [
+		App::new()
+			.add_outbound("echo", Arc::new(Echo))
+			.add_outbound("echo", Arc::new(Echo)),
+		App::new().add_outbound("echo", Arc::new(Echo)).add_plugin(RegisterEcho),
+		App::new()
+			.set_router(Policy)
+			.add_plugin(RegisterEcho)
+			.add_outbound("echo", Arc::new(Echo)),
+	] {
+		let handle = app.handle();
+		let run = app.run_with_ready(|| panic!("a duplicate name must prevent readiness"));
+		let error = timeout(Duration::from_secs(3), run).await?.unwrap_err();
+		assert_eq!(error.to_string(), "duplicate outbound 'echo'");
+		assert!(handle.is_cancelled() && handle.task_count() == 0);
+	}
+	Ok(())
+}
+
+#[tokio::test]
 async fn early_listener_only_keeps_registered_outbounds_until_shutdown() -> eyre::Result<()> {
 	let handler = Arc::new(Echo);
 	let weak = Arc::downgrade(&handler);

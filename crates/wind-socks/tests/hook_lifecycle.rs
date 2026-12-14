@@ -131,7 +131,7 @@ struct ForwardRouter;
 
 impl Router for ForwardRouter {
 	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-		Ok(RouteDecision::forward("default"))
+		Ok(RouteDecision::forward_default())
 	}
 }
 
@@ -185,7 +185,7 @@ async fn spawn_inbound(
 	};
 	let cancel = CancellationToken::new();
 	let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
-	dispatcher.add_handler("default", Arc::new(HttpOrigin));
+	dispatcher.add_handler("default", Arc::new(HttpOrigin)).unwrap();
 	let inbound = SocksInbound::new(opts, cancel.clone())
 		.with_mode(mode)
 		.with_handshake_timeout(Duration::from_secs(1));

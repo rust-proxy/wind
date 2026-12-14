@@ -40,6 +40,7 @@ const DEFAULT_OUTBOUND: &str = "direct";
 /// Normalized routing decision — reject reason text is not a routing semantic.
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
+	Default,
 	Forward(String),
 	Reject,
 }
@@ -47,6 +48,7 @@ enum Decision {
 fn norm_action(a: &RouteAction) -> Decision {
 	match a {
 		RouteAction::Forward(o) => Decision::Forward(o.to_string()),
+		RouteAction::Default => Decision::Default,
 		RouteAction::Reject(_) => Decision::Reject,
 	}
 }
@@ -769,6 +771,7 @@ fn decision_norm(rs: &Ruleset, port: u16) -> String {
 	};
 	match rs.route(&ctx) {
 		RouteAction::Forward(o) => format!("forward:{o}"),
+		RouteAction::Default => "default".to_string(),
 		RouteAction::Reject(_) => "reject".to_string(),
 	}
 }

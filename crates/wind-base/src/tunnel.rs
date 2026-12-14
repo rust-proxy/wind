@@ -489,7 +489,7 @@ mod tests {
 
 	impl Router for ForwardRouter {
 		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-			Ok(RouteDecision::forward("default"))
+			Ok(RouteDecision::forward_default())
 		}
 	}
 
@@ -574,7 +574,7 @@ mod tests {
 	/// Build a dispatcher wired to the given test handler.
 	fn standalone(handler: TestHandler) -> InboundStart {
 		let mut d = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
-		d.add_handler("default", Arc::new(handler));
+		d.add_handler("default", Arc::new(handler)).unwrap();
 		InboundStart::standalone(d.into_callback())
 	}
 

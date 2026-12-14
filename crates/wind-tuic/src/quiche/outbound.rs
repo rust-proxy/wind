@@ -821,7 +821,7 @@ mod tests {
 
 		impl Router for ForwardRouter {
 			async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-				Ok(RouteDecision::forward("default"))
+				Ok(RouteDecision::forward_default())
 			}
 		}
 
@@ -859,7 +859,7 @@ mod tests {
 			let inbound = configure(builder).build().await?;
 
 			let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
-			dispatcher.add_handler("default", Arc::new(EchoOutbound) as Arc<dyn Outbound>);
+			dispatcher.add_handler("default", Arc::new(EchoOutbound) as Arc<dyn Outbound>)?;
 			tokio::spawn(async move {
 				let _ = inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await;
 			});

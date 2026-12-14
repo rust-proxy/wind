@@ -14,7 +14,12 @@
 //! * [`Dispatcher`] – wraps a router and a map of named handlers, and supplies
 //!   a cloneable [`InboundCallback`] to listeners.
 
-use std::{borrow::Cow, collections::HashMap, future::Future, sync::Arc};
+use std::{
+	borrow::Cow,
+	collections::{HashMap, hash_map::Entry},
+	future::Future,
+	sync::Arc,
+};
 
 use async_trait::async_trait;
 use tracing::Instrument;
@@ -29,13 +34,15 @@ use crate::{
 	udp::{UdpPacket, UdpStream},
 };
 
-/// Verdict borrowing a configured name or carrying a dynamically generated
-/// message.
+/// Select an outbound for TCP or the first UDP packet. Later UDP packets
+/// use either forwarding verdict as permission to keep the session handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAction<'a> {
 	/// Reject the connection with a reason.
 	Reject(Cow<'a, str>),
-	/// Forward to the named outbound, falling back to the default handler.
+	/// Forward to the first registered outbound.
+	Default,
+	/// Forward to this exact name. An unknown name fails dispatch.
 	Forward(Cow<'a, str>),
 }
 
@@ -76,6 +83,15 @@ pub struct RouteDecision<'a> {
 }
 
 impl<'a> RouteDecision<'a> {
+	/// Select the first registered outbound, regardless of its name.
+	pub fn forward_default() -> Self {
+		Self {
+			action: RouteAction::Default,
+			checked_target: None,
+		}
+	}
+
+	/// Select a registered outbound by exact name.
 	pub fn forward(outbound: impl Into<Cow<'a, str>>) -> Self {
 		Self {
 			action: RouteAction::Forward(outbound.into()),
@@ -94,7 +110,7 @@ impl<'a> RouteDecision<'a> {
 	/// drops this packet and leaves the session open.
 	pub fn into_udp_target(self) -> eyre::Result<Option<TargetAddr>> {
 		match self.action {
-			RouteAction::Forward(_) => Ok(self.checked_target),
+			RouteAction::Default | RouteAction::Forward(_) => Ok(self.checked_target),
 			RouteAction::Reject(reason) => eyre::bail!("{reason}"),
 		}
 	}
@@ -119,6 +135,31 @@ pub trait Router: Send + Sync + 'static {
 	fn route(&self, request: RouteRequest<'_>) -> impl Future<Output = eyre::Result<RouteDecision<'_>>> + Send;
 }
 
+/// Keep the first registration and the name table in the same snapshot
+/// when an eager listener starts before registration finishes.
+#[derive(Clone, Default)]
+pub(crate) struct OutboundRegistry {
+	first: Option<String>,
+	by_name: HashMap<String, Arc<dyn Outbound>>,
+}
+
+impl OutboundRegistry {
+	pub(crate) fn insert(&mut self, name: String, handler: Arc<dyn Outbound>) -> eyre::Result<()> {
+		match self.by_name.entry(name) {
+			Entry::Occupied(entry) => eyre::bail!("duplicate outbound '{}'", entry.key()),
+			Entry::Vacant(entry) => {
+				self.first.get_or_insert_with(|| entry.key().clone());
+				entry.insert(handler);
+				Ok(())
+			}
+		}
+	}
+
+	pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn Outbound>> {
+		self.by_name.get(name)
+	}
+}
+
 /// Routes inbound connections to named [`Outbound`] handlers.
 ///
 /// # Construction
@@ -131,14 +172,14 @@ pub trait Router: Send + Sync + 'static {
 /// use wind_core::{Dispatcher, InboundStart};
 ///
 /// let mut dispatcher = Dispatcher::new(router, ctx);
-/// dispatcher.add_handler("default", outbound);
+/// dispatcher.add_handler("direct", outbound)?;
 /// let start = InboundStart::standalone(dispatcher.into_callback());
 /// inbound.listen(start).await
 /// # }
 /// ```
 pub struct Dispatcher<R: Router> {
 	router: Arc<R>,
-	handlers: Arc<HashMap<String, Arc<dyn Outbound>>>,
+	handlers: Arc<OutboundRegistry>,
 	fixed_outbound: Option<String>,
 	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 	context: Arc<AppContext>,
@@ -153,7 +194,7 @@ impl<R: Router> Dispatcher<R> {
 
 	pub(crate) fn from_registry(
 		router: Arc<R>,
-		handlers: Arc<HashMap<String, Arc<dyn Outbound>>>,
+		handlers: Arc<OutboundRegistry>,
 		sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 		context: Arc<AppContext>,
 	) -> Self {
@@ -171,13 +212,11 @@ impl<R: Router> Dispatcher<R> {
 		self
 	}
 
-	/// Register a named outbound handler.
-	///
-	/// Call this before [`Self::into_callback`]. The name
-	/// `"default"` is used as the fallback when the router returns a name that
-	/// is not otherwise registered.
-	pub fn add_handler(&mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) {
-		Arc::make_mut(&mut self.handlers).insert(name.into(), handler);
+	/// Register an outbound before [`Self::into_callback`]. The first handler
+	/// serves [`RouteAction::Default`]. Duplicate names leave the original
+	/// intact.
+	pub fn add_handler(&mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> eyre::Result<()> {
+		Arc::make_mut(&mut self.handlers).insert(name.into(), handler)
 	}
 
 	/// Finish configuration and share only the flow submission interface.
@@ -186,10 +225,10 @@ impl<R: Router> Dispatcher<R> {
 	}
 
 	/// Derive an inbound-specific dispatcher that bypasses the router.
-	/// Explicit bindings never use the default-handler fallback.
+	/// The outbound name must match an existing registration.
 	pub fn with_outbound(&self, name: impl Into<String>) -> eyre::Result<Self> {
 		let name = name.into();
-		if !self.handlers.contains_key(&name) {
+		if self.handlers.get(&name).is_none() {
 			return Err(eyre::eyre!("unknown fixed outbound '{name}'"));
 		}
 		let mut dispatcher = self.clone();
@@ -208,30 +247,26 @@ impl<R: Router> Dispatcher<R> {
 			};
 			self.router.route(input).await?
 		};
-		match action {
+		let name = match &action {
 			RouteAction::Reject(reason) => {
 				tracing::debug!(%reason, "rejected");
 				let kind = if ctx.is_tcp() { "connection" } else { "UDP session" };
 				eyre::bail!("{kind} rejected: {reason}")
 			}
-			RouteAction::Forward(name) => {
-				let handler = self
-					.resolve_handler(&name)
-					.ok_or_else(|| eyre::eyre!("no outbound handler registered for '{}' (and no 'default')", name))?;
-				let flow = request.forward(checked_target);
-				tracing::debug!(outbound = %name, target = %flow.forward_target(), "forwarding");
-				Ok((handler, flow))
-			}
-		}
-	}
-
-	/// Look up a handler by name, falling back to `"default"` if the exact
-	/// name is not registered.
-	fn resolve_handler(&self, name: &str) -> Option<Arc<dyn Outbound>> {
-		self.handlers
+			RouteAction::Default => self
+				.handlers
+				.first
+				.as_deref()
+				.ok_or_else(|| eyre::eyre!("no default outbound registered"))?,
+			RouteAction::Forward(name) => name.as_ref(),
+		};
+		let handler = self
+			.handlers
 			.get(name)
-			.or_else(|| self.fixed_outbound.is_none().then(|| self.handlers.get("default")).flatten())
-			.cloned()
+			.ok_or_else(|| eyre::eyre!("unknown outbound '{name}'"))?;
+		let flow = request.forward(checked_target);
+		tracing::debug!(outbound = %name, target = %flow.forward_target(), "forwarding");
+		Ok((handler.clone(), flow))
 	}
 }
 
@@ -479,8 +514,8 @@ mod tests {
 			StubRouter::new(RouteAction::Reject("router must be bypassed".into())),
 			crate::AppHandle::new().context(),
 		);
-		dispatcher.add_handler("selected", selected.clone());
-		dispatcher.add_handler("default", fallback.clone());
+		dispatcher.add_handler("default", fallback.clone())?;
+		dispatcher.add_handler("selected", selected.clone())?;
 		assert!(dispatcher.with_outbound("missing").is_err());
 		let fixed = dispatcher.with_outbound("selected")?.into_callback();
 		let target = TargetAddr::Domain("remote.invalid".into(), 443);
@@ -505,7 +540,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatcher_routes_tcp_to_correct_handler() {
+	async fn dispatcher_routes_tcp_to_correct_handler() -> eyre::Result<()> {
 		let proxy_handler = Arc::new(MockHandler::new());
 		let default_handler = Arc::new(MockHandler::new());
 
@@ -513,20 +548,17 @@ mod tests {
 			StubRouter::new(RouteAction::Forward("proxy_out".into())),
 			crate::AppHandle::new().context(),
 		);
-		dispatcher.add_handler("proxy_out", proxy_handler.clone());
-		dispatcher.add_handler("default", default_handler.clone());
+		dispatcher.add_handler("default", default_handler.clone())?;
+		dispatcher.add_handler("proxy_out", proxy_handler.clone())?;
 
 		let (client, _server) = tokio::io::duplex(1024);
 
 		let target = TargetAddr::Domain("app.proxy.me".into(), 443);
-		dispatcher
-			.into_callback()
-			.handle_tcpstream(fc(&target, true), client)
-			.await
-			.unwrap();
+		dispatcher.into_callback().handle_tcpstream(fc(&target, true), client).await?;
 
 		assert!(proxy_handler.tcp_called.load(Ordering::Relaxed));
 		assert!(!default_handler.tcp_called.load(Ordering::Relaxed));
+		Ok(())
 	}
 
 	#[tokio::test]
@@ -537,7 +569,7 @@ mod tests {
 			StubRouter::new(RouteAction::Forward("relay".into())),
 			crate::AppHandle::new().context(),
 		);
-		dispatcher.add_handler("relay", handler.clone());
+		dispatcher.add_handler("relay", handler.clone()).unwrap();
 
 		let (tx, _rx) = tokio::sync::mpsc::channel(1);
 		let (tx2, rx2) = tokio::sync::mpsc::channel(1);
@@ -565,7 +597,7 @@ mod tests {
 			StubRouter::new(RouteAction::Reject("blocked by test".into())),
 			crate::AppHandle::new().context(),
 		);
-		dispatcher.add_handler("default", Arc::new(MockHandler::new()));
+		dispatcher.add_handler("default", Arc::new(MockHandler::new())).unwrap();
 
 		let (client, _server) = tokio::io::duplex(1024);
 		let target = TargetAddr::Domain("blocked.com".into(), 80);
@@ -576,61 +608,50 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatcher_fallback_to_default_handler() {
-		let default_handler = Arc::new(MockHandler::new());
-		let mut dispatcher = Dispatcher::new(
-			StubRouter::new(RouteAction::Forward("special_out".into())),
-			crate::AppHandle::new().context(),
-		);
-		dispatcher.add_handler("default", default_handler.clone());
-
-		let (client, _server) = tokio::io::duplex(1024);
-		let target = TargetAddr::Domain("other.com".into(), 80);
-		dispatcher
-			.into_callback()
-			.handle_tcpstream(fc(&target, true), client)
-			.await
-			.unwrap();
-
-		assert!(default_handler.tcp_called.load(Ordering::Relaxed));
+	async fn explicit_default_and_a_handler_named_default_are_distinct() -> eyre::Result<()> {
+		for (action, use_first) in [(RouteAction::Default, true), (RouteAction::Forward("default".into()), false)] {
+			let first = Arc::new(MockHandler::new());
+			let named = Arc::new(MockHandler::new());
+			let mut dispatcher = Dispatcher::new(StubRouter::new(action), crate::AppHandle::new().context());
+			dispatcher.add_handler("primary", first.clone())?;
+			dispatcher.add_handler("default", named.clone())?;
+			let (client, _server) = tokio::io::duplex(8);
+			let target = TargetAddr::Domain("example.com".into(), 80);
+			dispatcher.into_callback().handle_tcpstream(fc(&target, true), client).await?;
+			assert_eq!(first.tcp_called.load(Ordering::Relaxed), use_first);
+			assert_eq!(named.tcp_called.load(Ordering::Relaxed), !use_first);
+		}
+		Ok(())
 	}
 
 	#[tokio::test]
-	async fn dispatcher_unknown_handler_falls_back_to_default() {
-		// Router returns a name that isn't registered — should fall back to
-		// "default"
-		let default_handler = Arc::new(MockHandler::new());
-		let mut dispatcher = Dispatcher::new(
-			StubRouter::new(RouteAction::Forward("nonexistent_handler".into())),
-			crate::AppHandle::new().context(),
-		);
-		dispatcher.add_handler("default", default_handler.clone());
-
-		let (client, _server) = tokio::io::duplex(1024);
-		let target = TargetAddr::Domain("any.com".into(), 80);
-		dispatcher
-			.into_callback()
-			.handle_tcpstream(fc(&target, true), client)
-			.await
-			.unwrap();
-
-		assert!(default_handler.tcp_called.load(Ordering::Relaxed));
+	async fn duplicate_handler_leaves_original_registered() -> eyre::Result<()> {
+		let original = Arc::new(MockHandler::new());
+		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Default), crate::AppHandle::new().context());
+		dispatcher.add_handler("primary", original.clone())?;
+		let error = dispatcher.add_handler("primary", Arc::new(MockHandler::new())).unwrap_err();
+		assert_eq!(error.to_string(), "duplicate outbound 'primary'");
+		let (client, _server) = tokio::io::duplex(8);
+		let target = TargetAddr::Domain("example.com".into(), 80);
+		dispatcher.into_callback().handle_tcpstream(fc(&target, true), client).await?;
+		assert!(original.tcp_called.load(Ordering::Relaxed));
+		Ok(())
 	}
 
 	#[tokio::test]
 	async fn dispatcher_no_handler_returns_error() {
-		// No handlers registered at all — should error
-		let dispatcher = Dispatcher::new(
-			StubRouter::new(RouteAction::Forward("missing".into())),
-			crate::AppHandle::new().context(),
-		);
-
-		let (client, _server) = tokio::io::duplex(1024);
-		let result = dispatcher
-			.into_callback()
-			.handle_tcpstream(fc(&TargetAddr::Domain("a.com".into(), 80), true), client)
-			.await;
-		assert!(result.is_err());
+		for (action, error) in [
+			(RouteAction::Default, "no default outbound registered"),
+			(RouteAction::Forward("missing".into()), "unknown outbound 'missing'"),
+		] {
+			let dispatcher = Dispatcher::new(StubRouter::new(action), crate::AppHandle::new().context());
+			let (client, _server) = tokio::io::duplex(8);
+			let result = dispatcher
+				.into_callback()
+				.handle_tcpstream(fc(&TargetAddr::Domain("example.com".into(), 80), true), client)
+				.await;
+			assert_eq!(result.unwrap_err().to_string(), error);
+		}
 	}
 
 	/// Keep the outbound channels alive independently of the dispatch future.
@@ -664,7 +685,7 @@ mod tests {
 			let router = StubRouter::new(RouteAction::Forward("relay".into()));
 			let mut dispatcher = Dispatcher::new(router, ctx.context());
 			let (handoff, mut worker) = mpsc::unbounded_channel();
-			dispatcher.add_handler("relay", Arc::new(Handoff(handoff)));
+			dispatcher.add_handler("relay", Arc::new(Handoff(handoff))).unwrap();
 			if matches!(end, End::CancelFull) {
 				dispatcher = dispatcher.with_outbound("relay").unwrap();
 			}

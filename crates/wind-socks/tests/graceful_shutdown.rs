@@ -21,7 +21,7 @@ struct ForwardRouter;
 
 impl Router for ForwardRouter {
 	async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-		Ok(RouteDecision::forward("default"))
+		Ok(RouteDecision::forward_default())
 	}
 }
 
@@ -62,7 +62,7 @@ async fn spawn_inbound(cancel: CancellationToken) -> (SocketAddr, tokio::task::J
 		bound_addr: None,
 	};
 	let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
-	dispatcher.add_handler("default", Arc::new(ParkOutbound));
+	dispatcher.add_handler("default", Arc::new(ParkOutbound)).unwrap();
 	let inbound = SocksInbound::new(opts, cancel);
 	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
 

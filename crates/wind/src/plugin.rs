@@ -25,7 +25,8 @@ use crate::conf::{
 	resolved::{ResolvedConfig, ResolvedInboundOpts, ResolvedOutbound},
 };
 
-/// Router — always forwards to the first outbound (TODO: ACL rules).
+/// Outbound dependencies can reorder registration. Keep the first tag
+/// declared in the configuration as the CLI default.
 #[derive(Clone)]
 pub struct DefaultRouter {
 	pub default: String,
@@ -67,7 +68,7 @@ impl Plugin for WindPlugin {
 		for ob in socks {
 			if let ResolvedOutbound::Socks { tag, opts, udp } = ob {
 				let out = SocksOutbound::new(opts).with_udp_options(udp, ctx.child_token())?;
-				app.add_outbound(tag, Arc::new(out));
+				app.add_outbound(tag, Arc::new(out))?;
 			}
 		}
 		let mut inbounds = Vec::new();
@@ -93,17 +94,17 @@ impl Plugin for WindPlugin {
 				} => {
 					let out = TuicOutbound::new_with_pq(ctx.clone(), opts, prefer_post_quantum).await?;
 					out.start_poll().await?;
-					app.add_outbound(tag.clone(), Arc::new(out));
+					app.add_outbound(tag.clone(), Arc::new(out))?;
 					info!(target: "wind_boot", "outbound '{tag}' [tuic]");
 				}
 				ResolvedOutbound::Hysteria2 { tag, opts } => {
 					let out = wind_hysteria2::Hysteria2Outbound::new(ctx.clone(), opts);
+					app.add_outbound(tag.clone(), Arc::new(out))?;
 					info!(target: "wind_boot", "outbound '{tag}' [hysteria2]");
-					app.add_outbound(tag, Arc::new(out));
 				}
 				ResolvedOutbound::Naive { tag, opts } => {
 					let out = NaiveOutbound::new(opts).await?;
-					app.add_outbound(tag.clone(), Arc::new(out));
+					app.add_outbound(tag.clone(), Arc::new(out))?;
 					info!(target: "wind_boot", "outbound '{tag}' [naive]");
 				}
 				ResolvedOutbound::LoadBalance { tag, opts } => {
@@ -133,10 +134,10 @@ impl Plugin for WindPlugin {
 						children,
 					);
 					let lb_arc = Arc::new(lb_out);
+					app.add_outbound(tag.clone(), lb_arc.clone())?;
 					// The outbound itself decides whether to probe: it is a
 					// no-op for `lazy` groups.
 					lb_arc.start_health_check();
-					app.add_outbound(tag.clone(), lb_arc);
 					info!(target: "wind_boot", "outbound '{tag}' [load-balance]");
 				}
 			}

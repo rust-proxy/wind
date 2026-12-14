@@ -1623,7 +1623,7 @@ pub(super) mod tests {
 
 	fn callback(handler: impl Outbound) -> InboundCallback {
 		let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
-		dispatcher.add_handler("test", Arc::new(handler));
+		dispatcher.add_handler("test", Arc::new(handler)).unwrap();
 		dispatcher.into_callback()
 	}
 

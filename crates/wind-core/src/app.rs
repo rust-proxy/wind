@@ -13,7 +13,7 @@
 //! bundle can be threaded into each one's opts at `run` time — this keeps the
 //! builder decoupled from the concrete protocol crates (no circular deps).
 
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use bytesize::ByteSize;
 use eyre::WrapErr;
@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 
 use crate::{
 	AbstractInbound, AppContext, AppHandle, Dispatcher, InboundCallback, Outbound, Router,
+	dispatcher::OutboundRegistry,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, UserTraffic},
 	inbound::RunningInbound,
 };
@@ -33,7 +34,7 @@ type InboundFactory = Box<dyn FnOnce(InboundHooks, Arc<AppContext>) -> Box<dyn A
 
 #[derive(Default)]
 struct Registry {
-	outbounds: Arc<HashMap<String, Arc<dyn Outbound>>>,
+	outbounds: Arc<OutboundRegistry>,
 	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 	factories: Vec<(Option<String>, InboundFactory)>,
 }
@@ -51,9 +52,10 @@ pub trait Plugin: Send + 'static {
 }
 
 type BuildFuture<'a> = Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>>;
+type Configure = Box<dyn FnOnce(&mut Startup) -> eyre::Result<()> + Send>;
 
 enum Step {
-	Configure(Box<dyn FnOnce(&mut Startup) + Send>),
+	Configure(Configure),
 	Plugin(Box<dyn for<'a> FnOnce(&'a mut Startup) -> BuildFuture<'a> + Send>),
 }
 
@@ -111,15 +113,24 @@ impl App {
 		self
 	}
 
-	fn configure(mut self, configure: impl FnOnce(&mut Startup) + Send + 'static) -> Self {
+	fn configure(self, configure: impl FnOnce(&mut Startup) + Send + 'static) -> Self {
+		self.try_configure(move |startup| {
+			configure(startup);
+			Ok(())
+		})
+	}
+
+	fn try_configure(mut self, configure: impl FnOnce(&mut Startup) -> eyre::Result<()> + Send + 'static) -> Self {
 		self.steps.push(Step::Configure(Box::new(configure)));
 		self
 	}
 
 	/// Register [`Startup::add_outbound`] in declaration order.
+	/// Duplicate names, including those registered by plugins, fail
+	/// [`Self::run`].
 	pub fn add_outbound(self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> Self {
 		let name = name.into();
-		self.configure(move |startup| startup.add_outbound(name, handler))
+		self.try_configure(move |startup| startup.add_outbound(name, handler))
 	}
 
 	/// Register [`Startup::set_tls_sniffer`] in declaration order.
@@ -205,7 +216,10 @@ impl App {
 				// if already cancelled. They may supply the final traffic
 				// report.
 				Step::Configure(configure) => {
-					configure(&mut startup);
+					result = configure(&mut startup);
+					if result.is_err() {
+						break;
+					}
 					continue;
 				}
 				Step::Plugin(build) => build,
@@ -271,8 +285,11 @@ impl Startup {
 		self.ctx.clone()
 	}
 
-	pub fn add_outbound(&mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) {
-		Arc::make_mut(&mut self.registry.outbounds).insert(name.into(), handler);
+	/// Register a unique name. The first outbound serves
+	/// [`crate::RouteAction::Default`]. A duplicate returns an error without
+	/// replacing the original handler.
+	pub fn add_outbound(&mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> eyre::Result<()> {
+		Arc::make_mut(&mut self.registry.outbounds).insert(name.into(), handler)
 	}
 
 	/// A previously registered outbound, for resolving plugin dependencies.

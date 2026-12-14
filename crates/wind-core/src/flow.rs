@@ -167,11 +167,9 @@ impl FlowContext {
 
 	/// Lower this context into the rule-evaluation [`MatchContext`].
 	///
-	/// Fills every connection-derived field (`src_ip`, `src_port`, `dst_*`,
-	/// `domain`, `network`, `inbound_*`). The `geoip_lookup` / `asn_lookup` /
-	/// `geosite_lookup` closures are owned by the engine (they borrow its
-	/// geodata), so callers bind those after this call — see
-	/// `wind_acl::AclEngine::do_route` for the canonical wiring.
+	/// Replaces all connection-derived fields, including any previous domain
+	/// or destination IP. Preserves lookup callbacks and caller-supplied
+	/// process and DSCP metadata.
 	///
 	/// `inbound_user` is only populated when the [`UserId`] is valid UTF-8,
 	/// since `IN-USER` rules match against rule text; binary identities simply
@@ -185,20 +183,11 @@ impl FlowContext {
 		ctx.inbound_name = Some(&self.inbound_tag);
 		ctx.inbound_user = self.user.as_ref().and_then(|u| std::str::from_utf8(u.as_bytes()).ok());
 
-		match &self.target {
-			TargetAddr::Domain(d, p) => {
-				ctx.domain = Some(d);
-				ctx.dst_port = Some(*p);
-			}
-			TargetAddr::IPv4(ip, p) => {
-				ctx.dst_ip = Some(std::net::IpAddr::V4(*ip));
-				ctx.dst_port = Some(*p);
-			}
-			TargetAddr::IPv6(ip, p) => {
-				ctx.dst_ip = Some(std::net::IpAddr::V6(*ip));
-				ctx.dst_port = Some(*p);
-			}
-		}
+		(ctx.domain, ctx.dst_ip, ctx.dst_port) = match &self.target {
+			TargetAddr::Domain(domain, port) => (Some(domain.as_str()), None, Some(*port)),
+			TargetAddr::IPv4(ip, port) => (None, Some((*ip).into()), Some(*port)),
+			TargetAddr::IPv6(ip, port) => (None, Some((*ip).into()), Some(*port)),
+		};
 	}
 }
 
@@ -238,6 +227,28 @@ mod tests {
 		assert_eq!(mc.inbound_port, Some(1080));
 		assert_eq!(mc.inbound_type, Some(InboundType::Socks));
 		assert_eq!(mc.inbound_user, Some("alice"));
+	}
+
+	#[test]
+	fn reusing_match_context_replaces_the_destination_without_losing_external_fields() {
+		let domain = ctx();
+		for addr in ["203.0.113.1:80", "[2001:db8::1]:80"] {
+			let addr = addr.parse::<SocketAddr>().unwrap();
+			let ip = FlowContext {
+				target: addr.into(),
+				..ctx()
+			};
+			let mut mc = MatchContext {
+				dscp: Some(42),
+				..Default::default()
+			};
+			domain.apply_to_match_context(&mut mc);
+			ip.apply_to_match_context(&mut mc);
+			assert_eq!((mc.domain, mc.dst_ip, mc.dst_port), (None, Some(addr.ip()), Some(80)));
+			domain.apply_to_match_context(&mut mc);
+			assert_eq!((mc.domain, mc.dst_ip, mc.dst_port), (Some("example.com"), None, Some(443)));
+			assert_eq!(mc.dscp, Some(42));
+		}
 	}
 
 	#[test]

@@ -42,6 +42,7 @@ fn socks_ctx(target: &TargetAddr) -> FlowContext {
 fn forwarded<'a>(action: &'a RouteAction<'_>) -> Option<&'a str> {
 	match action {
 		RouteAction::Forward(name) => Some(name.as_ref()),
+		RouteAction::Default => panic!("ACL must select an outbound by name"),
 		RouteAction::Reject(_) => None,
 	}
 }
