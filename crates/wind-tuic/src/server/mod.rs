@@ -1174,6 +1174,8 @@ pub(super) mod tests {
 		closes: Mutex<Vec<(u32, Vec<u8>)>>,
 		exports: AtomicUsize,
 		handshake_fails: AtomicBool,
+		datagrams_sent: AtomicUsize,
+		cancel_on_datagram: OnceLock<CancellationToken>,
 	}
 
 	/// Visible to the sibling `server::masquerade` test module, which drives
@@ -1274,6 +1276,12 @@ pub(super) mod tests {
 		}
 
 		fn send_datagram(&self, data: bytes::Bytes) -> Result<(), QuicError> {
+			if let Some(obs) = &self.obs {
+				obs.datagrams_sent.fetch_add(1, Ordering::Relaxed);
+				if let Some(cancel) = obs.cancel_on_datagram.get() {
+					cancel.cancel();
+				}
+			}
 			if data.as_ref() == [crate::proto::VER, CommandTag::Heartbeat as u8] {
 				self.heartbeat_sent.notify_waiters();
 			}
@@ -1845,6 +1853,46 @@ pub(super) mod tests {
 			&[value],
 		)
 		.unwrap()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn cancelled_udp_session_stops_sending_queued_replies() {
+		struct ReplyTwice;
+		impl Outbound for ReplyTwice {
+			async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
+				unreachable!()
+			}
+
+			async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, mut stream: CoreUdpStream<R>) -> eyre::Result<()> {
+				let packet = stream.rx.recv().await.unwrap();
+				// Queue both replies before the worker can poll its receiver.
+				stream.tx.try_send(packet.clone())?;
+				stream.tx.try_send(packet)?;
+				Ok(())
+			}
+		}
+
+		let (conn, obs) = DummyConn::observed();
+		let ctx = unauthenticated_test_ctx(conn, Arc::new(crate::StaticTuicAuth::default()));
+		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
+		let session = ctx.udp_sessions.get_or_create(&ctx, &callback(ReplyTwice), 7).await;
+		obs.cancel_on_datagram.set(session.cancel.clone()).unwrap();
+		session
+			.tuic_stream
+			.receive_packet(UdpPacket {
+				source: None,
+				target: wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 9),
+				payload: "request".into(),
+			})
+			.await
+			.unwrap();
+
+		let limit = Duration::from_secs(1);
+		tokio::time::timeout(limit, session.cancel.cancelled()).await.unwrap();
+		ctx.conn_cancel.cancel();
+		ctx.tasks.close();
+		tokio::time::timeout(limit, ctx.tasks.wait()).await.unwrap();
+		assert_eq!(obs.datagrams_sent.load(Ordering::Relaxed), 1);
 	}
 
 	#[tokio::test(start_paused = true)]

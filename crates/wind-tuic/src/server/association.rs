@@ -146,9 +146,14 @@ impl<C: QuicConnection> UdpAssociations<C> {
 			cancel: self.root.child_token(),
 		});
 		let response_stream = session.tuic_stream.clone();
+		let response_cancel = session.cancel.clone();
 		// Flow control can stall a send as well as the channel read.
-		spawn_connection_child(&ctx.tasks, session.cancel.clone(), async move {
+		spawn_connection_child(&ctx.tasks, response_cancel.clone(), async move {
 			while let Some(packet) = from_outbound_rx.recv().await {
+				// Native sends can drain the queue without yielding.
+				if response_cancel.is_cancelled() {
+					break;
+				}
 				if let Err(e) = response_stream.send_packet(packet).await {
 					warn!("Failed to send UDP response (assoc {}): {}", assoc_id, e);
 					break;
