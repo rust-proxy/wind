@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tracing::Instrument;
 use wind_core::{
-	Outbound, RoutedFlow,
+	BoxTcpStream, ConnectRequest, Outbound, RoutedFlow, TcpConnector,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
 	udp::UdpStream,
@@ -61,12 +61,25 @@ impl SocksOutbound {
 }
 
 #[async_trait]
+impl TcpConnector for SocksOutbound {
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+		let mut stream = connect_socks5_tcp(request.target(), &self.opts).await?;
+		stream.write_all(request.initial_data).await?;
+		Ok(Box::new(stream))
+	}
+}
+
+#[async_trait]
 impl Outbound for SocksOutbound {
+	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
+		Some(self)
+	}
+
 	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
 		let target = ctx.into_forward_target();
 		let span = tracing::debug_span!("socks5_tcp", target = %target, addr = %self.opts.addr);
 		async move {
-			let mut socks_stream = connect_socks5_tcp(&self.opts.addr, &target, &self.opts).await?;
+			let mut socks_stream = connect_socks5_tcp(&target, &self.opts).await?;
 			let (_, _, err) = wind_core::io::copy_bidirectional(&mut stream, &mut socks_stream, self.opts.stream_timeout).await;
 			_ = socks_stream.shutdown().await;
 			if let Some(e) = err {
@@ -87,9 +100,9 @@ impl Outbound for SocksOutbound {
 }
 
 /// Connect to `target_addr` through the SOCKS5 proxy.
-async fn connect_socks5_tcp(socks_addr: &str, target_addr: &TargetAddr, opts: &SocksOutboundOpts) -> eyre::Result<TcpStream> {
+async fn connect_socks5_tcp(target_addr: &TargetAddr, opts: &SocksOutboundOpts) -> eyre::Result<TcpStream> {
 	let auth = crate::udp_outbound::authentication(opts)?;
-	let mut stream = TcpStream::connect(socks_addr).await?;
+	let mut stream = TcpStream::connect(&opts.addr).await?;
 	crate::wire::client_request(&mut stream, auth, 1, target_addr).await?;
 
 	// Disable Nagle on the hop to the SOCKS proxy — the same small-write

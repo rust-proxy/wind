@@ -16,8 +16,8 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use wind_core::{
-	FlowContext, Outbound, RoutedFlow, hooks::Protocol, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr,
-	udp::UdpStream,
+	ConnectMode, ConnectRequest, FlowContext, Outbound, RoutedFlow, hooks::Protocol, rule::NetworkType, tcp::AbstractTcpStream,
+	types::TargetAddr, udp::UdpStream,
 };
 
 mod ring;
@@ -346,6 +346,42 @@ async fn check_proxy_health(proxy: Arc<dyn Outbound>, url: &str) -> bool {
 	};
 
 	let target = TargetAddr::Domain(host.to_string(), port);
+	let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+	let probe = probe_http(proxy, target, request.as_bytes());
+	match tokio::time::timeout(Duration::from_secs(5), probe).await {
+		Ok(Ok(0)) => {
+			tracing::debug!("health check: empty response from {host}");
+			false
+		}
+		Ok(Ok(_)) => true,
+		Ok(Err(e)) => {
+			tracing::debug!(error = %e, "health check: probe failed");
+			false
+		}
+		Err(_) => {
+			tracing::debug!("health check: timeout connecting to {host}");
+			false
+		}
+	}
+}
+
+async fn probe_http(proxy: Arc<dyn Outbound>, target: TargetAddr, request: &[u8]) -> eyre::Result<usize> {
+	let mut buf = [0u8; 256];
+	if let Some(connector) = proxy.tcp_connector() {
+		// The periodic GET can be replayed. Let the transport coalesce it with
+		// connection setup, and never retry a failed dial through handle_tcp.
+		let mut client = connector
+			.connect_tcp(&ConnectRequest {
+				mode: ConnectMode::AllowEarlyData,
+				initial_data: request,
+				..ConnectRequest::new(&target)
+			})
+			.await?;
+		client.flush().await?;
+		return Ok(client.read(&mut buf).await?);
+	}
+
+	// Relay-only outbounds need a synthetic inbound and a bridge.
 	let health_ctx = FlowContext {
 		target,
 		network: NetworkType::Tcp,
@@ -357,10 +393,6 @@ async fn check_proxy_health(proxy: Arc<dyn Outbound>, url: &str) -> bool {
 		inbound_type: None,
 	};
 
-	// Create a duplex pair: we write the HTTP request on one side and hand
-	// the other side to the outbound.  The outbound connects through the
-	// child proxy to the real host; our writes appear as data sent to the
-	// host and the host's response flows back to us.
 	let (mut client, server) = tokio::io::duplex(8192);
 
 	// The running probe owns the handler, including while the worker is being
@@ -369,30 +401,8 @@ async fn check_proxy_health(proxy: Arc<dyn Outbound>, url: &str) -> bool {
 		let _ = proxy.handle_tcp(RoutedFlow::direct(health_ctx), Box::new(server)).await;
 	}));
 
-	// Send a minimal HTTP/1.1 GET.
-	let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", path, host);
-	if client.write_all(request.as_bytes()).await.is_err() {
-		return false;
-	}
-
-	// Read at least *something* back — any response means the proxy + target
-	// path is functional.
-	let mut buf = [0u8; 256];
-	match tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await {
-		Ok(Ok(n)) if n > 0 => true,
-		Ok(Ok(_)) => {
-			tracing::debug!("health check: empty response from {host}");
-			false
-		}
-		Ok(Err(e)) => {
-			tracing::debug!(error = %e, "health check: read error");
-			false
-		}
-		Err(_timeout) => {
-			tracing::debug!("health check: timeout connecting to {host}");
-			false
-		}
-	}
+	client.write_all(request).await?;
+	Ok(client.read(&mut buf).await?)
 }
 
 /// Parse `http://host[:port][/path]` or `https://host[:port][/path]` into
@@ -429,6 +439,7 @@ mod tests {
 
 	use super::*;
 
+	mod health;
 	mod udp_dispatch;
 
 	struct DummyOutbound {

@@ -1,0 +1,142 @@
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use wind_core::{BoxTcpStream, ConnectTarget, TcpConnector};
+
+use super::*;
+
+const URL: &str = "http://probe.test:8080/check";
+const GET: &[u8] = b"GET /check HTTP/1.1\r\nHost: probe.test\r\nConnection: close\r\n\r\n";
+
+enum Behavior {
+	Dial,
+	DialError,
+	BlockedDial,
+	Relay,
+	BlockedRelay,
+}
+
+struct Probe {
+	behavior: Behavior,
+	dials: AtomicUsize,
+	relays: AtomicUsize,
+	entered: CancellationToken,
+	stopped: CancellationToken,
+}
+
+impl Probe {
+	fn new(behavior: Behavior) -> Arc<Self> {
+		Arc::new(Self {
+			behavior,
+			dials: AtomicUsize::new(0),
+			relays: AtomicUsize::new(0),
+			entered: CancellationToken::new(),
+			stopped: CancellationToken::new(),
+		})
+	}
+
+	async fn block<T>(&self) -> T {
+		let _guard = self.stopped.clone().drop_guard();
+		self.entered.cancel();
+		std::future::pending().await
+	}
+
+	fn calls(&self) -> (usize, usize) {
+		(self.dials.load(Ordering::Relaxed), self.relays.load(Ordering::Relaxed))
+	}
+}
+
+#[async_trait]
+impl TcpConnector for Probe {
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+		self.dials.fetch_add(1, Ordering::Relaxed);
+		if matches!(self.behavior, Behavior::BlockedDial) {
+			return self.block().await;
+		}
+		assert!(matches!(request.destination, ConnectTarget::Direct(_)));
+		assert_eq!(request.target(), &TargetAddr::Domain("probe.test".into(), 8080));
+		assert_eq!(request.mode, ConnectMode::AllowEarlyData);
+		assert_eq!(request.initial_data, GET);
+		if matches!(self.behavior, Behavior::DialError) {
+			eyre::bail!("dial failed");
+		}
+		// Dropping the peer leaves one response byte and rejects any duplicate
+		// GET.
+		let (client, mut peer) = tokio::io::duplex(1);
+		peer.write_all(b"H").await?;
+		Ok(Box::new(client))
+	}
+}
+
+#[async_trait]
+impl Outbound for Probe {
+	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
+		match self.behavior {
+			Behavior::Relay | Behavior::BlockedRelay => None,
+			_ => Some(self),
+		}
+	}
+
+	async fn handle_tcp(&self, flow: RoutedFlow, mut stream: BoxTcpStream) -> eyre::Result<()> {
+		self.relays.fetch_add(1, Ordering::Relaxed);
+		if matches!(self.behavior, Behavior::BlockedRelay) {
+			return self.block().await;
+		}
+		assert_eq!(flow.forward_target(), &TargetAddr::Domain("probe.test".into(), 8080));
+		assert_eq!(flow.routing_context().inbound_tag.as_ref(), "health-check");
+		let mut request = [0; GET.len()];
+		stream.read_exact(&mut request).await?;
+		assert_eq!(request, GET);
+		stream.write_all(b"H").await?;
+		Ok(())
+	}
+
+	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
+		unreachable!("health checks use TCP")
+	}
+}
+
+#[tokio::test]
+async fn probes_use_the_connector_and_only_bridge_when_it_is_absent() {
+	for (behavior, alive, expected) in [
+		(Behavior::Dial, true, (1, 0)),
+		(Behavior::DialError, false, (1, 0)),
+		(Behavior::Relay, true, (0, 1)),
+	] {
+		let proxy = Probe::new(behavior);
+		assert_eq!(check_proxy_health(proxy.clone(), URL).await, alive);
+		assert_eq!(proxy.calls(), expected);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_covers_dial_and_blocked_bridge_writes_and_cancels_both() {
+	// Exceed the duplex capacity so a bridge cannot finish writing the request.
+	let url = format!("{URL}{}", "x".repeat(8192));
+	for (behavior, expected) in [(Behavior::BlockedDial, (1, 0)), (Behavior::BlockedRelay, (0, 1))] {
+		let proxy = Probe::new(behavior);
+		let started = tokio::time::Instant::now();
+		let probe = check_proxy_health(proxy.clone(), &url);
+		assert!(!timeout(Duration::from_secs(6), probe).await.unwrap());
+		assert!(started.elapsed() >= Duration::from_secs(5));
+		timeout(Duration::from_secs(1), proxy.stopped.cancelled()).await.unwrap();
+		assert_eq!(proxy.calls(), expected);
+	}
+}
+
+#[tokio::test]
+async fn dropping_the_group_cancels_an_in_flight_dial() {
+	let proxy = Probe::new(Behavior::BlockedDial);
+	let lb = Arc::new(LoadBalanceOutbound::new(
+		LoadBalanceOpts {
+			lazy: false,
+			..make_opts(LoadBalanceStrategy::RoundRobin)
+		},
+		vec![proxy.clone()],
+	));
+	lb.start_health_check();
+	let limit = Duration::from_secs(2);
+	timeout(limit, proxy.entered.cancelled()).await.unwrap();
+	drop(lb);
+	timeout(limit, proxy.stopped.cancelled()).await.unwrap();
+	assert_eq!(proxy.calls(), (1, 0));
+}

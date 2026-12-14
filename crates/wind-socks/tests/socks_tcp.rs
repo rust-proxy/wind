@@ -315,6 +315,52 @@ async fn socks4_and_4a_relay_pipelined_payload_in_both_modes() {
 }
 
 #[tokio::test]
+async fn connector_authenticates_then_delivers_the_initial_data_once_before_later_writes() -> eyre::Result<()> {
+	use wind_core::{ConnectMode, ConnectRequest};
+	use wind_socks::action::{SocksOutbound, SocksOutboundOpts};
+
+	let echo = spawn_echo().await;
+	let (proxy, cancel) = spawn_socks(Some(Arc::new(StaticUserPass::new("client", "demo")))).await;
+	let outbound = |password: &str| {
+		SocksOutbound::new(SocksOutboundOpts {
+			addr: proxy.to_string(),
+			username: Some("client".into()),
+			password: Some(password.into()),
+			allow_udp: None,
+			stream_timeout: Duration::ZERO,
+			tcp_keepalive: None,
+		})
+	};
+	let target = TargetAddr::Domain("echo.test".into(), echo.port());
+	let initial = vec![0x5a; 128 * 1024];
+	let request = ConnectRequest {
+		mode: ConnectMode::AllowEarlyData,
+		initial_data: &initial,
+		..ConnectRequest::new(&target)
+	};
+	tokio::time::timeout(Duration::from_secs(5), async {
+		assert!(
+			outbound("wrong")
+				.tcp_connector()
+				.unwrap()
+				.connect_tcp(&request)
+				.await
+				.is_err()
+		);
+		let mut stream = outbound("demo").tcp_connector().unwrap().connect_tcp(&request).await?;
+		stream.write_all(b"tail").await?;
+		stream.shutdown().await?;
+		let mut echoed = Vec::new();
+		stream.read_to_end(&mut echoed).await?;
+		assert_eq!(echoed.split_at(initial.len()), (initial.as_slice(), b"tail".as_slice()));
+		Ok::<_, eyre::Report>(())
+	})
+	.await??;
+	cancel.cancel();
+	Ok(())
+}
+
+#[tokio::test]
 async fn http_connect_in_both_modes_through_authenticated_socks_outbound() {
 	use wind_socks::action::{SocksOutbound, SocksOutboundOpts};
 	let echo = spawn_echo().await;

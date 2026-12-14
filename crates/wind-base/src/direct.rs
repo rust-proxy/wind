@@ -12,7 +12,7 @@ use tokio::{
 };
 use tracing::Instrument;
 use wind_core::{
-	Outbound, RoutedFlow,
+	BoxTcpStream, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector,
 	resolve::Resolver,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
@@ -68,16 +68,42 @@ impl DirectOutbound {
 	pub fn new(opts: DirectOutboundOpts, resolver: Arc<dyn Resolver>) -> Self {
 		Self { opts, resolver }
 	}
+
+	async fn dial_tcp(&self, target: &TargetAddr, mode: ConnectMode) -> eyre::Result<TcpStream> {
+		let addr = resolve_target_with_preference(target, self.resolver.as_ref(), self.opts.ip_mode).await?;
+		// TCP_FASTOPEN_CONNECT can defer the handshake until the first write.
+		// An established-only dial must also work when the server speaks first.
+		if mode == ConnectMode::Established && self.opts.tfo {
+			let opts = DirectOutboundOpts {
+				tfo: false,
+				..self.opts.clone()
+			};
+			return connect_direct_tcp(addr, &opts).await;
+		}
+		connect_direct_tcp(addr, &self.opts).await
+	}
+}
+
+#[async_trait]
+impl TcpConnector for DirectOutbound {
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+		let mut stream = self.dial_tcp(request.target(), request.mode).await?;
+		stream.write_all(request.initial_data).await?;
+		Ok(Box::new(stream))
+	}
 }
 
 #[async_trait]
 impl Outbound for DirectOutbound {
+	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
+		Some(self)
+	}
+
 	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 		let target = ctx.into_forward_target();
 		let span = tracing::debug_span!("direct_tcp", target = %target);
 		async move {
-			let target_sa = resolve_target_with_preference(&target, self.resolver.as_ref(), self.opts.ip_mode).await?;
-			let mut target_stream = connect_direct_tcp(target_sa, &self.opts).await?;
+			let mut target_stream = self.dial_tcp(&target, ConnectMode::AllowEarlyData).await?;
 			let (_, _, err) =
 				wind_core::io::copy_bidirectional(&mut stream, &mut target_stream, self.opts.stream_timeout).await;
 			_ = target_stream.shutdown().await;
@@ -447,14 +473,12 @@ fn unmap_source(addr: SocketAddr) -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
+	use tokio::{io::AsyncReadExt, net::TcpListener};
+
 	use super::*;
 
-	#[tokio::test]
-	async fn tfo_connect_transfers_the_first_write() -> eyre::Result<()> {
-		use tokio::{io::AsyncReadExt, net::TcpListener};
-
-		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-		let opts = DirectOutboundOpts {
+	fn loopback_opts() -> DirectOutboundOpts {
+		DirectOutboundOpts {
 			bind_ipv4: Some(Ipv4Addr::LOCALHOST),
 			bind_ipv6: None,
 			bind_device: None,
@@ -464,7 +488,80 @@ mod tests {
 			routing_mark: None,
 			tfo: true,
 			mptcp: false,
-		};
+		}
+	}
+
+	#[tokio::test]
+	async fn connector_respects_stack_preference_and_orders_initial_data_before_writes() -> eyre::Result<()> {
+		use std::{future::Future, net::IpAddr, pin::Pin};
+
+		struct DualStack;
+		impl Resolver for DualStack {
+			fn resolve<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>> {
+				unreachable!("the outbound overrides the resolver's default")
+			}
+
+			fn resolve_all<'a>(
+				&'a self,
+				host: &'a str,
+			) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IpAddr>>> + Send + 'a>> {
+				assert_eq!(host, "echo.test");
+				Box::pin(async { Ok(vec![Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()]) })
+			}
+		}
+
+		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+		let target = TargetAddr::Domain("echo.test".into(), listener.local_addr()?.port());
+		let outbound = DirectOutbound::new(
+			DirectOutboundOpts {
+				ip_mode: Some(StackPrefer::V4only),
+				..loopback_opts()
+			},
+			Arc::new(DualStack),
+		);
+		let connector = outbound.tcp_connector().unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let initial = vec![0x5a; 128 * 1024];
+			let send = async {
+				let mut client = connector
+					.connect_tcp(&ConnectRequest {
+						mode: ConnectMode::AllowEarlyData,
+						initial_data: &initial,
+						..ConnectRequest::new(&target)
+					})
+					.await?;
+				client.write_all(b"tail").await?;
+				client.shutdown().await?;
+				assert_eq!(client.read_u8().await?, b'!');
+				Ok::<_, eyre::Report>(())
+			};
+			let receive = async {
+				let (mut peer, addr) = listener.accept().await?;
+				assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+				let mut bytes = Vec::new();
+				peer.read_to_end(&mut bytes).await?;
+				assert_eq!(bytes.split_at(initial.len()), (initial.as_slice(), b"tail".as_slice()));
+				peer.write_all(b"!").await?;
+				Ok::<_, eyre::Report>(())
+			};
+			tokio::try_join!(send, receive)?;
+
+			// With TFO configured, an established-only caller can still read
+			// first without a write to trigger the handshake.
+			let mut client = connector.connect_tcp(&ConnectRequest::new(&target)).await?;
+			let (mut peer, _) = listener.accept().await?;
+			peer.write_all(b"S").await?;
+			assert_eq!(client.read_u8().await?, b'S');
+			Ok::<_, eyre::Report>(())
+		})
+		.await??;
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn tfo_connect_transfers_the_first_write() -> eyre::Result<()> {
+		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+		let opts = loopback_opts();
 		tokio::time::timeout(Duration::from_secs(5), async {
 			let mut client = connect_direct_tcp(listener.local_addr()?, &opts).await?;
 			client.write_all(b"T").await?;
