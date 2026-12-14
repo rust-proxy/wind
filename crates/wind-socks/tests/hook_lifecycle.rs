@@ -17,7 +17,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use wind_core::{
 	AbstractInbound, ConnInfo, ConnectionPermit, Dispatcher, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow,
-	Router, UserId,
+	Router, StatsCollector, UserId,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks},
 	tcp::AbstractTcpStream,
 	udp::{DatagramReceiver, UdpStream},
@@ -31,6 +31,7 @@ use wind_socks::{
 /// strings so ordering and fan-out can be asserted verbatim.
 #[derive(Default)]
 struct EventLog {
+	stats: Arc<StatsCollector>,
 	events: Mutex<Vec<String>>,
 	changed: Notify,
 }
@@ -166,6 +167,7 @@ async fn spawn_inbound(
 	let (bound, mut addr) = watch::channel(None);
 	let log = Arc::new(EventLog::default());
 	let hooks = InboundHooks {
+		stats: Some(log.stats.clone()),
 		connection: Some(Arc::new(FanOutConnectionHooks(vec![
 			Arc::new(RecordingHooks { log: log.clone() }),
 			Arc::new(policy),
@@ -340,6 +342,11 @@ async fn http_checks_every_request_and_reserves_once_per_admitted_identity() {
 	})
 	.await
 	.unwrap();
+	for (user, requests) in [("alice", 2), ("bob", 1)] {
+		let traffic = log.stats.snapshot_user(&UserId::from(user)).unwrap();
+		assert_eq!(traffic.request_count, requests);
+		assert!(traffic.upload > 0 && traffic.download > 0);
+	}
 	let mut events = log.wait_until(|events| events.len() >= 7).await;
 	events[3..5].sort();
 	assert_eq!(

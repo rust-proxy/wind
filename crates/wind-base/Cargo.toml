@@ -23,7 +23,6 @@ socket2 = "0.6"
 eyre = "0.6"
 tracing = "0.1"
 bytes = "1"
-async-trait = "0.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { version = "0.32", features = ["net"] }

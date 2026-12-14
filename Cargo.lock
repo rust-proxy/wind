@@ -5971,7 +5971,6 @@ dependencies = [
 name = "wind-base"
 version = "0.3.1"
 dependencies = [
- "async-trait",
  "bytes",
  "eyre",
  "nix 0.32.0",

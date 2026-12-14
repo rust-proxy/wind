@@ -16,7 +16,7 @@ use std::{
 use tracing::Instrument as _;
 use wind_core::{
 	FlowContext, RouteAction, RouteDecision, RouteRequest, Router, is_private_ip,
-	resolve::{Resolver, resolve_target},
+	resolve::{Resolver, SystemResolver, resolve_target},
 	types::TargetAddr,
 };
 use wind_geodata::{BoundRuleSet, GeoData, GeoIp, GeoSite, GeoSiteDomain};
@@ -93,7 +93,7 @@ fn is_local_destination(ip: IpAddr) -> bool {
 /// Construct one via [`AclEngine::builder`]. It implements [`Router`], so it
 /// can be handed directly to [`wind_core::Dispatcher::new`] or
 /// [`wind_core::App::set_router`].
-pub struct AclEngine {
+pub struct AclEngine<R = SystemResolver> {
 	/// Compiled IR. apernet-converted rules precede Clash rules in source
 	/// order, so first-match-wins gives them precedence.
 	// If an IP rule requires DNS, first evaluate the prefix without DNS.
@@ -101,7 +101,7 @@ pub struct AclEngine {
 	ruleset: Phase,
 	guards: GuardConfig,
 	/// Required whenever `guards.enabled()`. Validated at build time.
-	resolver: Option<Arc<dyn Resolver>>,
+	resolver: Option<Arc<R>>,
 	/// GeoIP / GeoSite database. When present, `GEOIP` / `GEOSITE` rules match
 	/// against it; when absent those rules can never match (and a warning is
 	/// emitted at build time if any are present).
@@ -124,7 +124,9 @@ impl AclEngine {
 			hijack_seen: false,
 		}
 	}
+}
 
+impl<R: Resolver> AclEngine<R> {
 	pub fn geodata(&self) -> Option<Arc<GeoData>> {
 		self.geodata.clone()
 	}
@@ -142,9 +144,9 @@ impl AclEngine {
 		}
 		let resolver = self
 			.resolver
-			.as_ref()
+			.as_deref()
 			.expect("guards enabled without a resolver (should be rejected at build time)");
-		let resolved = resolve_target(target.as_ref().unwrap_or(&ctx.target), resolver.as_ref()).await?;
+		let resolved = resolve_target(target.as_ref().unwrap_or(&ctx.target), resolver).await?;
 		if self.guards.drop_loopback && is_local_destination(resolved.ip()) {
 			tracing::debug!(resolved = %resolved, "dropping local-host connection");
 			return Ok((
@@ -227,7 +229,7 @@ impl AclEngine {
 	}
 }
 
-impl Router for AclEngine {
+impl<R: Resolver> Router for AclEngine<R> {
 	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
 		let ctx = request.context();
 		let span = tracing::debug_span!("acl_route", target = %ctx.target, proto = if ctx.is_tcp() { "tcp" } else { "udp" });
@@ -236,7 +238,7 @@ impl Router for AclEngine {
 }
 
 /// Builder for [`AclEngine`]. See [`AclEngine::builder`].
-pub struct AclEngineBuilder {
+pub struct AclEngineBuilder<R = SystemResolver> {
 	default_outbound: String,
 	apernet: Vec<Rule>,
 	clash: Vec<Rule>,
@@ -244,13 +246,13 @@ pub struct AclEngineBuilder {
 	/// ACL already lowered to wind rules). Evaluated between apernet and clash.
 	raw: Vec<Rule>,
 	guards: GuardConfig,
-	resolver: Option<Arc<dyn Resolver>>,
+	resolver: Option<Arc<R>>,
 	geodata: Option<Arc<GeoData>>,
 	imports: Vec<(String, Arc<GeoData>)>,
 	hijack_seen: bool,
 }
 
-impl AclEngineBuilder {
+impl<R: Resolver> AclEngineBuilder<R> {
 	/// Add Clash / Mihomo rule lines (e.g. `DOMAIN-SUFFIX,google.com,proxy`).
 	///
 	/// Returns an error identifying the first invalid line.
@@ -299,9 +301,18 @@ impl AclEngineBuilder {
 	/// Set the resolver for guards and destination IP rules. Without one, a
 	/// domain that reaches a resolving IP rule fails closed. A no-resolve rule
 	/// only uses an address already known at that point in rule order.
-	pub fn resolver(mut self, resolver: Arc<dyn Resolver>) -> Self {
-		self.resolver = Some(resolver);
-		self
+	pub fn resolver<T: Resolver>(self, resolver: Arc<T>) -> AclEngineBuilder<T> {
+		AclEngineBuilder {
+			default_outbound: self.default_outbound,
+			apernet: self.apernet,
+			clash: self.clash,
+			raw: self.raw,
+			guards: self.guards,
+			resolver: Some(resolver),
+			geodata: self.geodata,
+			imports: self.imports,
+			hijack_seen: self.hijack_seen,
+		}
 	}
 
 	/// Bind GeoIP, GeoSite, ASN and named sets to a shared snapshot.
@@ -327,7 +338,7 @@ impl AclEngineBuilder {
 	}
 
 	/// Finalize the engine. Errors if a guard is enabled without a resolver.
-	pub fn build(self) -> eyre::Result<AclEngine> {
+	pub fn build(self) -> eyre::Result<AclEngine<R>> {
 		if self.guards.enabled() && self.resolver.is_none() {
 			eyre::bail!("loopback/private guards are enabled but no resolver was provided");
 		}

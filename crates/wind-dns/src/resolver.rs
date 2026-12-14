@@ -1,4 +1,4 @@
-use std::{net::IpAddr, pin::Pin, sync::Arc};
+use std::{net::IpAddr, sync::Arc};
 
 use eyre::{Context, Result};
 use hickory_resolver::{
@@ -23,46 +23,37 @@ impl HickoryResolver {
 	pub fn new(inner: TokioResolver, prefer: StackPrefer) -> Self {
 		Self { inner, prefer }
 	}
+
+	async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>> {
+		let lookup = self
+			.inner
+			.lookup_ip(host)
+			.await
+			.with_context(|| format!("hickory lookup_ip {host}"))?;
+		let addrs: Vec<IpAddr> = lookup.iter().collect();
+		if addrs.is_empty() {
+			eyre::bail!("no DNS records for {host}");
+		}
+		Ok(addrs)
+	}
 }
 
 impl Resolver for HickoryResolver {
-	fn resolve<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = Result<IpAddr>> + Send + 'a>> {
-		Box::pin(async move {
-			if let Ok(ip) = host.parse::<IpAddr>() {
-				return Ok(ip);
-			}
-			let lookup = self
-				.inner
-				.lookup_ip(host)
-				.await
-				.with_context(|| format!("hickory lookup_ip {host}"))?;
-			let addrs: Vec<IpAddr> = lookup.iter().collect();
-			if addrs.is_empty() {
-				eyre::bail!("no DNS records for {host}");
-			}
-			pick_addr_by_preference(addrs, self.prefer)
-				.ok_or_else(|| eyre::eyre!("no address matching {:?} for {host}", self.prefer))
-		})
+	async fn resolve(&self, host: &str) -> Result<IpAddr> {
+		if let Ok(ip) = host.parse::<IpAddr>() {
+			return Ok(ip);
+		}
+		pick_addr_by_preference(self.lookup(host).await?, self.prefer)
+			.ok_or_else(|| eyre::eyre!("no address matching {:?} for {host}", self.prefer))
 	}
 
-	fn resolve_all<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>> {
-		Box::pin(async move {
-			if let Ok(ip) = host.parse::<IpAddr>() {
-				return Ok(vec![ip]);
-			}
-			let lookup = self
-				.inner
-				.lookup_ip(host)
-				.await
-				.with_context(|| format!("hickory lookup_ip {host}"))?;
-			let addrs: Vec<IpAddr> = lookup.iter().collect();
-			if addrs.is_empty() {
-				eyre::bail!("no DNS records for {host}");
-			}
-			let addrs = filter_addrs_by_preference(addrs, self.prefer);
-			bail_if_no_addrs(&addrs, host, self.prefer)?;
-			Ok(addrs)
-		})
+	async fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>> {
+		if let Ok(ip) = host.parse::<IpAddr>() {
+			return Ok(vec![ip]);
+		}
+		let addrs = filter_addrs_by_preference(self.lookup(host).await?, self.prefer);
+		bail_if_no_addrs(&addrs, host, self.prefer)?;
+		Ok(addrs)
 	}
 }
 
@@ -315,6 +306,25 @@ mod tests {
 		};
 		let result = build(&cfg).unwrap();
 		assert!(result.is_none());
+	}
+
+	#[tokio::test]
+	async fn literal_addresses_bypass_both_resolvers_stack_preferences() -> Result<()> {
+		async fn check(resolver: &impl Resolver) -> Result<()> {
+			let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+			assert_eq!(resolver.resolve("::1").await?, ip);
+			assert_eq!(resolver.resolve_all("::1").await?, [ip]);
+			Ok(())
+		}
+
+		let cfg = DnsConfig {
+			mode: DnsMode::Custom,
+			servers: vec!["127.0.0.1".into()],
+			stack_prefer: StackPrefer::V4only,
+			..DnsConfig::default()
+		};
+		check(&wind_core::SystemResolver::new(cfg.stack_prefer)).await?;
+		check(&build(&cfg)?.unwrap()).await
 	}
 
 	#[tokio::test]

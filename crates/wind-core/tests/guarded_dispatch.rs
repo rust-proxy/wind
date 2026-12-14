@@ -1,7 +1,5 @@
 use std::{
-	future::Future,
 	net::{IpAddr, SocketAddr},
-	pin::Pin,
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicUsize, Ordering},
@@ -68,31 +66,27 @@ impl ChangingResolver {
 }
 
 impl Resolver for ChangingResolver {
-	fn resolve<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>> {
-		Box::pin(async move {
-			self.resolve_calls.fetch_add(1, Ordering::SeqCst);
-			match host {
-				"rebind.example" => Ok(if self.rebind_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-					self.first
-				} else {
-					"127.0.0.1".parse().unwrap()
-				}),
-				"blocked.example" | "other.example" => Ok("2001:db8::1".parse().unwrap()),
-				"private.example" => Ok("::ffff:10.0.0.1".parse().unwrap()),
-				_ => eyre::bail!("synthetic DNS failure"),
-			}
-		})
+	async fn resolve(&self, host: &str) -> eyre::Result<IpAddr> {
+		self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+		match host {
+			"rebind.example" => Ok(if self.rebind_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+				self.first
+			} else {
+				"127.0.0.1".parse().unwrap()
+			}),
+			"blocked.example" | "other.example" => Ok("2001:db8::1".parse().unwrap()),
+			"private.example" => Ok("::ffff:10.0.0.1".parse().unwrap()),
+			_ => eyre::bail!("synthetic DNS failure"),
+		}
 	}
 
-	fn resolve_all<'a>(&'a self, _host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IpAddr>>> + Send + 'a>> {
-		Box::pin(async move {
-			self.all_calls.fetch_add(1, Ordering::SeqCst);
-			Ok(vec!["::1".parse().unwrap(), "10.0.0.1".parse().unwrap()])
-		})
+	async fn resolve_all(&self, _host: &str) -> eyre::Result<Vec<IpAddr>> {
+		self.all_calls.fetch_add(1, Ordering::SeqCst);
+		Ok(vec!["::1".parse().unwrap(), "10.0.0.1".parse().unwrap()])
 	}
 }
 
-fn engine(resolver: Arc<ChangingResolver>, enabled: bool) -> AclEngine {
+fn engine(resolver: Arc<ChangingResolver>, enabled: bool) -> AclEngine<ChangingResolver> {
 	AclEngine::builder("default")
 		.clash_rules(["DOMAIN,rebind.example,guarded", "DOMAIN,other.example,other"])
 		.unwrap()

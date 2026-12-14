@@ -12,7 +12,7 @@ use tokio::{
 use tracing::Instrument;
 use wind_core::{
 	ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector,
-	resolve::Resolver,
+	resolve::{Resolver, SystemResolver},
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
 	udp::{DatagramReceiver, UdpPacket, UdpStream},
@@ -58,13 +58,13 @@ pub struct DirectOutboundOpts {
 }
 
 /// Direct outbound handler – connects to the target without any proxy.
-pub struct DirectOutbound {
+pub struct DirectOutbound<R = SystemResolver> {
 	opts: DirectOutboundOpts,
-	resolver: Arc<dyn Resolver>,
+	resolver: Arc<R>,
 }
 
-impl DirectOutbound {
-	pub fn new(opts: DirectOutboundOpts, resolver: Arc<dyn Resolver>) -> Self {
+impl<R: Resolver> DirectOutbound<R> {
+	pub fn new(opts: DirectOutboundOpts, resolver: Arc<R>) -> Self {
 		Self { opts, resolver }
 	}
 
@@ -83,7 +83,7 @@ impl DirectOutbound {
 	}
 }
 
-impl TcpConnector for DirectOutbound {
+impl<R: Resolver> TcpConnector for DirectOutbound<R> {
 	type Stream = TcpStream;
 
 	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<Self::Stream> {
@@ -93,7 +93,7 @@ impl TcpConnector for DirectOutbound {
 	}
 }
 
-impl Outbound for DirectOutbound {
+impl<R: Resolver> Outbound for DirectOutbound<R> {
 	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
 		Some(connector::probe_tcp(self, request, response).await)
 	}
@@ -115,9 +115,9 @@ impl Outbound for DirectOutbound {
 		.await
 	}
 
-	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, udp_stream: UdpStream<R>) -> eyre::Result<()> {
+	async fn handle_udp<D: DatagramReceiver>(&self, _ctx: RoutedFlow, udp_stream: UdpStream<D>) -> eyre::Result<()> {
 		let span = tracing::debug_span!("direct_udp");
-		relay_udp_direct(self.opts.clone(), self.resolver.clone(), udp_stream)
+		relay_udp_direct(&self.opts, self.resolver.as_ref(), udp_stream)
 			.instrument(span)
 			.await
 	}
@@ -340,8 +340,8 @@ fn apply_tcp_keepalive(s: &tokio::net::TcpStream, ka: &TcpKeepalive) -> std::io:
 }
 
 async fn relay_udp_direct(
-	opts: DirectOutboundOpts,
-	resolver: Arc<dyn Resolver>,
+	opts: &DirectOutboundOpts,
+	resolver: &impl Resolver,
 	udp_stream: UdpStream<impl DatagramReceiver>,
 ) -> eyre::Result<()> {
 	let UdpStream { tx, mut rx } = udp_stream;
@@ -362,7 +362,7 @@ async fn relay_udp_direct(
 	let socket_send = relay_socket.clone();
 	let send_fut = async move {
 		while let Some(pkt) = rx.recv().await {
-			let target_sa = match resolve_target_with_preference(&pkt.target, resolver.as_ref(), opts.ip_mode).await {
+			let target_sa = match resolve_target_with_preference(&pkt.target, resolver, opts.ip_mode).await {
 				Ok(sa) => sa,
 				Err(err) => {
 					tracing::warn!(target = %pkt.target, error = %err, "UDP resolve failed");
@@ -496,20 +496,17 @@ mod tests {
 
 	#[tokio::test]
 	async fn connector_respects_stack_preference_and_orders_initial_data_before_writes() -> eyre::Result<()> {
-		use std::{future::Future, net::IpAddr, pin::Pin};
+		use std::net::IpAddr;
 
 		struct DualStack;
 		impl Resolver for DualStack {
-			fn resolve<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>> {
+			async fn resolve(&self, _: &str) -> eyre::Result<IpAddr> {
 				unreachable!("the outbound overrides the resolver's default")
 			}
 
-			fn resolve_all<'a>(
-				&'a self,
-				host: &'a str,
-			) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IpAddr>>> + Send + 'a>> {
+			async fn resolve_all(&self, host: &str) -> eyre::Result<Vec<IpAddr>> {
 				assert_eq!(host, "echo.test");
-				Box::pin(async { Ok(vec![Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()]) })
+				Ok(vec![Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()])
 			}
 		}
 

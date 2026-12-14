@@ -109,9 +109,9 @@ Set `upload_bytes_per_second` and `download_bytes_per_second` independently. Bot
 
 Configure [TLS ClientHello inspection](docs/tls-sniffer.md) to use the inner server name for routing or destination overrides.
 
-Implement [`AbstractInbound::listen(&self, start: InboundStart)`](crates/wind-core/src/inbound.rs) and return any startup error directly. Once the endpoint can accept traffic, `let callback = start.ready()` signals readiness and gives the listener a cloneable `InboundCallback` for submitting TCP streams and UDP sessions.
+Implement [`AbstractInbound::listen`](crates/wind-core/src/inbound.rs) with a generic `D: SessionDispatch` and an `InboundStart<D>`. Return startup errors directly. After binding, call `let dispatcher = start.ready()` once to report readiness and obtain the dispatcher. Use `dispatcher.handle_tcpstream(ctx, stream)` for each TCP stream and `dispatcher.handle_udpstream(ctx, channels)` for each UDP association. Await the result of each call.
 
-[`App::run_with_ready`](crates/wind-core/tests/inbound_callback.rs) invokes its callback once every listener has signalled readiness. For a [standalone listener](crates/wind-core/src/dispatcher.rs), call `inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await`.
+[`App::run_with_ready`](crates/wind-core/tests/inbound_callback.rs) invokes its callback once every listener has signalled readiness. For a [standalone listener](crates/wind-core/src/dispatcher.rs), pass the dispatcher directly with `inbound.listen(InboundStart::standalone(dispatcher)).await`.
 
 Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 
@@ -121,7 +121,7 @@ For library users, `AclEngine` checks each UDP destination while keeping the fir
 
 ## Migrating library callers
 
-[`App::add_plugin(plugin)`](crates/wind-core/src/app.rs) registers a plugin synchronously and returns `App`, so remove `.await?` at registration. Implement `async fn build(self, startup: &mut Startup) -> eyre::Result<()>` and register resources on the borrowed `Startup`. The application builds plugins in registration order and reports failures from `run`. Dropping the run future signals cancellation. To wait for task cleanup and the final traffic report, request shutdown and await the run future.
+Use the same router type `R` and outbound type `O` for [`App<R, O>`, `Plugin<R, O>` and `Startup<R, O>`](crates/wind-core/src/app.rs). Implement `async fn build(self, startup: &mut Startup<R, O>) -> eyre::Result<()>`. Register plugins synchronously with `app.add_plugin(plugin)`. The application builds them in registration order and reports failures from `run`. Dropping the run future signals cancellation. To wait for task cleanup and the final traffic report, request shutdown and await the run future.
 
 [`App::run` and `App::run_with_ready`](crates/wind-core/src/app.rs) leave OS signal handling to the host. Pass a shutdown future to `app.run_until(shutdown)` or `app.run_until_with_ready(shutdown, on_ready)`. The [CLI](crates/wind/src/main.rs) passes `wind_core::shutdown_signal()`.
 
@@ -135,7 +135,13 @@ Use `RouteDecision::forward(name)` for exact lookup. Unknown names return an err
 
 Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy. For [routed TCP dials](crates/wind-core/src/connector.rs), set `ConnectRequest.destination` to `ConnectTarget::Routed(&flow)` and dial `request.target()`. Use `RoutedFlow::direct(ctx)` only when deliberately bypassing routing.
 
-UDP inbounds submit [`UdpChannels`](crates/wind-core/src/udp.rs). For a direct outbound call, construct `UdpStream::new(tx, rx)`. Outbounds pull datagrams with `stream.rx.recv().await`. If another `select!` branch wins, the next read resumes the pending policy check. Cancelling the listener scope wakes a pending read. An idle receiver handed to another worker reports cancellation through `is_closed()` and releases its input on the next read, `close()` or drop.
+Implement [`Outbound`](crates/wind-core/src/outbound.rs) using a generic `S: AbstractTcpStream + 'static` for `handle_tcp`. Hosts that mix protocols can implement the trait on an enum, as in the [CLI](crates/wind/src/plugin.rs). To combine individual proxies with nested groups, register [`Node<O>`](crates/wind-base/src/load_balance.rs) values and build children before their parents. Groups share selection state and select a leaf once per session.
+
+For independent dialing, declare [`TcpConnector::Stream`](crates/wind-core/src/connector.rs) and return that concrete stream from `connect_tcp`. To support direct health probes, implement `Outbound::probe_tcp` by returning `Some(wind_core::connector::probe_tcp(self, request, response).await)`. A failed dial ends the probe. Returning `None` selects the relay fallback.
+
+Implement [`Resolver`](crates/wind-core/src/resolve.rs) with `async fn resolve` and `async fn resolve_all` returning `eyre::Result<IpAddr>` and `eyre::Result<Vec<IpAddr>>`, respectively. Pass a concrete `Arc<R>` to `DirectOutbound::new` or `AclEngine::builder(...).resolver(...)`. Both types default their resolver type parameter to `SystemResolver`. You still need to supply a resolver explicitly for ACL rules that require DNS.
+
+Import [`wind_core::udp::DatagramReceiver`](crates/wind-core/src/udp.rs) and implement `handle_udp<R: DatagramReceiver>` with `UdpStream<R>`. Inbounds submit `UdpChannels`. For direct calls, use `UdpStream::new(tx, rx)`. Read packets with `stream.rx.recv().await`. If a competing `select!` branch wins, the next read resumes the same destination check. Shutdown wakes a pending read. An idle receiver reports cancellation through `is_closed()` and releases its input on the next read, `close()` or drop.
 
 Library callers can change the startup deadline with `App::set_startup_timeout`. A zero startup timeout, sampling interval or reporting interval on `App` fails before plugins run. Inside plugins, propagate errors from `Startup::set_flush_interval` and `Startup::set_sample_interval` with `?`.
 

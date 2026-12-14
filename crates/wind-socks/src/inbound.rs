@@ -303,12 +303,14 @@ pub(crate) async fn dispatch_tcp(
 	stream: impl AbstractTcpStream + 'static,
 	stats: Option<Arc<StatsCollector>>,
 ) -> eyre::Result<()> {
-	if let (Some(stats), Some(user)) = (stats, ctx.user.clone()) {
-		stats.record_request(&user);
-		cb.handle_tcpstream(ctx, CountingStream::new(stream, stats, user)).await
+	// Keep one stream type through the dispatcher and every outbound.
+	let stream = if let (Some(stats), Some(user)) = (stats, ctx.user.as_ref()) {
+		stats.record_request(user);
+		CountingStream::new(stream, stats, user.clone())
 	} else {
-		cb.handle_tcpstream(ctx, stream).await
-	}
+		CountingStream::untracked(stream)
+	};
+	cb.handle_tcpstream(ctx, stream).await
 }
 
 /// HTTP keep-alive requests may switch identities. Check credentials on every

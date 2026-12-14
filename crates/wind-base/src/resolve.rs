@@ -8,7 +8,7 @@ pub use wind_core::resolve::{resolve_target, resolve_target_with_preference};
 
 #[cfg(test)]
 mod tests {
-	use std::{future::Future, net::IpAddr, pin::Pin};
+	use std::net::IpAddr;
 
 	use wind_core::{resolve::Resolver, types::TargetAddr};
 
@@ -18,14 +18,12 @@ mod tests {
 	struct FixedResolver(IpAddr);
 
 	impl Resolver for FixedResolver {
-		fn resolve<'a>(&'a self, _host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>> {
-			let ip = self.0;
-			Box::pin(async move { Ok(ip) })
+		async fn resolve(&self, _host: &str) -> eyre::Result<IpAddr> {
+			Ok(self.0)
 		}
 
-		fn resolve_all<'a>(&'a self, _host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IpAddr>>> + Send + 'a>> {
-			let ip = self.0;
-			Box::pin(async move { Ok(vec![ip]) })
+		async fn resolve_all(&self, _host: &str) -> eyre::Result<Vec<IpAddr>> {
+			Ok(vec![self.0])
 		}
 	}
 
@@ -33,12 +31,12 @@ mod tests {
 	struct PanicResolver;
 
 	impl Resolver for PanicResolver {
-		fn resolve<'a>(&'a self, _host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>> {
-			Box::pin(async { panic!("resolver must not be called for IP-literal targets") })
+		async fn resolve(&self, _host: &str) -> eyre::Result<IpAddr> {
+			panic!("resolver must not be called for IP-literal targets")
 		}
 
-		fn resolve_all<'a>(&'a self, _host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IpAddr>>> + Send + 'a>> {
-			Box::pin(async { panic!("resolver must not be called for IP-literal targets") })
+		async fn resolve_all(&self, _host: &str) -> eyre::Result<Vec<IpAddr>> {
+			panic!("resolver must not be called for IP-literal targets")
 		}
 	}
 

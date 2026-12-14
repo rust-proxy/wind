@@ -20,11 +20,11 @@ rustls = { workspace = true, default-features = true }
 rcgen.workspace = true
 aws-lc-rs.workspace = true
 eyre = "0.6"
-async-trait = "0.1"
 tracing = { version = "0.1", default-features = false, features = ["attributes"] }
 criterion = { version = "5.0.2", package = "codspeed-criterion-compat" }
 
 [dev-dependencies]
+async-trait = "0.1"
 dashmap = "6"
 geosite-rs = "0.1.6"
 wind-acl = { path = "../wind-acl" }

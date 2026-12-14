@@ -1,21 +1,16 @@
-use std::{
-	future::Future,
-	net::{IpAddr, SocketAddr},
-	pin::Pin,
-};
+use std::net::{IpAddr, SocketAddr};
 
 use crate::{types::TargetAddr, utils::StackPrefer};
 
 /// Trait for asynchronous DNS resolution.
 ///
 /// Implementations can back this with system DNS, Hickory DNS, or any other
-/// resolver. The trait is object-safe so it can be stored as
-/// `Arc<dyn Resolver>`.
+/// resolver. Share one instance across routers and outbounds with `Arc<R>`.
 pub trait Resolver: Send + Sync + 'static {
 	/// Resolve `host` to a single [`IpAddr`].
 	///
 	/// Literal IP addresses bypass the resolver and are returned directly.
-	fn resolve<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>>;
+	fn resolve(&self, host: &str) -> impl Future<Output = eyre::Result<IpAddr>> + Send;
 
 	/// Resolve `host` to every available [`IpAddr`].
 	///
@@ -25,7 +20,7 @@ pub trait Resolver: Send + Sync + 'static {
 	/// matching the resolver's stack preference, is reported as an error so
 	/// that callers cannot mistake "nothing to connect to" for a successful
 	/// lookup.
-	fn resolve_all<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IpAddr>>> + Send + 'a>>;
+	fn resolve_all(&self, host: &str) -> impl Future<Output = eyre::Result<Vec<IpAddr>>> + Send;
 }
 
 /// System DNS resolver backed by [`tokio::net::lookup_host`].
@@ -40,36 +35,32 @@ impl SystemResolver {
 	pub fn new(prefer: StackPrefer) -> Self {
 		Self { prefer }
 	}
+
+	async fn lookup(&self, host: &str) -> eyre::Result<Vec<IpAddr>> {
+		let addrs: Vec<IpAddr> = tokio::net::lookup_host(format!("{host}:0")).await?.map(|s| s.ip()).collect();
+		if addrs.is_empty() {
+			eyre::bail!("no DNS records for {host}");
+		}
+		Ok(addrs)
+	}
 }
 
 impl Resolver for SystemResolver {
-	fn resolve<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<IpAddr>> + Send + 'a>> {
-		Box::pin(async move {
-			if let Ok(ip) = host.parse::<IpAddr>() {
-				return Ok(ip);
-			}
-			let addrs: Vec<IpAddr> = tokio::net::lookup_host(format!("{host}:0")).await?.map(|s| s.ip()).collect();
-			if addrs.is_empty() {
-				eyre::bail!("no DNS records for {host}");
-			}
-			pick_addr_by_preference(addrs, self.prefer)
-				.ok_or_else(|| eyre::eyre!("no address matching {:?} for {host}", self.prefer))
-		})
+	async fn resolve(&self, host: &str) -> eyre::Result<IpAddr> {
+		if let Ok(ip) = host.parse::<IpAddr>() {
+			return Ok(ip);
+		}
+		pick_addr_by_preference(self.lookup(host).await?, self.prefer)
+			.ok_or_else(|| eyre::eyre!("no address matching {:?} for {host}", self.prefer))
 	}
 
-	fn resolve_all<'a>(&'a self, host: &'a str) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IpAddr>>> + Send + 'a>> {
-		Box::pin(async move {
-			if let Ok(ip) = host.parse::<IpAddr>() {
-				return Ok(vec![ip]);
-			}
-			let addrs: Vec<IpAddr> = tokio::net::lookup_host(format!("{host}:0")).await?.map(|s| s.ip()).collect();
-			if addrs.is_empty() {
-				eyre::bail!("no DNS records for {host}");
-			}
-			let addrs = filter_addrs_by_preference(addrs, self.prefer);
-			bail_if_no_addrs(&addrs, host, self.prefer)?;
-			Ok(addrs)
-		})
+	async fn resolve_all(&self, host: &str) -> eyre::Result<Vec<IpAddr>> {
+		if let Ok(ip) = host.parse::<IpAddr>() {
+			return Ok(vec![ip]);
+		}
+		let addrs = filter_addrs_by_preference(self.lookup(host).await?, self.prefer);
+		bail_if_no_addrs(&addrs, host, self.prefer)?;
+		Ok(addrs)
 	}
 }
 
@@ -124,7 +115,7 @@ pub fn filter_addrs_by_preference(addrs: Vec<IpAddr>, prefer: StackPrefer) -> Ve
 ///
 /// The resolver's built-in preference is used — call
 /// [`resolve_target_with_preference`] if a per-outbound override is needed.
-pub async fn resolve_target(target: &TargetAddr, resolver: &dyn Resolver) -> eyre::Result<SocketAddr> {
+pub async fn resolve_target(target: &TargetAddr, resolver: &impl Resolver) -> eyre::Result<SocketAddr> {
 	match target {
 		TargetAddr::IPv4(ip, port) => Ok(SocketAddr::from((*ip, *port))),
 		TargetAddr::IPv6(ip, port) => Ok(SocketAddr::from((*ip, *port))),
@@ -145,7 +136,7 @@ pub async fn resolve_target(target: &TargetAddr, resolver: &dyn Resolver) -> eyr
 /// [`resolve_target`].
 pub async fn resolve_target_with_preference(
 	target: &TargetAddr,
-	resolver: &dyn Resolver,
+	resolver: &impl Resolver,
 	prefer: Option<StackPrefer>,
 ) -> eyre::Result<SocketAddr> {
 	let Some(prefer) = prefer else {
