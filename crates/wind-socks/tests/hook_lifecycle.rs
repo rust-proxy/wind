@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, ConnInfo, ConnectDecision, Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, Router, UserId,
+	AbstractInbound, ConnInfo, ConnectDecision, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, UserId,
 	hooks::{ConnectionHooks, InboundHooks},
 	tcp::AbstractTcpStream,
 	udp::UdpStream,
@@ -96,12 +96,12 @@ struct ParkOutbound;
 
 #[async_trait::async_trait]
 impl Outbound for ParkOutbound {
-	async fn handle_tcp(&self, _ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 		std::future::pending::<()>().await;
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, _udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, _udp_stream: UdpStream) -> eyre::Result<()> {
 		std::future::pending::<()>().await;
 		Ok(())
 	}

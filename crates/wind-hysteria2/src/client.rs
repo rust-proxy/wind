@@ -11,7 +11,7 @@ use tokio::{
 	sync::Mutex,
 	time::timeout,
 };
-use wind_core::{AppContext, FlowContext, Outbound, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream};
+use wind_core::{AppContext, Outbound, RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream};
 use wind_quic::{
 	ClientTlsConfig, QuicConnection, TransportConfig,
 	h3_adapter::client_connection,
@@ -270,17 +270,17 @@ fn server_rx(header: Option<&HeaderValue>) -> Option<u64> {
 
 #[async_trait]
 impl Outbound for Hysteria2Outbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut local: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut local: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
 		let relay = async {
 			let session = self.session().await?;
-			let mut remote = session.open_tcp(&ctx.target).await?;
+			let mut remote = session.open_tcp(ctx.forward_target()).await?;
 			copy_bidirectional(&mut local, &mut remote).await?;
 			Ok(())
 		};
 		tokio::select! { _ = self.ctx.token.cancelled() => Ok(()), result = relay => result }
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
 		let relay = async {
 			let session = self.session().await?;
 			session.relay_udp(stream, 1200).await

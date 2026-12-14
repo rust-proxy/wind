@@ -1,12 +1,10 @@
-//! Unified per-connection routing context.
+//! Flow metadata for routing and forwarding.
 //!
-//! [`FlowContext`] is the single object that travels from an inbound to the
-//! [`Router`](crate::Router) and on to the outbound handler. It carries every
-//! piece of connection information the routing rules can see:
+//! [`FlowContext`] carries the inputs to a routing decision. [`RoutedFlow`]
+//! preserves these inputs alongside the destination selected for the outbound.
 //!
 //! * the destination [`target`](FlowContext::target) and
-//!   [`network`](FlowContext::network) type (replacing the old `route(target,
-//!   is_tcp)` pair),
+//!   [`network`](FlowContext::network) type,
 //! * the client [`source`](FlowContext::source) address (for `SRC-IP-CIDR` /
 //!   `SRC-PORT` rules),
 //! * the [`inbound_tag`](FlowContext::inbound_tag) and
@@ -15,13 +13,13 @@
 //! * the wire [`protocol`](FlowContext::protocol) and
 //!   [`inbound_type`](FlowContext::inbound_type) (for `IN-TYPE`).
 //!
-//! Inbounds construct one per connection; the dispatcher may replace its
-//! destination with an address checked by the router before forwarding it.
 //! [`FlowContext::apply_to_match_context`] lowers it into a
 //! [`MatchContext`] for rule evaluation, so the target→context reconstruction
 //! that used to be duplicated in every router disappears.
 
 use std::{net::SocketAddr, sync::Arc};
+
+use wind_sniff::SniffOutcome;
 
 use crate::{
 	hooks::{Protocol, UserId},
@@ -31,18 +29,16 @@ use crate::{
 
 /// Everything the routing layer needs to know about one connection.
 ///
-/// Cheap to clone (`Arc`-backed identity strings) and `Send + Sync`, so it can
-/// be moved into tasks and shared across await points.
+/// Identity strings are shared through `Arc`. Cloning a domain target copies
+/// its name.
 #[derive(Clone, Debug)]
 pub struct FlowContext {
-	/// Destination as reported by the inbound during routing. The outbound
-	/// receives the target returned by
-	/// [`Router::route_with_target`](crate::Router::route_with_target),
-	/// which may pin a resolved address. For UDP this describes the session's
-	/// *first* packet (or an unspecified placeholder until the dispatcher has
-	/// seen one); later packet checks receive their individual destinations.
+	/// The inbound supplies the requested destination. The router sees the
+	/// request after any explicit TLS destination override. A match-only
+	/// domain never changes this address. For UDP, the inbound may supply a
+	/// placeholder. Each routing operation sees the actual packet target.
 	pub target: TargetAddr,
-	/// Transport type — replaces the historical `is_tcp: bool` parameter.
+	/// Transport type.
 	pub network: NetworkType,
 	/// Client (peer) address, when the inbound knows it.
 	pub source: Option<SocketAddr>,
@@ -60,17 +56,113 @@ pub struct FlowContext {
 	pub inbound_type: Option<InboundType>,
 }
 
-impl FlowContext {
-	/// `true` for TCP connections (equivalent to the old `is_tcp` argument).
-	pub fn is_tcp(&self) -> bool {
-		self.network == NetworkType::Tcp
+/// Store the original separately only when the router sees an override.
+#[derive(Clone, Debug)]
+enum Inspection {
+	None,
+	MatchOnly(String),
+	Overridden { original: TargetAddr },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InspectedFlow {
+	pub(crate) context: FlowContext,
+	inspection: Inspection,
+}
+
+impl InspectedFlow {
+	pub(crate) fn new(context: FlowContext) -> Self {
+		Self {
+			context,
+			inspection: Inspection::None,
+		}
 	}
 
-	/// Replace the destination. The dispatcher uses this for UDP sessions,
-	/// where the first packet determines the real target.
-	pub fn with_target(mut self, target: TargetAddr) -> Self {
-		self.target = target;
-		self
+	pub(crate) fn inspected(context: FlowContext, outcome: SniffOutcome, port: u16) -> Self {
+		match outcome {
+			SniffOutcome::PassThrough => Self::new(context),
+			SniffOutcome::RouteByDomain(domain) => Self {
+				context,
+				inspection: Inspection::MatchOnly(domain),
+			},
+			SniffOutcome::OverrideDestination(domain) => Self {
+				inspection: Inspection::Overridden {
+					original: context.target,
+				},
+				context: FlowContext {
+					target: TargetAddr::Domain(domain, port),
+					..context
+				},
+			},
+		}
+	}
+
+	pub(crate) fn match_domain(&self) -> Option<&str> {
+		match &self.inspection {
+			Inspection::MatchOnly(domain) => Some(domain),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn forward(self, checked_target: Option<TargetAddr>) -> RoutedFlow {
+		RoutedFlow {
+			request: self,
+			checked_target,
+		}
+	}
+}
+
+/// An outbound's view of a TCP connection or the first packet of a UDP session.
+/// Later UDP packets carry their own forwarding addresses in
+/// [`crate::udp::UdpPacket::target`].
+#[derive(Clone, Debug)]
+pub struct RoutedFlow {
+	request: InspectedFlow,
+	checked_target: Option<TargetAddr>,
+}
+
+impl RoutedFlow {
+	/// Hand a preselected destination directly to an outbound. This skips
+	/// inspection and routing. Use a dispatcher for inbound traffic.
+	pub fn direct(context: FlowContext) -> Self {
+		InspectedFlow::new(context).forward(None)
+	}
+
+	/// Destination requested before inspection or routing.
+	pub fn original_target(&self) -> &TargetAddr {
+		match &self.request.inspection {
+			Inspection::Overridden { original } => original,
+			_ => &self.request.context.target,
+		}
+	}
+
+	/// Additional domain used only for rule matching. An explicit destination
+	/// override is part of [`Self::routing_context`] instead.
+	pub fn match_domain(&self) -> Option<&str> {
+		self.request.match_domain()
+	}
+
+	/// Connection metadata and the destination presented to the router.
+	pub fn routing_context(&self) -> &FlowContext {
+		&self.request.context
+	}
+
+	/// Address to dial or use for session selection. A router-supplied
+	/// address takes precedence over the inspection result.
+	pub fn forward_target(&self) -> &TargetAddr {
+		self.checked_target.as_ref().unwrap_or(&self.request.context.target)
+	}
+
+	/// Consume the flow to take ownership of [`Self::forward_target`].
+	pub fn into_forward_target(self) -> TargetAddr {
+		self.checked_target.unwrap_or(self.request.context.target)
+	}
+}
+
+impl FlowContext {
+	/// `true` for TCP connections.
+	pub fn is_tcp(&self) -> bool {
+		self.network == NetworkType::Tcp
 	}
 
 	/// Lower this context into the rule-evaluation [`MatchContext`].
@@ -160,15 +252,18 @@ mod tests {
 	}
 
 	#[test]
-	fn with_target_replaces_destination() {
-		let c = ctx().with_target(TargetAddr::IPv4(Ipv4Addr::new(8, 8, 8, 8), 53));
-		assert_eq!(c.target, TargetAddr::IPv4(Ipv4Addr::new(8, 8, 8, 8), 53));
-		assert!(c.is_tcp());
-
-		let udp = FlowContext {
-			network: NetworkType::Udp,
-			..c
-		};
-		assert!(!udp.is_tcp());
+	fn direct_flow_uses_the_requested_destination_without_inspection() {
+		for network in [NetworkType::Tcp, NetworkType::Udp] {
+			let target = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 53);
+			let flow = RoutedFlow::direct(FlowContext {
+				target: target.clone(),
+				network,
+				..ctx()
+			});
+			assert_eq!(flow.routing_context().is_tcp(), network == NetworkType::Tcp);
+			assert_eq!(flow.original_target(), &target);
+			assert_eq!(flow.match_domain(), None);
+			assert_eq!(flow.into_forward_target(), target);
+		}
 	}
 }

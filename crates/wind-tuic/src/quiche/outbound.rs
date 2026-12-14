@@ -23,9 +23,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info};
 use uuid::Uuid;
-use wind_core::{
-	AppContext, FlowContext, Outbound, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream as CoreUdpStream,
-};
+use wind_core::{AppContext, Outbound, RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream as CoreUdpStream};
 pub use wind_quic::quiche::UdpSocketFactory;
 use wind_quic::{
 	ClientTlsConfig, QuicConnection as _,
@@ -423,8 +421,8 @@ async fn reconnect_loop(
 
 #[async_trait]
 impl Outbound for TuicheOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let mut tcp = self.connect_tcp(&ctx.target).await?;
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		let mut tcp = self.connect_tcp(ctx.forward_target()).await?;
 		let (_, _, err) = wind_core::io::copy_io(&mut stream, &mut tcp).await;
 		if let Some(e) = err {
 			return Err(e.into());
@@ -432,7 +430,7 @@ impl Outbound for TuicheOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, client_stream: CoreUdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, client_stream: CoreUdpStream) -> eyre::Result<()> {
 		association::run(
 			&self.ctx,
 			&self.token,
@@ -766,7 +764,7 @@ mod tests {
 		};
 		use uuid::Uuid;
 		use wind_core::{
-			AbstractInbound, Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, Router,
+			AbstractInbound, Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
 			hooks::Protocol,
 			rule::NetworkType,
 			tcp::AbstractTcpStream,
@@ -796,11 +794,11 @@ mod tests {
 
 		#[async_trait]
 		impl Outbound for EchoOutbound {
-			async fn handle_tcp(&self, _ctx: FlowContext, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+			async fn handle_tcp(&self, _ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 				echo_stream(stream).await
 			}
 
-			async fn handle_udp(&self, _ctx: FlowContext, mut udp: CoreUdpStream) -> eyre::Result<()> {
+			async fn handle_udp(&self, _ctx: RoutedFlow, mut udp: CoreUdpStream) -> eyre::Result<()> {
 				// Echo each datagram back to the client by re-sending it on the
 				// association's outbound channel with the same attributed
 				// target.
@@ -928,7 +926,7 @@ mod tests {
 				rx: to_outbound_rx,
 			};
 			let client = outbound.clone();
-			let owner = tokio::spawn(async move { client.handle_udp(udp_ctx, client_stream).await });
+			let owner = tokio::spawn(async move { client.handle_udp(RoutedFlow::direct(udp_ctx), client_stream).await });
 
 			to_outbound_tx
 				.send(UdpPacket {

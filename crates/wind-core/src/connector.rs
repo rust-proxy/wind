@@ -4,7 +4,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 
-use crate::{FlowContext, tcp::AbstractTcpStream, types::TargetAddr};
+use crate::{RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr};
 
 pub type BoxTcpStream = Box<dyn AbstractTcpStream + 'static>;
 
@@ -25,7 +25,7 @@ pub enum ConnectMode {
 #[derive(Clone, Copy, Debug)]
 pub enum ConnectTarget<'a> {
 	Direct(&'a TargetAddr),
-	Routed(&'a FlowContext),
+	Routed(&'a RoutedFlow),
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +53,7 @@ impl<'a> ConnectRequest<'a> {
 	pub fn target(&self) -> &'a TargetAddr {
 		match self.destination {
 			ConnectTarget::Direct(target) => target,
-			ConnectTarget::Routed(flow) => &flow.target,
+			ConnectTarget::Routed(flow) => flow.forward_target(),
 		}
 	}
 

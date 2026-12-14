@@ -18,8 +18,8 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use wind_base::tunnel::TunnelTcpInbound;
 use wind_core::{
-	AbstractInbound, Dispatcher, FlowContext, Outbound, Protocol as WindProtocol, RouteDecision, RouteRequest, Router,
-	rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
+	AbstractInbound, Dispatcher, FlowContext, Outbound, Protocol as WindProtocol, RouteDecision, RouteRequest, RoutedFlow,
+	Router, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
 };
 
 struct InspectRouter(mpsc::UnboundedSender<FlowContext>);
@@ -44,15 +44,15 @@ struct LoopbackOutbound(Arc<AtomicUsize>);
 
 #[async_trait]
 impl Outbound for LoopbackOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 		self.0.fetch_add(1, Ordering::SeqCst);
 		let _active = ActiveRelay(self.0.clone());
-		let mut remote = TcpStream::connect(ctx.target.to_string()).await?;
+		let mut remote = TcpStream::connect(ctx.forward_target().to_string()).await?;
 		tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, _stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
 		Err(eyre::eyre!("unexpected UDP dispatch"))
 	}
 }

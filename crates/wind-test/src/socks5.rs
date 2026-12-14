@@ -13,7 +13,7 @@ use tokio::{
 };
 #[cfg(test)]
 use wind_core::{
-	FlowContext,
+	RoutedFlow,
 	udp::{UdpPacket, UdpStream},
 };
 
@@ -407,8 +407,7 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 	use std::collections::HashMap;
 
 	use wind_core::{
-		Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, Router, inbound::AbstractInbound,
-		tcp::AbstractTcpStream,
+		Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, inbound::AbstractInbound, tcp::AbstractTcpStream,
 	};
 
 	let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -447,21 +446,21 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 
 	#[async_trait]
 	impl Outbound for TestManager {
-		async fn handle_tcp(&self, ctx: FlowContext, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 			handle_tcp_direct(ctx, stream).await?;
 			Ok(())
 		}
 
-		async fn handle_udp(&self, ctx: FlowContext, stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
+		async fn handle_udp(&self, ctx: RoutedFlow, stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
 			handle_udp_direct(ctx, stream).await?;
 			Ok(())
 		}
 	}
 
-	async fn handle_tcp_direct(ctx: FlowContext, mut inbound_stream: impl AbstractTcpStream) -> eyre::Result<()> {
+	async fn handle_tcp_direct(ctx: RoutedFlow, mut inbound_stream: impl AbstractTcpStream) -> eyre::Result<()> {
 		use tokio::io::AsyncWriteExt;
 
-		let addr = ctx.target.to_string();
+		let addr = ctx.forward_target().to_string();
 		let mut outbound_stream = tokio::net::TcpStream::connect(&addr).await?;
 
 		let (mut inbound_read, mut inbound_write) = tokio::io::split(&mut inbound_stream);
@@ -520,7 +519,7 @@ struct ReplySocket {
 /// Module level rather than nested in `run_test_proxy` so the regression test
 /// can drive it without starting a whole proxy.
 #[cfg(test)]
-async fn handle_udp_direct(_ctx: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+async fn handle_udp_direct(_ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
 	use std::{collections::HashMap, sync::Arc};
 
 	use tokio::sync::Mutex;
@@ -603,6 +602,8 @@ async fn handle_udp_direct(_ctx: FlowContext, stream: UdpStream) -> eyre::Result
 
 #[cfg(test)]
 mod tests {
+	use wind_core::FlowContext;
+
 	use super::*;
 
 	/// Minimal context for the direct UDP relay test.
@@ -646,7 +647,7 @@ mod tests {
 			rx: rx_at_relay,
 		};
 
-		handle_udp_direct(test_udp_ctx(), stream)
+		handle_udp_direct(RoutedFlow::direct(test_udp_ctx()), stream)
 			.await
 			.expect("start direct udp relay");
 

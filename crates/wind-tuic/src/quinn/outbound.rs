@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use uuid::Uuid;
 use wind_core::{
-	AppContext, BoxTcpStream, ConnectMode, ConnectRequest, FlowContext, Outbound, TcpConnector, tcp::AbstractTcpStream,
+	AppContext, BoxTcpStream, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, tcp::AbstractTcpStream,
 	types::TargetAddr,
 };
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
@@ -800,7 +800,7 @@ impl Outbound for TuicOutbound {
 		Some(self)
 	}
 
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 		let mut tcp = {
 			let initial = super::early_stream::read_initial(stream.as_mut()).await?;
 			if initial.is_none() {
@@ -821,7 +821,7 @@ impl Outbound for TuicOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, client_stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, client_stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
 		let ready = self.demand.current(&self.connection);
 		tokio::pin!(ready);
 		let (conn, provisional) = if self.resumption.early_auth {

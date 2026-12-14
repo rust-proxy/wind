@@ -481,6 +481,7 @@ mod tests {
 
 	use async_trait::async_trait;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use wind_core::RoutedFlow;
 
 	use super::*;
 
@@ -520,7 +521,7 @@ mod tests {
 	impl Outbound for TestHandler {
 		async fn handle_tcp(
 			&self,
-			ctx: FlowContext,
+			ctx: RoutedFlow,
 			mut stream: Box<dyn wind_core::tcp::AbstractTcpStream + 'static>,
 		) -> eyre::Result<()> {
 			match self {
@@ -531,7 +532,7 @@ mod tests {
 					stream.shutdown().await?;
 				}
 				TestHandler::Record(targets) => {
-					targets.lock().unwrap().push(ctx.target);
+					targets.lock().unwrap().push(ctx.into_forward_target());
 					// drain the stream so the peer sees EOF
 					let mut buf = [0u8; 64];
 					let _ = stream.read(&mut buf).await;
@@ -543,7 +544,7 @@ mod tests {
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: FlowContext, udp_stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp(&self, _ctx: RoutedFlow, udp_stream: UdpStream) -> eyre::Result<()> {
 			match self {
 				TestHandler::Reject => return Err(eyre::eyre!("rejected")),
 				TestHandler::UdpEcho => {

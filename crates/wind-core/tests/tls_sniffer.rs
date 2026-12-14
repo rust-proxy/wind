@@ -5,23 +5,11 @@ use support::LoggingRouter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use wind_acl::AclEngine;
 use wind_core::{
-	Dispatcher, FlowContext, InboundCallback, Outbound, Protocol, rule::NetworkType, sniff::TlsSnifferConfig,
+	Dispatcher, FlowContext, InboundCallback, Outbound, Protocol, RoutedFlow, rule::NetworkType, sniff::TlsSnifferConfig,
 	tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
 };
 
 mod support;
-
-fn client_hello() -> Vec<u8> {
-	let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-		.with_safe_default_protocol_versions()
-		.unwrap()
-		.with_root_certificates(rustls::RootCertStore::empty())
-		.with_no_client_auth();
-	let mut client = rustls::ClientConnection::new(Arc::new(tls), "sni.example".try_into().unwrap()).unwrap();
-	let mut data = Vec::new();
-	client.write_tls(&mut data).unwrap();
-	data
-}
 
 fn flow(target: TargetAddr) -> FlowContext {
 	FlowContext {
@@ -42,35 +30,43 @@ fn ip_target() -> TargetAddr {
 
 struct CheckOutbound {
 	target: TargetAddr,
+	match_domain: Option<&'static str>,
 	wire: Vec<u8>,
 }
 
 #[async_trait::async_trait]
 impl Outbound for CheckOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
-		assert_eq!(ctx.target, self.target);
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+		assert_eq!(ctx.original_target(), &ip_target());
+		assert_eq!(ctx.match_domain(), self.match_domain);
+		assert_eq!(ctx.routing_context().target, self.target);
+		assert_eq!(ctx.forward_target(), &self.target);
 		let mut received = Vec::new();
 		stream.read_to_end(&mut received).await?;
 		assert_eq!(received, self.wire);
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _: FlowContext, _: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
 		unreachable!()
 	}
 }
 
 #[tokio::test]
 async fn domain_rule_selects_outbound_and_only_explicit_override_changes_target() {
-	for override_dest in [false, true] {
+	for (fixed, override_dest) in [(false, false), (false, true), (true, false), (true, true)] {
 		let acl = AclEngine::builder("unmatched")
-			.clash_rules(["DOMAIN,sni.example,matched"])
+			.clash_rules([if fixed {
+				"DOMAIN,sni.example,REJECT"
+			} else {
+				"DOMAIN,sni.example,matched"
+			}])
 			.unwrap()
 			.build()
 			.unwrap();
 		let p: TlsSnifferConfig = serde_json::from_value(json!({"enabled":true,"override_destination":override_dest})).unwrap();
 		let mut dispatcher = Dispatcher::new(LoggingRouter(acl), Default::default()).with_tls_sniffer(p.build().unwrap());
-		let wire = client_hello();
+		let wire = support::client_hello("sni.example");
 		let target = if override_dest {
 			TargetAddr::Domain("sni.example".into(), 443)
 		} else {
@@ -80,9 +76,13 @@ async fn domain_rule_selects_outbound_and_only_explicit_override_changes_target(
 			"matched",
 			Arc::new(CheckOutbound {
 				target,
+				match_domain: (!fixed && !override_dest).then_some("sni.example"),
 				wire: wire.clone(),
 			}),
 		);
+		if fixed {
+			dispatcher = dispatcher.with_outbound("matched").unwrap();
+		}
 		let (mut peer, stream) = duplex(wire.len() + 1);
 		peer.write_all(&wire).await.unwrap();
 		peer.shutdown().await.unwrap();

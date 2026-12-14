@@ -1,5 +1,5 @@
 use tokio::{io::AsyncWriteExt, net::UdpSocket, sync::oneshot, time::timeout};
-use wind_core::{App, Outbound, RouteDecision, RouteRequest, TrafficSink, UserTraffic};
+use wind_core::{App, Outbound, RouteDecision, RouteRequest, RoutedFlow, TrafficSink, UserTraffic};
 
 use super::*;
 
@@ -71,11 +71,11 @@ struct Handoff(mpsc::UnboundedSender<UdpStream>);
 
 #[async_trait]
 impl Outbound for Handoff {
-	async fn handle_tcp(&self, _: FlowContext, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, _: RoutedFlow, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
 		unreachable!()
 	}
 
-	async fn handle_udp(&self, _: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
 		self.0.send(stream).unwrap();
 		Ok(())
 	}

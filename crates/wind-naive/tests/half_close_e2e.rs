@@ -354,7 +354,9 @@ async fn request_half_close(outbound: Arc<NaiveOutbound>, index: usize, size: us
 	let expected_response = vec![0xa5; 256 * 1024];
 	let (local, mut client) = tokio::io::duplex(1024);
 	let relay = AbortOnDropHandle::new(tokio::spawn(async move {
-		outbound.handle_tcp(flow(destination), Box::new(local)).await
+		outbound
+			.handle_tcp(wind_core::RoutedFlow::direct(flow(destination)), Box::new(local))
+			.await
 	}));
 	client.write_all(&request).await?;
 	client.shutdown().await?;

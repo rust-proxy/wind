@@ -12,13 +12,18 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use support::LoggingRouter;
-use tokio::sync::{Notify, mpsc};
+use tokio::{
+	io::AsyncWriteExt,
+	sync::{Notify, mpsc},
+};
 use wind_acl::{AclEngine, GuardConfig};
 use wind_core::{
-	AppContext, Dispatcher, FlowContext, InboundCallback, Outbound, RouteAction, RouteDecision, RouteRequest, Router,
+	AppContext, ConnectRequest, ConnectTarget, Dispatcher, FlowContext, InboundCallback, Outbound, RouteAction, RouteDecision,
+	RouteRequest, RoutedFlow, Router,
 	hooks::{Protocol, UserId},
 	resolve::{Resolver, resolve_target_with_preference},
 	rule::{InboundType, NetworkType},
+	sniff::TlsSnifferConfig,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{UdpPacket, UdpStream},
@@ -128,7 +133,7 @@ async fn logging_preserves_acl_decisions() -> eyre::Result<()> {
 
 #[derive(Default)]
 struct Observations {
-	context: Option<TargetAddr>,
+	context: Option<RoutedFlow>,
 	packets: Vec<(TargetAddr, SocketAddr, Bytes)>,
 }
 
@@ -160,18 +165,19 @@ impl ResolvingOutbound {
 
 #[async_trait]
 impl Outbound for ResolvingOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		Self::check_metadata(&ctx, NetworkType::Tcp);
-		let addr = resolve_target_with_preference(&ctx.target, self.resolver.as_ref(), Some(StackPrefer::V6first)).await?;
+	async fn handle_tcp(&self, ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		Self::check_metadata(ctx.routing_context(), NetworkType::Tcp);
+		let addr =
+			resolve_target_with_preference(ctx.forward_target(), self.resolver.as_ref(), Some(StackPrefer::V6first)).await?;
 		let mut seen = self.seen.lock().unwrap();
-		seen.context = Some(ctx.target.clone());
-		seen.packets.push((ctx.target, addr, Bytes::new()));
+		seen.packets.push((ctx.forward_target().clone(), addr, Bytes::new()));
+		seen.context = Some(ctx);
 		Ok(())
 	}
 
-	async fn handle_udp(&self, ctx: FlowContext, mut stream: UdpStream) -> eyre::Result<()> {
-		Self::check_metadata(&ctx, NetworkType::Udp);
-		self.seen.lock().unwrap().context = Some(ctx.target);
+	async fn handle_udp(&self, ctx: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+		Self::check_metadata(ctx.routing_context(), NetworkType::Udp);
+		self.seen.lock().unwrap().context = Some(ctx);
 		while let Some(packet) = stream.rx.recv().await {
 			let addr =
 				resolve_target_with_preference(&packet.target, self.resolver.as_ref(), Some(StackPrefer::V6first)).await?;
@@ -198,7 +204,10 @@ async fn guarded_tcp_pins_checked_ip_and_matches_original_domain() {
 			.unwrap();
 
 		let seen = handler.seen.lock().unwrap();
-		assert_eq!(seen.context, Some(target(public, 443)));
+		let flow = seen.context.as_ref().unwrap();
+		assert_eq!(flow.original_target(), &TargetAddr::Domain("rebind.example".into(), 443));
+		assert_eq!(flow.match_domain(), None);
+		assert_eq!(flow.forward_target(), &target(public, 443));
 		assert_eq!(seen.packets[0].1, SocketAddr::new(public.parse().unwrap(), 443));
 		assert_eq!(
 			resolver.rebind_calls.load(Ordering::SeqCst),
@@ -214,6 +223,63 @@ async fn guarded_tcp_pins_checked_ip_and_matches_original_domain() {
 }
 
 #[tokio::test]
+async fn sniffed_tcp_preserves_request_and_pins_only_the_routed_destination() -> eyre::Result<()> {
+	for override_destination in [false, true] {
+		let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
+		let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
+		let sniffer = TlsSnifferConfig {
+			enabled: true,
+			rewrite_domain: true,
+			override_destination,
+			..Default::default()
+		};
+		let mut dispatcher = Dispatcher::new(LoggingRouter(engine(resolver.clone(), true)), Default::default())
+			.with_tls_sniffer(sniffer.build()?);
+		dispatcher.add_handler("guarded", handler.clone());
+
+		let original = TargetAddr::Domain("other.example".into(), 443);
+		let sni = "rebind.example";
+		let wire = support::client_hello(sni);
+		let (mut peer, stream) = tokio::io::duplex(wire.len());
+		peer.write_all(&wire).await?;
+		peer.shutdown().await?;
+		dispatcher
+			.handle_tcpstream(flow(original.clone(), NetworkType::Tcp), stream)
+			.await?;
+
+		let seen = handler.seen.lock().unwrap();
+		let routed = seen.context.as_ref().unwrap();
+		assert_eq!(routed.original_target(), &original);
+		assert_eq!(routed.match_domain(), (!override_destination).then_some(sni));
+		let (policy_target, checked) = if override_destination {
+			(TargetAddr::Domain(sni.into(), 443), target("203.0.113.1", 443))
+		} else {
+			(original, target("2001:db8::1", 443))
+		};
+		assert_eq!(routed.routing_context().target, policy_target);
+		assert_eq!(routed.forward_target(), &checked);
+		let dial = ConnectRequest {
+			destination: ConnectTarget::Routed(routed),
+			mode: wind_core::ConnectMode::Established,
+			initial_data: &[],
+		};
+		assert_eq!(dial.target(), &checked);
+		assert_eq!(
+			ConnectRequest::new(routed.original_target()).target(),
+			routed.original_target()
+		);
+		assert_eq!(seen.packets[0].0, checked);
+		assert_eq!(resolver.resolve_calls.load(Ordering::SeqCst), 1);
+		assert_eq!(
+			resolver.rebind_calls.load(Ordering::SeqCst),
+			usize::from(override_destination)
+		);
+		assert_eq!(resolver.all_calls.load(Ordering::SeqCst), 0);
+	}
+	Ok(())
+}
+
+#[tokio::test]
 async fn disabled_guards_preserve_domain_and_outbound_resolution() {
 	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
 	let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
@@ -225,7 +291,10 @@ async fn disabled_guards_preserve_domain_and_outbound_resolution() {
 		.handle_tcpstream(flow(domain.clone(), NetworkType::Tcp), stream)
 		.await
 		.unwrap();
-	assert_eq!(handler.seen.lock().unwrap().context, Some(domain));
+	assert_eq!(
+		handler.seen.lock().unwrap().context.as_ref().unwrap().forward_target(),
+		&domain
+	);
 	assert_eq!(
 		resolver.rebind_calls.load(Ordering::SeqCst),
 		0,
@@ -260,7 +329,9 @@ async fn disabled_guards_preserve_udp_domains_for_every_packet() {
 		.await
 		.unwrap();
 	let seen = handler.seen.lock().unwrap();
-	assert_eq!(seen.context, Some(first.clone()));
+	let session = seen.context.as_ref().unwrap();
+	assert_eq!(session.original_target(), &first);
+	assert_eq!(session.forward_target(), &first);
 	assert_eq!(
 		seen.packets.iter().map(|packet| packet.0.clone()).collect::<Vec<_>>(),
 		vec![first, later]
@@ -371,7 +442,10 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 	];
 	dispatch_packets(&dispatcher, targets).await.unwrap();
 	let seen = handler.seen.lock().unwrap();
-	assert_eq!(seen.context, Some(target("203.0.113.1", 53)));
+	let session = seen.context.as_ref().unwrap();
+	assert_eq!(session.original_target(), &TargetAddr::Domain("rebind.example".into(), 53));
+	assert_eq!(session.match_domain(), None);
+	assert_eq!(session.forward_target(), &target("203.0.113.1", 53));
 	assert_eq!(
 		seen.packets.len(),
 		2,
@@ -385,20 +459,25 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 		other.seen.lock().unwrap().context.is_none(),
 		"later packets must keep the first outbound"
 	);
+	assert_eq!(
+		resolver.resolve_calls.load(Ordering::SeqCst),
+		6,
+		"one lookup per domain packet"
+	);
 	assert_eq!(resolver.rebind_calls.load(Ordering::SeqCst), 2);
 	assert_eq!(resolver.all_calls.load(Ordering::SeqCst), 0);
 }
 
-struct PacketRouter(Arc<Mutex<Vec<&'static str>>>);
+struct PacketRouter(Arc<Mutex<Vec<(&'static str, TargetAddr)>>>);
 
 impl Router for PacketRouter {
 	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
 		let ctx = request.context();
 		if !matches!(request, RouteRequest::UdpPacket(_)) {
-			self.0.lock().unwrap().push("route");
+			self.0.lock().unwrap().push(("route", ctx.target.clone()));
 			return Ok(RouteDecision::forward("missing"));
 		}
-		self.0.lock().unwrap().push("prepare");
+		self.0.lock().unwrap().push(("prepare", ctx.target.clone()));
 		if ctx.target == target("192.0.2.2", 53) {
 			return Ok(RouteDecision::reject("packet rejected"));
 		}
@@ -407,6 +486,20 @@ impl Router for PacketRouter {
 			checked_target: Some(target("2001:db8::1", 5353)),
 		})
 	}
+}
+
+#[tokio::test]
+async fn udp_close_before_first_packet_never_routes_the_placeholder() -> eyre::Result<()> {
+	let calls = Arc::new(Mutex::new(Vec::new()));
+	let dispatcher = Dispatcher::new(LoggingRouter(PacketRouter(calls.clone())), Default::default());
+	let (tx, _replies) = mpsc::channel(1);
+	let (input, rx) = mpsc::channel(1);
+	drop(input);
+	dispatcher
+		.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx })
+		.await?;
+	assert!(calls.lock().unwrap().is_empty());
+	Ok(())
 }
 
 #[tokio::test]
@@ -426,11 +519,21 @@ async fn only_routed_udp_uses_fallback_and_custom_packet_checks() -> eyre::Resul
 	assert!(fallback.seen.lock().unwrap().context.is_none());
 	{
 		let seen = fixed.seen.lock().unwrap();
+		let session = seen.context.as_ref().unwrap();
+		assert_eq!(session.original_target(), &packets[0]);
+		assert_eq!(session.forward_target(), &packets[0]);
 		assert_eq!(seen.packets.iter().map(|p| &p.0).collect::<Vec<_>>(), packets.each_ref());
 	}
 
 	dispatch_packets(&dispatcher, packets.clone()).await?;
-	assert_eq!(*calls.lock().unwrap(), ["route", "prepare", "prepare"]);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		[
+			("route", packets[0].clone()),
+			("prepare", packets[1].clone()),
+			("prepare", packets[2].clone()),
+		]
+	);
 	let seen = fallback.seen.lock().unwrap();
 	assert_eq!(seen.packets.len(), 2);
 	assert_eq!(seen.packets[0].0, packets[0]);
@@ -459,11 +562,11 @@ struct CloseAfterLookupStarted {
 
 #[async_trait]
 impl Outbound for CloseAfterLookupStarted {
-	async fn handle_tcp(&self, _ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, mut stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
 		assert!(stream.rx.recv().await.is_some());
 		self.started.notified().await;
 		Ok(())

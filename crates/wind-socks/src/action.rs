@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tracing::Instrument;
 use wind_core::{
-	FlowContext, Outbound,
+	Outbound, RoutedFlow,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
 	udp::UdpStream,
@@ -62,8 +62,8 @@ impl SocksOutbound {
 
 #[async_trait]
 impl Outbound for SocksOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
-		let target = ctx.target;
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+		let target = ctx.into_forward_target();
 		let span = tracing::debug_span!("socks5_tcp", target = %target, addr = %self.opts.addr);
 		async move {
 			let mut socks_stream = connect_socks5_tcp(&self.opts.addr, &target, &self.opts).await?;
@@ -78,7 +78,7 @@ impl Outbound for SocksOutbound {
 		.await
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
 		if !self.opts.allow_udp.unwrap_or(false) {
 			return Err(eyre::eyre!("SOCKS5 UDP is disabled (allow_udp is false or unset)"));
 		}
@@ -199,7 +199,7 @@ mod tests {
 	async fn udp_session_is_refused_with_an_explicit_error_when_udp_is_disabled() {
 		for allow_udp in [Some(false), None] {
 			let err = outbound(allow_udp)
-				.handle_udp(udp_ctx(), udp_session_without_data())
+				.handle_udp(RoutedFlow::direct(udp_ctx()), udp_session_without_data())
 				.await
 				.expect_err("a disabled UDP path must fail loudly, not drop silently");
 			let msg = err.to_string();

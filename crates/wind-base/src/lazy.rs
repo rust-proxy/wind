@@ -5,7 +5,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use async_trait::async_trait;
 use eyre;
 use tokio::sync::Mutex;
-use wind_core::{FlowContext, Outbound, tcp::AbstractTcpStream, udp::UdpStream};
+use wind_core::{Outbound, RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
 
 /// Boxed future that produces the initialised [`Outbound`] handler.
 type OutboundFactory = Pin<Box<dyn Future<Output = eyre::Result<Arc<dyn Outbound>>> + Send>>;
@@ -79,12 +79,12 @@ impl LazyOutbound {
 
 #[async_trait]
 impl Outbound for LazyOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 		let handler = self.get_or_init().await?;
 		handler.handle_tcp(ctx, stream).await
 	}
 
-	async fn handle_udp(&self, ctx: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
 		let handler = self.get_or_init().await?;
 		handler.handle_udp(ctx, stream).await
 	}
@@ -105,7 +105,7 @@ mod tests {
 	};
 
 	use tokio::{sync::oneshot, time::timeout};
-	use wind_core::{hooks::Protocol, rule::NetworkType, types::TargetAddr};
+	use wind_core::{FlowContext, hooks::Protocol, rule::NetworkType, types::TargetAddr};
 
 	use super::*;
 
@@ -113,11 +113,11 @@ mod tests {
 
 	#[async_trait]
 	impl Outbound for Dummy {
-		async fn handle_tcp(&self, _ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: FlowContext, _stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
 			Ok(())
 		}
 	}
@@ -245,12 +245,20 @@ mod tests {
 		let ctx = test_flow_context();
 
 		let (stream, _peer) = tokio::io::duplex(64);
-		let first = timeout(Duration::from_millis(50), lazy.handle_tcp(ctx.clone(), Box::new(stream))).await;
+		let first = timeout(
+			Duration::from_millis(50),
+			lazy.handle_tcp(RoutedFlow::direct(ctx.clone()), Box::new(stream)),
+		)
+		.await;
 		assert!(first.is_err(), "the first connection must be cancelled mid-init");
 
 		let _ = gate_tx.send(());
 		let (stream, _peer) = tokio::io::duplex(64);
-		let second = timeout(Duration::from_secs(1), lazy.handle_tcp(ctx, Box::new(stream))).await;
+		let second = timeout(
+			Duration::from_secs(1),
+			lazy.handle_tcp(RoutedFlow::direct(ctx), Box::new(stream)),
+		)
+		.await;
 		assert!(
 			second.expect("a later connection must not hang").is_ok(),
 			"the recovered outbound must serve the connection"

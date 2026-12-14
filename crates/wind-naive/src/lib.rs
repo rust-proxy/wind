@@ -21,7 +21,7 @@ use tokio::{
 };
 use tracing::info;
 use wind_core::{
-	FlowContext, Outbound, QuicCongestionControl,
+	Outbound, QuicCongestionControl, RoutedFlow,
 	tcp::AbstractTcpStream,
 	udp::{UdpPacket, UdpStream},
 };
@@ -230,8 +230,8 @@ impl NaiveOutbound {
 
 #[async_trait]
 impl Outbound for NaiveOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let target_str = ctx.target.to_string();
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		let target_str = ctx.forward_target().to_string();
 
 		info!(target: "naive_tcp", "connecting to {target_str}");
 
@@ -243,7 +243,7 @@ impl Outbound for NaiveOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, udp_stream: UdpStream) -> eyre::Result<()> {
 		self.handle_udp_with_deadline(udp_stream, None).await
 	}
 }

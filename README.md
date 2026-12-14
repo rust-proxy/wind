@@ -119,7 +119,7 @@ For library users, `AclEngine` checks each UDP destination while keeping the fir
 
 Pass the listener's `Arc<AppContext>` to [`Dispatcher::new(router, ctx)`](crates/wind-core/src/dispatcher.rs). For a transport dependency that starts early, use `ctx.child()` for both the listener and dispatcher, then pass the owner returned by `dispatcher.start_inbound(inbound)` to `app.own_running_inbound`. Use `TunnelTcpInbound::bind` to reserve a port during setup or `from_socket` to supply a bound socket.
 
-Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy.
+Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy. For [routed TCP dials](crates/wind-core/src/connector.rs), set `ConnectRequest.destination` to `ConnectTarget::Routed(&flow)` and dial `request.target()`. Use `RoutedFlow::direct(ctx)` only when deliberately bypassing routing.
 
 [`App::set_flush_interval` and `App::set_sample_interval`](crates/wind-core/src/app.rs) now operate independently. Both default to 60 seconds. Set both to keep the same custom interval. `App::run` and `run_with_ready` return an error if shutdown times out or the final traffic report exhausts its retries. Earlier application errors take precedence.
 

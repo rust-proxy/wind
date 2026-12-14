@@ -85,7 +85,7 @@ fn spawn_relay() -> RelayHarness {
 	};
 
 	let task = tokio::spawn(async move {
-		let _ = outbound.handle_udp(relay_ctx(), stream).await;
+		let _ = outbound.handle_udp(wind_core::RoutedFlow::direct(relay_ctx()), stream).await;
 	});
 
 	RelayHarness {

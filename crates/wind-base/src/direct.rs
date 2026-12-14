@@ -12,7 +12,7 @@ use tokio::{
 };
 use tracing::Instrument;
 use wind_core::{
-	FlowContext, Outbound,
+	Outbound, RoutedFlow,
 	resolve::Resolver,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
@@ -72,8 +72,8 @@ impl DirectOutbound {
 
 #[async_trait]
 impl Outbound for DirectOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let target = ctx.target;
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		let target = ctx.into_forward_target();
 		let span = tracing::debug_span!("direct_tcp", target = %target);
 		async move {
 			let target_sa = resolve_target_with_preference(&target, self.resolver.as_ref(), self.opts.ip_mode).await?;
@@ -90,7 +90,7 @@ impl Outbound for DirectOutbound {
 		.await
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, udp_stream: UdpStream) -> eyre::Result<()> {
 		let span = tracing::debug_span!("direct_udp");
 		relay_udp_direct(self.opts.clone(), self.resolver.clone(), udp_stream)
 			.instrument(span)

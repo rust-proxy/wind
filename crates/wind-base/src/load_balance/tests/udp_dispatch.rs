@@ -25,6 +25,7 @@ impl Router for TestRouter {
 #[derive(Debug)]
 struct Session {
 	child: usize,
+	original: TargetAddr,
 	target: TargetAddr,
 	packets: Vec<(TargetAddr, Bytes)>,
 }
@@ -36,18 +37,19 @@ struct Child {
 
 #[async_trait]
 impl Outbound for Child {
-	async fn handle_tcp(&self, _: FlowContext, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, _: RoutedFlow, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
 		unreachable!("UDP only")
 	}
 
-	async fn handle_udp(&self, ctx: FlowContext, mut stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, ctx: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
 		let mut packets = Vec::new();
 		while let Some(packet) = stream.rx.recv().await {
 			packets.push((packet.target, packet.payload));
 		}
 		self.sessions.send(Session {
 			child: self.index,
-			target: ctx.target,
+			original: ctx.original_target().clone(),
+			target: ctx.into_forward_target(),
 			packets,
 		})?;
 		Ok(())
@@ -146,6 +148,7 @@ async fn consistent_hash_uses_the_routed_first_target() {
 	for _ in 0..3 {
 		let session = f.dispatch(std::slice::from_ref(&original)).await;
 		assert_eq!(session.child, expected);
+		assert_eq!(session.original, original);
 		assert_eq!(session.target, PINNED);
 		assert_eq!(session.packets, [(PINNED, Bytes::from_static(&[0]))]);
 	}
@@ -153,6 +156,7 @@ async fn consistent_hash_uses_the_routed_first_target() {
 	f.dispatcher = f.dispatcher.with_outbound("group").unwrap();
 	let fixed = f.dispatch(&[original.clone(), BLOCKED]).await;
 	assert_ne!(fixed.child, expected);
+	assert_eq!(fixed.original, original);
 	assert_eq!(fixed.target, original);
 	assert_eq!(
 		fixed.packets,
@@ -180,6 +184,7 @@ async fn sticky_sessions_keep_the_child_across_target_changes_and_rejection() {
 	for _ in 0..3 {
 		let session = f.dispatch(&[alias.clone(), BLOCKED, other.clone()]).await;
 		assert_eq!(session.child, 1);
+		assert_eq!(session.original, alias);
 		assert_eq!(session.target, PINNED);
 		assert_eq!(
 			session.packets,

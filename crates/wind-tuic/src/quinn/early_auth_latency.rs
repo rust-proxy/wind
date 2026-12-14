@@ -4,7 +4,7 @@ use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
 	net::{TcpListener, TcpStream},
 };
-use wind_core::{Outbound, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream};
+use wind_core::{Outbound, RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream};
 
 use super::*;
 
@@ -34,14 +34,14 @@ pub(super) struct Forwarder(pub(super) SocketAddr);
 
 #[async_trait]
 impl Outbound for Forwarder {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		assert_eq!(ctx.target.to_string(), self.0.to_string());
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		assert_eq!(ctx.forward_target().to_string(), self.0.to_string());
 		let mut tcp = TcpStream::connect(self.0).await?;
 		tokio::io::copy_bidirectional(&mut stream, &mut tcp).await?;
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _: FlowContext, _: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
 		unreachable!()
 	}
 }

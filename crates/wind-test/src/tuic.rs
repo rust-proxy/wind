@@ -17,9 +17,9 @@ use tracing::{Instrument as _, warn};
 #[cfg(test)]
 use wind_core::AppContext;
 #[cfg(test)]
-use wind_core::{Dispatcher, RouteDecision, RouteRequest, Router};
+use wind_core::{Dispatcher, FlowContext, RouteDecision, RouteRequest, Router};
 use wind_core::{
-	FlowContext, Outbound,
+	Outbound, RoutedFlow,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{UdpPacket, UdpStream},
@@ -33,14 +33,14 @@ pub struct DirectCallback;
 
 #[async_trait]
 impl Outbound for DirectCallback {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let addr = ctx.target.to_string();
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		let addr = ctx.forward_target().to_string();
 		let mut target = tokio::net::TcpStream::connect(&addr).await?;
 		tokio::io::copy_bidirectional(&mut stream, &mut target).await?;
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
 		let UdpStream { tx, mut rx } = stream;
 		let relay_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
 
@@ -488,7 +488,7 @@ mod tests {
 				rx: rx_at_client,
 			};
 			let c = client.clone();
-			let handle = tokio::spawn(async move { c.handle_udp(test_udp_ctx(), stream).await });
+			let handle = tokio::spawn(async move { c.handle_udp(RoutedFlow::direct(test_udp_ctx()), stream).await });
 
 			// Let the association get created, then close the local side.
 			tokio::time::sleep(Duration::from_millis(100)).await;
@@ -540,7 +540,7 @@ mod tests {
 		};
 		let target = TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, echo_addr.port());
 
-		let handle = tokio::spawn(async move { DirectCallback.handle_udp(test_udp_ctx(), stream).await });
+		let handle = tokio::spawn(async move { DirectCallback.handle_udp(RoutedFlow::direct(test_udp_ctx()), stream).await });
 
 		// One datagram out, its echo back: this puts the reply relay task on
 		// the relay socket, exactly the state the leak needs. The echo
@@ -713,7 +713,9 @@ mod tests {
 		let target = TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, echo_addr.port());
 
 		tokio::spawn(async move {
-			let _ = client.handle_tcp(test_ctx(&target), Box::new(remote)).await;
+			let _ = client
+				.handle_tcp(RoutedFlow::direct(test_ctx(&target)), Box::new(remote))
+				.await;
 		});
 
 		let msg = b"hello wind-tuic";
@@ -749,7 +751,9 @@ mod tests {
 		let (mut local, remote) = tokio::io::duplex(65536);
 		let target = TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, echo_addr.port());
 		tokio::spawn(async move {
-			let _ = client.handle_tcp(test_ctx(&target), Box::new(remote)).await;
+			let _ = client
+				.handle_tcp(RoutedFlow::direct(test_ctx(&target)), Box::new(remote))
+				.await;
 		});
 
 		let payload: Vec<u8> = (0u8..=255).cycle().take(32 * 1024).collect();
@@ -824,7 +828,9 @@ mod tests {
 		let client_for_udp = client.clone();
 		tokio::spawn(
 			async move {
-				let _ = client_for_udp.handle_udp(test_udp_ctx(), stream_for_client).await;
+				let _ = client_for_udp
+					.handle_udp(RoutedFlow::direct(test_udp_ctx()), stream_for_client)
+					.await;
 			}
 			.in_current_span(),
 		);
@@ -961,7 +967,9 @@ mod tests {
 		let client_for_udp = client.clone();
 		tokio::spawn(
 			async move {
-				let _ = client_for_udp.handle_udp(test_udp_ctx(), stream_for_client).await;
+				let _ = client_for_udp
+					.handle_udp(RoutedFlow::direct(test_udp_ctx()), stream_for_client)
+					.await;
 			}
 			.in_current_span(),
 		);
@@ -1171,7 +1179,7 @@ mod tests {
 		let target = TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, echo_port);
 		let c = client.clone();
 		tokio::spawn(async move {
-			let _ = c.handle_tcp(test_ctx(&target), Box::new(remote)).await;
+			let _ = c.handle_tcp(RoutedFlow::direct(test_ctx(&target)), Box::new(remote)).await;
 		});
 		local.write_all(msg).await?;
 		let mut buf = vec![0u8; msg.len()];
@@ -1583,7 +1591,9 @@ mod tests {
 			let client = client.clone();
 			tokio::spawn(
 				async move {
-					let _ = client.handle_tcp(test_ctx(&target), Box::new(remote)).await;
+					let _ = client
+						.handle_tcp(RoutedFlow::direct(test_ctx(&target)), Box::new(remote))
+						.await;
 				}
 				.in_current_span(),
 			);
@@ -1616,7 +1626,7 @@ mod tests {
 		.await;
 		let (_l2, r2) = tokio::io::duplex(1024);
 		let t2 = TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, echo_addr.port());
-		let _ = c2.handle_tcp(test_ctx(&t2), Box::new(r2)).await;
+		let _ = c2.handle_tcp(RoutedFlow::direct(test_ctx(&t2)), Box::new(r2)).await;
 		tokio::time::sleep(Duration::from_millis(400)).await;
 		assert!(
 			limiter.rejected.load(Ordering::SeqCst) >= 1,

@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, Router, tcp::AbstractTcpStream,
+	AbstractInbound, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, tcp::AbstractTcpStream,
 	types::TargetAddr, udp::UdpStream,
 };
 use wind_socks::inbound::{AuthMode, InboundMode, SocksInbound, SocksInboundOpt};
@@ -39,8 +39,8 @@ struct RelayOutbound;
 
 #[async_trait::async_trait]
 impl Outbound for RelayOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let mut upstream = match &ctx.target {
+	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		let mut upstream = match ctx.forward_target() {
 			TargetAddr::Domain(host, port) if host == "echo.test" => TcpStream::connect((Ipv4Addr::LOCALHOST, *port)).await?,
 			target => TcpStream::connect(target.to_string()).await?,
 		};
@@ -48,7 +48,7 @@ impl Outbound for RelayOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, _udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, _udp_stream: UdpStream) -> eyre::Result<()> {
 		Ok(())
 	}
 }

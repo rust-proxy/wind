@@ -16,7 +16,8 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use wind_core::{
-	FlowContext, Outbound, hooks::Protocol, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
+	FlowContext, Outbound, RoutedFlow, hooks::Protocol, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr,
+	udp::UdpStream,
 };
 
 mod ring;
@@ -129,8 +130,9 @@ enum HealthChecks {
 /// periodic health checks.
 ///
 /// Each UDP session uses one child. The dispatcher supplies the first
-/// packet's routed destination in [`FlowContext::target`]. Direct callers
-/// must supply that target too, even if later packets change destinations.
+/// packet's routed destination in [`RoutedFlow::forward_target`]. Direct
+/// callers must supply that target too, even if later packets change
+/// destinations.
 ///
 /// # Health checking
 ///
@@ -281,9 +283,9 @@ impl LoadBalanceOutbound {
 
 #[async_trait]
 impl Outbound for LoadBalanceOutbound {
-	async fn handle_tcp(&self, ctx: FlowContext, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let idx = self.select_index(&ctx.target).await;
-		let span = tracing::debug_span!("lb_tcp", target = %ctx.target, proxy_index = idx);
+	async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		let idx = self.select_index(ctx.forward_target()).await;
+		let span = tracing::debug_span!("lb_tcp", target = %ctx.forward_target(), proxy_index = idx);
 		async move {
 			tracing::debug!("delegating to proxy {idx}");
 			self.proxies[idx].outbound.handle_tcp(ctx, stream).await
@@ -292,8 +294,8 @@ impl Outbound for LoadBalanceOutbound {
 		.await
 	}
 
-	async fn handle_udp(&self, ctx: FlowContext, stream: UdpStream) -> eyre::Result<()> {
-		let idx = self.select_index(&ctx.target).await;
+	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+		let idx = self.select_index(ctx.forward_target()).await;
 		let span = tracing::debug_span!("lb_udp", proxy_index = idx);
 		async move {
 			tracing::debug!("delegating UDP to proxy {idx}");
@@ -364,7 +366,7 @@ async fn check_proxy_health(proxy: Arc<dyn Outbound>, url: &str) -> bool {
 	// The running probe owns the handler, including while the worker is being
 	// stopped.
 	let _handler = AbortOnDropHandle::new(tokio::spawn(async move {
-		let _ = proxy.handle_tcp(health_ctx, Box::new(server)).await;
+		let _ = proxy.handle_tcp(RoutedFlow::direct(health_ctx), Box::new(server)).await;
 	}));
 
 	// Send a minimal HTTP/1.1 GET.
@@ -443,11 +445,11 @@ mod tests {
 
 	#[async_trait]
 	impl Outbound for DummyOutbound {
-		async fn handle_tcp(&self, _ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: FlowContext, _stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
 			Ok(())
 		}
 	}
@@ -524,13 +526,13 @@ mod tests {
 
 		#[async_trait]
 		impl Outbound for HangingProbe {
-			async fn handle_tcp(&self, _: FlowContext, _stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+			async fn handle_tcp(&self, _: RoutedFlow, _stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
 				let _exit = self.stopped.clone().drop_guard();
 				self.entered.send(())?;
 				std::future::pending().await
 			}
 
-			async fn handle_udp(&self, _: FlowContext, _: UdpStream) -> eyre::Result<()> {
+			async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
 				unreachable!("health checks use TCP")
 			}
 		}

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::{flow::FlowContext, tcp::AbstractTcpStream, udp::UdpStream};
+use crate::{flow::RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
 
 /// Object-safe outbound handler.
 ///
@@ -14,13 +14,14 @@ pub trait Outbound: Send + Sync + 'static {
 		None
 	}
 
-	/// Handle an inbound TCP stream.
+	/// Handle an inbound TCP stream using [`RoutedFlow::forward_target`].
 	///
 	/// The stream is boxed and `'static` so it can be stored or sent across
 	/// tasks.  All concrete `AbstractTcpStream` implementations (owned
 	/// `TcpStream`, `Socks5Stream<TcpStream>`, …) satisfy this bound.
-	async fn handle_tcp(&self, ctx: FlowContext, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()>;
+	async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()>;
 
-	/// Handle an inbound UDP session.
-	async fn handle_udp(&self, ctx: FlowContext, stream: UdpStream) -> eyre::Result<()>;
+	/// Select a handler once using [`RoutedFlow::forward_target`]. Each packet
+	/// carries its own forwarding address.
+	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()>;
 }

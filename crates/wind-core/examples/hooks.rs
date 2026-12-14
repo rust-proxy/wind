@@ -25,8 +25,8 @@ use dashmap::DashMap;
 use uuid::Uuid;
 use wind_acl::AclEngine;
 use wind_core::{
-	App, ConnInfo, ConnectDecision, ConnectionHooks, FlowContext, Outbound, TrafficSink, TuicAuthenticator, UserId,
-	UserTraffic, tcp::AbstractTcpStream, udp::UdpStream,
+	App, ConnInfo, ConnectDecision, ConnectionHooks, Outbound, RoutedFlow, TrafficSink, TuicAuthenticator, UserId, UserTraffic,
+	tcp::AbstractTcpStream, udp::UdpStream,
 };
 
 /// Authentication backed by an in-memory map (stand-in for a DB lookup).
@@ -106,11 +106,11 @@ struct NoopOutbound;
 
 #[async_trait]
 impl Outbound for NoopOutbound {
-	async fn handle_tcp(&self, _ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: FlowContext, _stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
 		Ok(())
 	}
 }

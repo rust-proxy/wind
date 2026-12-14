@@ -18,11 +18,15 @@
 use std::{borrow::Cow, collections::HashMap, future::Future, sync::Arc};
 
 use tracing::Instrument;
-use wind_sniff::{Destination, SniffOutcome};
+use wind_sniff::Destination;
 
 use crate::{
-	AppContext, InboundCallback, flow::FlowContext, outbound::Outbound, tcp::AbstractTcpStream, types::TargetAddr,
-	udp::UdpStream,
+	AppContext, InboundCallback,
+	flow::{FlowContext, InspectedFlow, RoutedFlow},
+	outbound::Outbound,
+	tcp::AbstractTcpStream,
+	types::TargetAddr,
+	udp::{UdpPacket, UdpStream},
 };
 
 /// Verdict borrowing a configured name or carrying a dynamically generated
@@ -181,22 +185,30 @@ impl<R: Router> Dispatcher<R> {
 		Ok(dispatcher)
 	}
 
-	async fn route<'a>(&'a self, ctx: &mut FlowContext, domain: Option<&str>) -> eyre::Result<RouteAction<'a>> {
-		match &self.fixed_outbound {
-			Some(name) => Ok(RouteAction::Forward(name.as_str().into())),
-			None => {
-				let input = match domain {
-					Some(domain) => RouteRequest::Sniffed { context: ctx, domain },
-					None => RouteRequest::Flow(ctx),
-				};
-				let RouteDecision {
-					action: decision,
-					checked_target: target,
-				} = self.router.route(input).await?;
-				if let Some(target) = target {
-					ctx.target = target;
-				}
-				Ok(decision)
+	async fn route(&self, request: InspectedFlow) -> eyre::Result<(Arc<dyn Outbound>, RoutedFlow)> {
+		let ctx = &request.context;
+		let RouteDecision { action, checked_target } = if let Some(name) = &self.fixed_outbound {
+			RouteDecision::forward(name.as_str())
+		} else {
+			let input = match request.match_domain() {
+				Some(domain) => RouteRequest::Sniffed { context: ctx, domain },
+				None => RouteRequest::Flow(ctx),
+			};
+			self.router.route(input).await?
+		};
+		match action {
+			RouteAction::Reject(reason) => {
+				tracing::debug!(%reason, "rejected");
+				let kind = if ctx.is_tcp() { "connection" } else { "UDP session" };
+				eyre::bail!("{kind} rejected: {reason}")
+			}
+			RouteAction::Forward(name) => {
+				let handler = self
+					.resolve_handler(&name)
+					.ok_or_else(|| eyre::eyre!("no outbound handler registered for '{}' (and no 'default')", name))?;
+				let flow = request.forward(checked_target);
+				tracing::debug!(outbound = %name, target = %flow.forward_target(), "forwarding");
+				Ok((handler, flow))
 			}
 		}
 	}
@@ -244,14 +256,13 @@ impl<R: Router> InboundCallback for Dispatcher<R> {
 }
 
 impl<R: Router> Dispatcher<R> {
-	async fn dispatch_tcp(&self, mut ctx: FlowContext, stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
+	async fn dispatch_tcp(&self, ctx: FlowContext, stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
 		let (destination, port) = match &ctx.target {
 			TargetAddr::IPv4(ip, port) => (Destination::Ip((*ip).into()), *port),
 			TargetAddr::IPv6(ip, port) => (Destination::Ip((*ip).into()), *port),
 			TargetAddr::Domain(name, port) => (Destination::Domain(name), *port),
 		};
-		let mut sniffed_domain = None;
-		let stream: Box<dyn AbstractTcpStream> = if let Some(sniffer) = &self.sniffer
+		let (request, stream): (_, Box<dyn AbstractTcpStream>) = if let Some(sniffer) = &self.sniffer
 			&& (self.fixed_outbound.is_none() || sniffer.overrides_destination())
 			&& sniffer.should_inspect(&ctx.inbound_tag, ctx.source.map(|s| s.ip()), destination, port)
 		{
@@ -259,135 +270,91 @@ impl<R: Router> Dispatcher<R> {
 				_ = self.context.token.cancelled() => return Ok(()),
 				result = sniffer.inspect(stream) => result,
 			};
-			match outcome {
-				SniffOutcome::PassThrough => {}
-				SniffOutcome::OverrideDestination(domain) => ctx.target = TargetAddr::Domain(domain, port),
-				SniffOutcome::RouteByDomain(domain) => sniffed_domain = Some(domain),
-			}
-			Box::new(stream)
+			(InspectedFlow::inspected(ctx, outcome, port), Box::new(stream))
 		} else {
-			Box::new(stream)
+			(InspectedFlow::new(ctx), Box::new(stream))
 		};
-		match self.route(&mut ctx, sniffed_domain.as_deref()).await? {
-			RouteAction::Reject(reason) => {
-				tracing::debug!(reason = %reason, "rejected");
-				Err(eyre::eyre!("connection rejected: {}", reason))
-			}
-			RouteAction::Forward(name) => {
-				tracing::debug!(outbound = %name, "forwarding");
-
-				let handler = self
-					.resolve_handler(&name)
-					.ok_or_else(|| eyre::eyre!("no outbound handler registered for '{}' (and no 'default')", name))?;
-
-				handler.handle_tcp(ctx, stream).await
-			}
-		}
+		let (handler, flow) = self.route(request).await?;
+		handler.handle_tcp(flow, stream).await
 	}
 
-	async fn dispatch_udp(&self, mut ctx: FlowContext, udp_stream: UdpStream) -> eyre::Result<()> {
-		// Wait for the first packet so the routing decision can be made
-		// against the real `packet.target`. The previous implementation
-		// routed against a `TargetAddr::IPv4(0.0.0.0, 0)` sentinel, so every
-		// UDP session matched the same set of rules regardless of its actual
-		// destination — `IP-CIDR`, `DOMAIN-SUFFIX`, `DST-PORT` and friends
-		// were effectively no-ops on UDP traffic.
-		//
-		// Outbound selection is done ONCE on the first packet; subsequent
-		// packets follow the same handler. SOCKS5-style sessions that
-		// target many remotes in one logical UDP session will all flow
-		// through the handler picked for the first packet — this
-		// matches Clash behaviour and is a strict improvement over the
-		// sentinel.
+	async fn dispatch_udp(&self, inbound: FlowContext, udp_stream: UdpStream) -> eyre::Result<()> {
 		let UdpStream { tx, mut rx } = udp_stream;
-		let Some(mut first) = rx.recv().await else {
-			return Ok(()); // remote closed before sending anything
+		let Some(first) = rx.recv().await else {
+			return Ok(());
 		};
 
-		// The inbound could not know the destination before the first packet,
-		// so the real target is stamped in here.
-		std::mem::swap(&mut ctx.target, &mut first.target);
-		match self.route(&mut ctx, None).await? {
-			RouteAction::Reject(reason) => {
-				tracing::debug!(reason = %reason, "rejected");
-				Err(eyre::eyre!("UDP session rejected: {}", reason))
+		// The inbound target may be a placeholder. Only the first packet
+		// selects the session handler, even when later destinations differ.
+		let request = FlowContext {
+			target: first.target,
+			inbound_tag: inbound.inbound_tag.clone(),
+			user: inbound.user.clone(),
+			..inbound
+		};
+		let (handler, session) = self.route(InspectedFlow::new(request)).await?;
+		let first = UdpPacket {
+			target: session.forward_target().clone(),
+			..first
+		};
+
+		// Track replay through shutdown even if the handler hands off its
+		// receiver. Closing that receiver interrupts an idle read or lookup.
+		let (proxy_tx, proxy_rx) = tokio::sync::mpsc::channel(32);
+		// Only reuse the metadata for later packet checks. The session
+		// and its first destination stay with the outbound.
+		let mut packet_ctx = inbound;
+		let router = self.fixed_outbound.is_none().then(|| self.router.clone());
+		let token = self.context.token.clone();
+		self.context.tasks.spawn(async move {
+			let first_sent = tokio::select! {
+				sent = proxy_tx.send(first) => sent,
+				_ = token.cancelled() => return,
+			};
+			if first_sent.is_err() {
+				return;
 			}
-			RouteAction::Forward(name) => {
-				tracing::debug!(outbound = %name, target = %ctx.target, "forwarding");
-				// The outbound and the first packet both own the checked
-				// target. Reuse the former placeholder for subsequent packet
-				// checks.
-				let mut packet_ctx = ctx.clone();
-				std::mem::swap(&mut packet_ctx.target, &mut first.target);
-
-				let handler = self
-					.resolve_handler(&name)
-					.ok_or_else(|| eyre::eyre!("no outbound handler registered for '{}' (and no 'default')", name))?;
-
-				// Rebuild the inbound side of the UdpStream so the handler
-				// sees the first packet too. A small proxy channel replays
-				// the first packet and then forwards everything else from the
-				// original receiver after validating each packet's destination.
-				//
-				// The replayer is spawned on the dispatcher's [`AppContext`]
-				// so graceful shutdown awaits it: a detached task would keep
-				// the session's upstream receiver and buffers alive past the
-				// drain. It still self-terminates as soon as the handler drops
-				// its receiver — either the next `send` fails, or the `closed`
-				// arm fires while the upstream is idle — so the drain cannot
-				// block on it indefinitely.
-				let (proxy_tx, proxy_rx) = tokio::sync::mpsc::channel(32);
-				let router = self.router.clone();
-				let fixed = self.fixed_outbound.is_some();
-				let token = self.context.token.clone();
-				self.context.tasks.spawn(async move {
-					let first_sent = tokio::select! {
-						sent = proxy_tx.send(first) => sent,
-						_ = token.cancelled() => return,
+			loop {
+				let packet = tokio::select! {
+					packet = rx.recv() => packet,
+					_ = proxy_tx.closed() => None,
+					_ = token.cancelled() => None,
+				};
+				let Some(packet) = packet else {
+					break;
+				};
+				let packet = if let Some(router) = &router {
+					packet_ctx.target = packet.target;
+					let result = tokio::select! {
+						result = router.route(RouteRequest::UdpPacket(&packet_ctx)) => result,
+						_ = proxy_tx.closed() => break,
+						_ = token.cancelled() => break,
 					};
-					if first_sent.is_err() {
-						return;
-					}
-					loop {
-						let packet = tokio::select! {
-							packet = rx.recv() => packet,
-							_ = proxy_tx.closed() => None,
-							_ = token.cancelled() => None,
-						};
-						let Some(mut packet) = packet else {
-							break;
-						};
-						if !fixed {
-							std::mem::swap(&mut packet_ctx.target, &mut packet.target);
-							let result = tokio::select! {
-								result = router.route(RouteRequest::UdpPacket(&packet_ctx)) => result,
-								_ = proxy_tx.closed() => break,
-								_ = token.cancelled() => break,
-							};
-							std::mem::swap(&mut packet_ctx.target, &mut packet.target);
-							match result.and_then(RouteDecision::into_udp_target) {
-								Ok(Some(target)) => packet.target = target,
-								Ok(None) => {}
-								Err(error) => {
-									tracing::debug!(%error, "dropping UDP packet rejected by target policy");
-									continue;
-								}
-							}
-						}
-						let sent = tokio::select! {
-							sent = proxy_tx.send(packet) => sent,
-							_ = token.cancelled() => break,
-						};
-						if sent.is_err() {
-							break;
+					match result.and_then(RouteDecision::into_udp_target) {
+						Ok(checked) => UdpPacket {
+							target: checked.unwrap_or(packet_ctx.target),
+							..packet
+						},
+						Err(error) => {
+							tracing::debug!(%error, "dropping UDP packet rejected by target policy");
+							continue;
 						}
 					}
-				});
-
-				let routed_stream = UdpStream { tx, rx: proxy_rx };
-				handler.handle_udp(ctx, routed_stream).await
+				} else {
+					packet
+				};
+				let sent = tokio::select! {
+					sent = proxy_tx.send(packet) => sent,
+					_ = token.cancelled() => break,
+				};
+				if sent.is_err() {
+					break;
+				}
 			}
-		}
+		});
+
+		let routed_stream = UdpStream { tx, rx: proxy_rx };
+		handler.handle_udp(session, routed_stream).await
 	}
 }
 
@@ -458,12 +425,12 @@ mod tests {
 
 	#[async_trait]
 	impl Outbound for MockHandler {
-		async fn handle_tcp(&self, _ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
 			self.tcp_called.store(true, Ordering::Relaxed);
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: FlowContext, _stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
 			self.udp_called.store(true, Ordering::Relaxed);
 			Ok(())
 		}
@@ -486,7 +453,7 @@ mod tests {
 		fixed.handle_tcpstream(fc(&target, true), stream).await?;
 		let (tx, _rx) = tokio::sync::mpsc::channel(1);
 		let (send, rx) = tokio::sync::mpsc::channel(1);
-		send.send(crate::udp::UdpPacket {
+		send.send(UdpPacket {
 			source: None,
 			target,
 			payload: bytes::Bytes::new(),
@@ -534,7 +501,7 @@ mod tests {
 		// `dispatch_udp` now awaits the first packet so it can route by the
 		// real target rather than a sentinel — push one in so the routing
 		// decision happens, then drop the sender to signal end-of-stream.
-		tx2.send(crate::udp::UdpPacket {
+		tx2.send(UdpPacket {
 			source: None,
 			target: TargetAddr::Domain("anywhere.example".into(), 80),
 			payload: bytes::Bytes::new(),
@@ -614,11 +581,11 @@ mod tests {
 
 	#[async_trait]
 	impl Outbound for Handoff {
-		async fn handle_tcp(&self, _: FlowContext, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+		async fn handle_tcp(&self, _: RoutedFlow, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
 			unreachable!()
 		}
 
-		async fn handle_udp(&self, _: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp(&self, _: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
 			self.0.send(stream).unwrap();
 			Ok(())
 		}
@@ -647,7 +614,7 @@ mod tests {
 
 			let (tx, _replies) = mpsc::channel(1);
 			let (input, rx) = mpsc::channel(1);
-			let packet = crate::udp::UdpPacket {
+			let packet = UdpPacket {
 				source: None,
 				target: TargetAddr::Domain("drain.example".into(), 53),
 				payload: "first".into(),
