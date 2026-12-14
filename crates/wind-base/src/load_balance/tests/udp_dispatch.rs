@@ -61,7 +61,7 @@ impl Outbound for Child {
 
 struct Fixture {
 	callback: InboundCallback,
-	group: Arc<LoadBalanceOutbound>,
+	group: Arc<LoadBalanceOutbound<Child>>,
 	sessions: mpsc::UnboundedReceiver<Session>,
 }
 
@@ -70,15 +70,15 @@ impl Fixture {
 		let (tx, sessions) = mpsc::unbounded_channel();
 		let children = (0..2)
 			.map(|index| {
-				Arc::new(Child {
+				Node::Leaf(Arc::new(Child {
 					index,
 					sessions: tx.clone(),
-				}) as Arc<dyn Outbound>
+				}))
 			})
 			.collect();
 		let group = Arc::new(LoadBalanceOutbound::new(make_opts(strategy), children));
 		let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
-		dispatcher.add_handler("group", group.clone()).unwrap();
+		dispatcher.add_handler("group", Arc::new(Node::Group(group.clone()))).unwrap();
 		Self {
 			callback: dispatcher.into_callback(),
 			group,
@@ -139,6 +139,30 @@ async fn round_robin_advances_once_per_session() {
 }
 
 #[tokio::test]
+async fn nested_groups_share_state_and_use_only_the_first_routed_target() {
+	let mut f = Fixture::new(LoadBalanceStrategy::StickySessions);
+	let outer = Arc::new(LoadBalanceOutbound::new(
+		make_opts(LoadBalanceStrategy::RoundRobin),
+		vec![Node::Group(f.group.clone()), Node::Group(f.group.clone())],
+	));
+	let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
+	dispatcher.add_handler("group", Arc::new(Node::Group(outer.clone()))).unwrap();
+	f.callback = dispatcher.into_callback();
+
+	let other = TargetAddr::IPv4([192, 0, 2, 3].into(), 443);
+	for alias in ["one.invalid", "two.invalid"] {
+		let session = f.dispatch(&[TargetAddr::Domain(alias.into(), 443), other.clone()]).await;
+		assert_eq!(session.child, 0);
+		assert_eq!(session.target, PINNED);
+	}
+	assert_eq!(outer.round_robin_counter.load(Ordering::Relaxed), 2);
+	assert_eq!(f.group.sticky_cache.lock().await.len(), 1);
+	assert_eq!(f.dispatch(&[other]).await.child, 1);
+	f.group.proxies[0].set_alive(false);
+	assert_eq!(f.dispatch(&[PINNED]).await.child, 1);
+}
+
+#[tokio::test]
 async fn consistent_hash_uses_the_routed_first_target() {
 	let mut f = Fixture::new(LoadBalanceStrategy::ConsistentHashing);
 	let owner = |target: &TargetAddr| f.group.select_consistent_hash(hash_target(target));
@@ -157,7 +181,9 @@ async fn consistent_hash_uses_the_routed_first_target() {
 	}
 
 	let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
-	dispatcher.add_handler("group", f.group.clone()).unwrap();
+	dispatcher
+		.add_handler("group", Arc::new(Node::Group(f.group.clone())))
+		.unwrap();
 	f.callback = dispatcher.with_outbound("group").unwrap().into_callback();
 	let fixed = f.dispatch(&[original.clone(), BLOCKED]).await;
 	assert_ne!(fixed.child, expected);

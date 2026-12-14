@@ -112,7 +112,7 @@ async fn probes_use_the_connector_and_only_bridge_when_it_is_absent() {
 		(Behavior::Relay, true, (0, 1)),
 	] {
 		let proxy = Probe::new(behavior);
-		assert_eq!(check_proxy_health(proxy.clone(), URL).await, alive);
+		assert_eq!(check_proxy_health(&Node::Leaf(proxy.clone()), URL).await, alive);
 		assert_eq!(proxy.calls(), expected);
 	}
 }
@@ -121,10 +121,37 @@ async fn probes_use_the_connector_and_only_bridge_when_it_is_absent() {
 async fn dial_and_first_read_share_one_deadline() {
 	let proxy = Probe::new(Behavior::SlowDial(OnceLock::new()));
 	let started = tokio::time::Instant::now();
-	let probe = check_proxy_health(proxy.clone(), URL);
+	let node = Node::Leaf(proxy.clone());
+	let probe = check_proxy_health(&node, URL);
 	assert!(!timeout(Duration::from_secs(6), probe).await.unwrap());
 	assert!(started.elapsed() >= Duration::from_secs(5));
 	assert_eq!(proxy.calls(), (1, 0));
+}
+
+#[tokio::test]
+async fn nested_probes_select_once_even_for_relay_only_or_failed_leaves() {
+	let dial = Probe::new(Behavior::Dial);
+	let relay = Probe::new(Behavior::Relay);
+	let failed = Probe::new(Behavior::DialError);
+	let inner = Arc::new(LoadBalanceOutbound::new(
+		make_opts(LoadBalanceStrategy::RoundRobin),
+		vec![
+			Node::Leaf(dial.clone()),
+			Node::Leaf(relay.clone()),
+			Node::Leaf(failed.clone()),
+		],
+	));
+	let outer = Node::Group(Arc::new(LoadBalanceOutbound::new(
+		make_opts(LoadBalanceStrategy::RoundRobin),
+		vec![Node::Group(inner.clone())],
+	)));
+	assert!(check_proxy_health(&outer, URL).await);
+	assert!(check_proxy_health(&outer, URL).await);
+	assert!(!check_proxy_health(&outer, URL).await);
+	assert_eq!(inner.round_robin_counter.load(Ordering::Relaxed), 3);
+	assert_eq!(dial.calls(), (1, 0));
+	assert_eq!(relay.calls(), (0, 1));
+	assert_eq!(failed.calls(), (1, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,7 +161,8 @@ async fn deadline_covers_dial_and_blocked_bridge_writes_and_cancels_both() {
 	for (behavior, expected) in [(Behavior::BlockedDial, (1, 0)), (Behavior::BlockedRelay, (0, 1))] {
 		let proxy = Probe::new(behavior);
 		let started = tokio::time::Instant::now();
-		let probe = check_proxy_health(proxy.clone(), &url);
+		let node = Node::Leaf(proxy.clone());
+		let probe = check_proxy_health(&node, &url);
 		assert!(!timeout(Duration::from_secs(6), probe).await.unwrap());
 		assert!(started.elapsed() >= Duration::from_secs(5));
 		timeout(Duration::from_secs(1), proxy.stopped.cancelled()).await.unwrap();
@@ -150,7 +178,10 @@ async fn dropping_the_group_cancels_an_in_flight_dial() {
 			lazy: false,
 			..make_opts(LoadBalanceStrategy::RoundRobin)
 		},
-		vec![proxy.clone()],
+		vec![Node::Group(Arc::new(LoadBalanceOutbound::new(
+			make_opts(LoadBalanceStrategy::RoundRobin),
+			vec![Node::Leaf(proxy.clone())],
+		)))],
 	));
 	lb.start_health_check();
 	let limit = Duration::from_secs(2);

@@ -57,12 +57,35 @@ pub struct LoadBalanceOpts {
 // Internal per-proxy state
 // ---------------------------------------------------------------------------
 
-struct ProxyState {
-	outbound: Arc<dyn Outbound>,
+/// A shared outbound graph. Build children before their parents so that
+/// nested groups keep their own selection state and health-check workers.
+pub enum Node<O: ?Sized> {
+	Leaf(Arc<O>),
+	Group(Arc<LoadBalanceOutbound<O>>),
+}
+
+impl<O: Outbound + ?Sized> Node<O> {
+	async fn select_leaf(&self, target: &TargetAddr) -> &Arc<O> {
+		let mut node = self;
+		loop {
+			match node {
+				Self::Leaf(outbound) => return outbound,
+				Self::Group(group) => {
+					let index = group.select_index(target).await;
+					tracing::debug!(proxy_index = index, "selected load-balance child");
+					node = &group.proxies[index].outbound;
+				}
+			}
+		}
+	}
+}
+
+struct ProxyState<O: ?Sized> {
+	outbound: Node<O>,
 	alive: AtomicBool,
 }
 
-impl ProxyState {
+impl<O: ?Sized> ProxyState<O> {
 	fn is_alive(&self) -> bool {
 		self.alive.load(Ordering::Relaxed)
 	}
@@ -144,8 +167,8 @@ enum HealthChecks {
 ///
 /// When `lazy`, no health checking happens at all: [`Self::start_health_check`]
 /// is a no-op and every child counts as alive.
-pub struct LoadBalanceOutbound {
-	proxies: Arc<[ProxyState]>,
+pub struct LoadBalanceOutbound<O: ?Sized> {
+	proxies: Arc<[ProxyState<O>]>,
 	strategy: LoadBalanceStrategy,
 	health_checks: HealthChecks,
 	/// Sorted `(ring position, proxy index)` pairs used by
@@ -155,13 +178,13 @@ pub struct LoadBalanceOutbound {
 	sticky_cache: Mutex<HashMap<TargetAddr, (Instant, usize)>>,
 }
 
-impl LoadBalanceOutbound {
+impl<O: Outbound + ?Sized> LoadBalanceOutbound<O> {
 	/// Create a new load-balance outbound.
 	///
 	/// # Panics
 	///
 	/// Panics if `proxies` is empty.
-	pub fn new(opts: LoadBalanceOpts, proxies: Vec<Arc<dyn Outbound>>) -> Self {
+	pub fn new(opts: LoadBalanceOpts, proxies: Vec<Node<O>>) -> Self {
 		assert!(!proxies.is_empty(), "LoadBalanceOutbound requires at least one child proxy");
 
 		let ring = build_hash_ring(proxies.len());
@@ -282,27 +305,19 @@ impl LoadBalanceOutbound {
 }
 
 #[async_trait]
-impl Outbound for LoadBalanceOutbound {
+impl<O: Outbound + ?Sized> Outbound for Node<O> {
 	async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let idx = self.select_index(ctx.forward_target()).await;
-		let span = tracing::debug_span!("lb_tcp", target = %ctx.forward_target(), proxy_index = idx);
-		async move {
-			tracing::debug!("delegating to proxy {idx}");
-			self.proxies[idx].outbound.handle_tcp(ctx, stream).await
-		}
-		.instrument(span)
-		.await
+		let span = tracing::debug_span!("lb_tcp", target = %ctx.forward_target());
+		async move { self.select_leaf(ctx.forward_target()).await.handle_tcp(ctx, stream).await }
+			.instrument(span)
+			.await
 	}
 
 	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
-		let idx = self.select_index(ctx.forward_target()).await;
-		let span = tracing::debug_span!("lb_udp", proxy_index = idx);
-		async move {
-			tracing::debug!("delegating UDP to proxy {idx}");
-			self.proxies[idx].outbound.handle_udp(ctx, stream).await
-		}
-		.instrument(span)
-		.await
+		let span = tracing::debug_span!("lb_udp", target = %ctx.forward_target());
+		async move { self.select_leaf(ctx.forward_target()).await.handle_udp(ctx, stream).await }
+			.instrument(span)
+			.await
 	}
 }
 
@@ -311,13 +326,13 @@ impl Outbound for LoadBalanceOutbound {
 // ---------------------------------------------------------------------------
 
 /// Background loop that probes every child proxy at `interval`.
-async fn health_check_loop(proxies: Arc<[ProxyState]>, url: String, interval: Duration) {
+async fn health_check_loop<O: Outbound + ?Sized>(proxies: Arc<[ProxyState<O>]>, url: String, interval: Duration) {
 	// Stagger the first probe so we don't hammer all proxies simultaneously.
 	let stagger = interval.max(Duration::from_secs(10)) / proxies.len().max(1) as u32;
 
 	loop {
 		for (i, proxy) in proxies.iter().enumerate() {
-			let alive = check_proxy_health(proxy.outbound.clone(), &url).await;
+			let alive = check_proxy_health(&proxy.outbound, &url).await;
 			let prev = proxy.is_alive();
 			proxy.set_alive(alive);
 
@@ -336,7 +351,7 @@ async fn health_check_loop(proxies: Arc<[ProxyState]>, url: String, interval: Du
 /// Check whether `proxy` can reach the URL host by tunnelling an HTTP GET
 /// through it.  Returns `true` if we receive any HTTP response bytes within
 /// the timeout.
-async fn check_proxy_health(proxy: Arc<dyn Outbound>, url: &str) -> bool {
+async fn check_proxy_health<O: Outbound + ?Sized>(proxy: &Node<O>, url: &str) -> bool {
 	let (host, port, path) = match parse_http_url(url) {
 		Some(v) => v,
 		None => {
@@ -365,7 +380,9 @@ async fn check_proxy_health(proxy: Arc<dyn Outbound>, url: &str) -> bool {
 	}
 }
 
-async fn probe_http(proxy: Arc<dyn Outbound>, target: TargetAddr, request: &[u8]) -> eyre::Result<usize> {
+async fn probe_http<O: Outbound + ?Sized>(proxy: &Node<O>, target: TargetAddr, request: &[u8]) -> eyre::Result<usize> {
+	// Select inside the deadline and keep the same leaf for the relay fallback.
+	let proxy = proxy.select_leaf(&target).await;
 	let mut buf = [0u8; 256];
 	// The periodic GET can be replayed. Let the transport coalesce it with
 	// connection setup, and never retry a failed dial through handle_tcp.
@@ -394,6 +411,7 @@ async fn probe_http(proxy: Arc<dyn Outbound>, target: TargetAddr, request: &[u8]
 
 	// The running probe owns the handler, including while the worker is being
 	// stopped.
+	let proxy = proxy.clone();
 	let _handler = AbortOnDropHandle::new(tokio::spawn(async move {
 		let _ = proxy.handle_tcp(RoutedFlow::direct(health_ctx), Box::new(server)).await;
 	}));
@@ -471,13 +489,13 @@ mod tests {
 		}
 	}
 
-	fn make_lb(strategy: LoadBalanceStrategy, n: usize) -> LoadBalanceOutbound {
-		let proxies: Vec<Arc<dyn Outbound>> = (0..n).map(|_| Arc::new(DummyOutbound::new()) as Arc<dyn Outbound>).collect();
+	fn make_lb(strategy: LoadBalanceStrategy, n: usize) -> LoadBalanceOutbound<DummyOutbound> {
+		let proxies = (0..n).map(|_| Node::Leaf(Arc::new(DummyOutbound::new()))).collect();
 		LoadBalanceOutbound::new(make_opts(strategy), proxies)
 	}
 
-	fn make_lb_arc(opts: LoadBalanceOpts, n: usize) -> Arc<LoadBalanceOutbound> {
-		let proxies: Vec<Arc<dyn Outbound>> = (0..n).map(|_| Arc::new(DummyOutbound::new()) as Arc<dyn Outbound>).collect();
+	fn make_lb_arc(opts: LoadBalanceOpts, n: usize) -> Arc<LoadBalanceOutbound<DummyOutbound>> {
+		let proxies = (0..n).map(|_| Node::Leaf(Arc::new(DummyOutbound::new()))).collect();
 		Arc::new(LoadBalanceOutbound::new(opts, proxies))
 	}
 
@@ -552,10 +570,10 @@ mod tests {
 				lazy: false,
 				..make_opts(LoadBalanceStrategy::RoundRobin)
 			},
-			vec![Arc::new(HangingProbe {
+			vec![Node::Leaf(Arc::new(HangingProbe {
 				entered,
 				stopped: stopped.clone(),
-			})],
+			}))],
 		));
 		lb.start_health_check();
 		lb.start_health_check();
@@ -858,7 +876,7 @@ mod tests {
 	#[test]
 	#[should_panic(expected = "at least one")]
 	fn empty_proxies_panics() {
-		LoadBalanceOutbound::new(make_opts(LoadBalanceStrategy::RoundRobin), vec![]);
+		LoadBalanceOutbound::<DummyOutbound>::new(make_opts(LoadBalanceStrategy::RoundRobin), vec![]);
 	}
 
 	#[tokio::test]

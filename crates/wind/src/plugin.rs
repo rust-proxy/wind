@@ -5,12 +5,12 @@
 //! single composable [`wind_core::App`], matching how tuic-server /
 //! tuic-client wire their runtimes.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use eyre::WrapErr;
 use tracing::info;
 use wind_base::{
-	load_balance::{LoadBalanceOpts, LoadBalanceOutbound},
+	load_balance::{LoadBalanceOpts, LoadBalanceOutbound, Node},
 	tunnel::{TunnelTcpInbound, TunnelUdpInbound},
 };
 use wind_core::{
@@ -82,6 +82,8 @@ impl Plugin for WindPlugin {
 			}
 			inbounds.push(ib);
 		}
+		// Keep group edges typed while the startup registry erases handlers.
+		let mut groups = HashMap::new();
 		for ob in other {
 			match ob {
 				ResolvedOutbound::Socks { .. } => {
@@ -111,11 +113,14 @@ impl Plugin for WindPlugin {
 					// Reference existence and ordering are guaranteed by
 					// `ResolvedConfig`; the defensive error below is a
 					// fail-safe, not a user-facing path.
-					let children: Vec<Arc<dyn Outbound>> = opts
+					let children: Vec<Node<dyn Outbound>> = opts
 						.proxies
 						.iter()
 						.map(|t| {
-							app.outbound(t).cloned().ok_or_else(|| {
+							if let Some(group) = groups.get(t) {
+								return Ok(Node::Group(Arc::clone(group)));
+							}
+							app.outbound(t).cloned().map(Node::Leaf).ok_or_else(|| {
 								eyre::eyre!(
 									"load-balance '{tag}' references proxy '{t}' that is not yet built (internal ordering \
 									 error)"
@@ -134,11 +139,12 @@ impl Plugin for WindPlugin {
 						children,
 					);
 					let lb_arc = Arc::new(lb_out);
-					app.add_outbound(tag.clone(), lb_arc.clone())?;
+					app.add_outbound(tag.clone(), Arc::new(Node::Group(lb_arc.clone())))?;
 					// The outbound itself decides whether to probe: it is a
 					// no-op for `lazy` groups.
 					lb_arc.start_health_check();
 					info!(target: "wind_boot", "outbound '{tag}' [load-balance]");
+					groups.insert(tag, lb_arc);
 				}
 			}
 		}
@@ -574,6 +580,69 @@ outbounds:
 		.await?;
 		assert!(ctx.is_cancelled());
 		let _released = std::net::UdpSocket::bind(tunnel_addr)?;
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn nested_default_groups_advance_only_the_selected_tcp_path() -> eyre::Result<()> {
+		use tokio::{
+			io::AsyncReadExt,
+			net::{TcpListener, TcpStream},
+			sync::oneshot,
+		};
+
+		let first = TcpListener::bind("127.0.0.1:0").await?;
+		let second = TcpListener::bind("127.0.0.1:0").await?;
+		let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+		let tunnel = reservation.local_addr()?;
+		let yaml = format!(
+			r#"
+inbounds:
+  - type: tunnel
+    tag: local
+    listen_addr: {tunnel}
+    network: tcp
+    remote_addr: example.invalid:443
+outbounds:
+  - type: load-balance
+    tag: outer
+    proxies: [inner, first]
+    strategy: round-robin
+    lazy: true
+  - type: load-balance
+    tag: inner
+    proxies: [first, second]
+    strategy: round-robin
+    lazy: true
+  - type: socks
+    tag: first
+    server_addr: {}
+  - type: socks
+    tag: second
+    server_addr: {}
+"#,
+			first.local_addr()?,
+			second.local_addr()?,
+		);
+		let cfg = ResolvedConfig::try_from(serde_yaml::from_str::<crate::conf::persistent::PersistentConfig>(&yaml)?)?;
+		let app = App::new().add_plugin(WindPlugin::new(cfg));
+		let handle = app.handle();
+		let (ready, started) = oneshot::channel();
+		let observe = async {
+			started.await?;
+			for upstream in [&first, &first, &second, &first] {
+				let _client = TcpStream::connect(tunnel).await?;
+				let (mut socks, _) = upstream.accept().await?;
+				assert_eq!(socks.read_u8().await?, 5);
+			}
+			handle.cancel();
+			eyre::Ok(())
+		};
+		drop(reservation);
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			tokio::try_join!(app.run_with_ready(move || ready.send(()).unwrap()), observe)
+		})
+		.await??;
 		Ok(())
 	}
 
