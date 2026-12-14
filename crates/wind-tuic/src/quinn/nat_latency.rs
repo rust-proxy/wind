@@ -115,7 +115,8 @@ async fn idle_padding_once_per_quiet_period() {
 		let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
 		let tls = self_signed_tls();
 		let crypto = client_crypto(&tls);
-		let ctx = Arc::new(AppContext::default());
+		let host = wind_core::AppHandle::new();
+		let ctx = host.context();
 		let inbound = TuicInbound::new(
 			ctx.clone(),
 			TuicInboundOpts {
@@ -168,9 +169,8 @@ async fn idle_padding_once_per_quiet_period() {
 				assert!(size < 1200, "unexpected repeated padding: {size} bytes");
 			}
 		}
-		ctx.token.cancel();
-		ctx.tasks.close();
-		ctx.tasks.wait().await;
+		host.cancel();
+		host.wait().await;
 		nat.task.abort();
 		let _ = nat.task.await;
 		worker.await.unwrap();
@@ -185,7 +185,8 @@ async fn measure_nat() {
 	let id = Uuid::new_v4();
 	let tls = self_signed_tls();
 	let crypto = client_crypto(&tls);
-	let ctx = Arc::new(AppContext::default());
+	let host = wind_core::AppHandle::new();
+	let ctx = host.context();
 	let (bound, mut address) = watch::channel(None);
 	let (events, mut auth) = mpsc::unbounded_channel();
 	let observer = Arc::new(Observer(id, events));
@@ -359,10 +360,9 @@ async fn measure_nat() {
 			}
 		}
 		worker.await.unwrap();
-		ctx.token.cancel();
+		host.cancel();
 	};
 	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(dispatcher.into_callback())), exercise);
 	result.unwrap();
-	ctx.tasks.close();
-	ctx.tasks.wait().await;
+	host.wait().await;
 }

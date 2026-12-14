@@ -74,7 +74,7 @@ impl Fixture {
 			})
 			.collect();
 		let group = Arc::new(LoadBalanceOutbound::new(make_opts(strategy), children));
-		let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
+		let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
 		dispatcher.add_handler("group", group.clone());
 		Self {
 			callback: dispatcher.into_callback(),
@@ -153,7 +153,7 @@ async fn consistent_hash_uses_the_routed_first_target() {
 		assert_eq!(session.packets, [(PINNED, Bytes::from_static(&[0]))]);
 	}
 
-	let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
+	let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
 	dispatcher.add_handler("group", f.group.clone());
 	f.callback = dispatcher.with_outbound("group").unwrap().into_callback();
 	let fixed = f.dispatch(&[original.clone(), BLOCKED]).await;

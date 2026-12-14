@@ -116,7 +116,8 @@ async fn measure() {
 	let observer = Arc::new(Timing(tx));
 	let tls = self_signed_tls();
 	let client = test_client(&tls, local);
-	let ctx = Arc::new(AppContext::default());
+	let host = wind_core::AppHandle::new();
+	let ctx = host.context();
 	let (bound, mut address) = watch::channel(None);
 	let inbound = TuicInbound::new(
 		ctx.clone(),
@@ -223,10 +224,9 @@ async fn measure() {
 		}
 		stop.send(()).unwrap();
 		proxy.await.unwrap();
-		ctx.token.cancel();
+		host.cancel();
 	};
 	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(dispatcher.into_callback())), exercise);
 	result.unwrap();
-	ctx.tasks.close();
-	ctx.tasks.wait().await;
+	host.wait().await;
 }

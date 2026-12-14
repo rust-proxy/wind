@@ -146,13 +146,22 @@ pub struct Dispatcher<R: Router> {
 
 impl<R: Router> Dispatcher<R> {
 	/// Use the listener's task tracker and cancellation token for all flows.
-	/// An independent caller can supply a dedicated [`AppContext`].
+	/// An independent host supplies [`crate::AppHandle::context`].
 	pub fn new(router: R, context: Arc<AppContext>) -> Self {
+		Self::from_registry(Arc::new(router), Arc::default(), None, context)
+	}
+
+	pub(crate) fn from_registry(
+		router: Arc<R>,
+		handlers: Arc<HashMap<String, Arc<dyn Outbound>>>,
+		sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
+		context: Arc<AppContext>,
+	) -> Self {
 		Self {
-			router: Arc::new(router),
-			handlers: Arc::new(HashMap::new()),
+			router,
+			handlers,
 			fixed_outbound: None,
-			sniffer: None,
+			sniffer,
 			context,
 		}
 	}
@@ -174,14 +183,6 @@ impl<R: Router> Dispatcher<R> {
 	/// Finish configuration and share only the flow submission interface.
 	pub fn into_callback(self) -> InboundCallback {
 		InboundCallback(Arc::new(self))
-	}
-
-	/// Start a transport dependency before [`App::run`](crate::App::run).
-	/// Build this dispatcher with [`AppContext::child`]. Dropping the owner
-	/// cancels that scope, including UDP replay tasks.
-	pub fn start_inbound(self, inbound: impl crate::AbstractInbound) -> crate::RunningInbound {
-		let ctx = self.context.clone();
-		crate::RunningInbound::spawn(&ctx, Box::new(inbound), self.into_callback(), Some(ctx.token.clone()))
 	}
 
 	/// Derive an inbound-specific dispatcher that bypasses the router.
@@ -289,7 +290,7 @@ impl InboundCallback {
 			&& sniffer.should_inspect(&ctx.inbound_tag, ctx.source.map(|s| s.ip()), destination, port)
 		{
 			let (outcome, stream) = tokio::select! {
-				_ = context.token.cancelled() => return Ok(()),
+				_ = context.cancelled() => return Ok(()),
 				result = sniffer.inspect(stream) => result,
 			};
 			(InspectedFlow::inspected(ctx, outcome, port), Box::new(stream))
@@ -339,8 +340,8 @@ impl<R: Router> Dispatch for Dispatcher<R> {
 		// and its first destination stay with the outbound.
 		let mut packet_ctx = inbound;
 		let router = self.fixed_outbound.is_none().then(|| self.router.clone());
-		let token = self.context.token.clone();
-		self.context.tasks.spawn(async move {
+		let token = self.context.clone();
+		self.context.spawn(async move {
 			let first_sent = tokio::select! {
 				sent = proxy_tx.send(first) => sent,
 				_ = token.cancelled() => return,
@@ -476,7 +477,7 @@ mod tests {
 		let fallback = Arc::new(MockHandler::new());
 		let mut dispatcher = Dispatcher::new(
 			StubRouter::new(RouteAction::Reject("router must be bypassed".into())),
-			Default::default(),
+			crate::AppHandle::new().context(),
 		);
 		dispatcher.add_handler("selected", selected.clone());
 		dispatcher.add_handler("default", fallback.clone());
@@ -508,7 +509,10 @@ mod tests {
 		let proxy_handler = Arc::new(MockHandler::new());
 		let default_handler = Arc::new(MockHandler::new());
 
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("proxy_out".into())), Default::default());
+		let mut dispatcher = Dispatcher::new(
+			StubRouter::new(RouteAction::Forward("proxy_out".into())),
+			crate::AppHandle::new().context(),
+		);
 		dispatcher.add_handler("proxy_out", proxy_handler.clone());
 		dispatcher.add_handler("default", default_handler.clone());
 
@@ -529,7 +533,10 @@ mod tests {
 	async fn dispatcher_routes_udp_to_correct_handler() {
 		let handler = Arc::new(MockHandler::new());
 
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("relay".into())), Default::default());
+		let mut dispatcher = Dispatcher::new(
+			StubRouter::new(RouteAction::Forward("relay".into())),
+			crate::AppHandle::new().context(),
+		);
 		dispatcher.add_handler("relay", handler.clone());
 
 		let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -556,7 +563,7 @@ mod tests {
 	async fn dispatcher_rejects_connection() {
 		let mut dispatcher = Dispatcher::new(
 			StubRouter::new(RouteAction::Reject("blocked by test".into())),
-			Default::default(),
+			crate::AppHandle::new().context(),
 		);
 		dispatcher.add_handler("default", Arc::new(MockHandler::new()));
 
@@ -573,7 +580,7 @@ mod tests {
 		let default_handler = Arc::new(MockHandler::new());
 		let mut dispatcher = Dispatcher::new(
 			StubRouter::new(RouteAction::Forward("special_out".into())),
-			Default::default(),
+			crate::AppHandle::new().context(),
 		);
 		dispatcher.add_handler("default", default_handler.clone());
 
@@ -595,7 +602,7 @@ mod tests {
 		let default_handler = Arc::new(MockHandler::new());
 		let mut dispatcher = Dispatcher::new(
 			StubRouter::new(RouteAction::Forward("nonexistent_handler".into())),
-			Default::default(),
+			crate::AppHandle::new().context(),
 		);
 		dispatcher.add_handler("default", default_handler.clone());
 
@@ -613,7 +620,10 @@ mod tests {
 	#[tokio::test]
 	async fn dispatcher_no_handler_returns_error() {
 		// No handlers registered at all — should error
-		let dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("missing".into())), Default::default());
+		let dispatcher = Dispatcher::new(
+			StubRouter::new(RouteAction::Forward("missing".into())),
+			crate::AppHandle::new().context(),
+		);
 
 		let (client, _server) = tokio::io::duplex(1024);
 		let result = dispatcher
@@ -650,9 +660,9 @@ mod tests {
 			CancelFull,
 		}
 		for end in [End::HandlerClosed, End::CancelIdle, End::CancelFull] {
-			let ctx = Arc::new(crate::AppContext::default());
+			let ctx = crate::AppHandle::new();
 			let router = StubRouter::new(RouteAction::Forward("relay".into()));
-			let mut dispatcher = Dispatcher::new(router, ctx.clone());
+			let mut dispatcher = Dispatcher::new(router, ctx.context());
 			let (handoff, mut worker) = mpsc::unbounded_channel();
 			dispatcher.add_handler("relay", Arc::new(Handoff(handoff)));
 			if matches!(end, End::CancelFull) {
@@ -689,16 +699,15 @@ mod tests {
 				assert_eq!(stream.rx.capacity(), 0);
 			}
 
-			ctx.tasks.close();
-			assert_eq!(ctx.tasks.len(), 1);
-			assert!(timeout(Duration::from_secs(1), ctx.tasks.wait()).await.is_err());
+			assert_eq!(ctx.task_count(), 1);
+			assert!(timeout(Duration::from_secs(1), ctx.wait()).await.is_err());
 			assert!(!input.is_closed());
 			match end {
 				End::HandlerClosed => stream.rx.close(),
-				End::CancelIdle | End::CancelFull => ctx.token.cancel(),
+				End::CancelIdle | End::CancelFull => ctx.cancel(),
 			}
-			timeout(Duration::from_secs(1), ctx.tasks.wait()).await.unwrap();
-			assert!(ctx.tasks.is_empty());
+			timeout(Duration::from_secs(1), ctx.wait()).await.unwrap();
+			assert!(ctx.task_count() == 0);
 			assert!(input.is_closed());
 			assert!(stream.rx.is_closed());
 		}

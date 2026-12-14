@@ -9,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::{sync::oneshot, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::DropGuard;
 
 use crate::InboundCallback;
 
@@ -41,43 +41,34 @@ enum Startup {
 	Failed,
 }
 
-/// Owns a listener, including transport dependencies started before App::run.
-/// Dropping the owner during construction cancels the dedicated child scope.
-pub struct RunningInbound {
+/// Owned exclusively by the runtime, including during plugin startup.
+pub(crate) struct RunningInbound {
 	tag: String,
-	scope: Option<CancellationToken>,
 	startup: Startup,
 	task: JoinHandle<eyre::Result<()>>,
 }
 
 impl RunningInbound {
 	pub(crate) fn spawn(
-		ctx: &crate::AppContext,
+		ctx: &Arc<crate::AppContext>,
 		inbound: Box<dyn AbstractInbound>,
 		callback: InboundCallback,
-		scope: Option<CancellationToken>,
+		scope: Option<DropGuard>,
 	) -> Self {
 		let tag = inbound.tag().to_owned();
 		let (tx, rx) = oneshot::channel();
-		let task_scope = scope.clone();
-		let task = ctx.tasks.spawn(async move {
+		let context = ctx.clone();
+		let task = ctx.spawn(async move {
 			let listen = inbound.listen(InboundStart {
 				callback,
 				ready: Some(tx),
 			});
 			// Ordinary listeners own their graceful drain. Only early transport
 			// dependencies have a separate, independently cancellable scope.
-			if let Some(token) = task_scope {
-				let _guard = token.clone().drop_guard();
+			if let Some(_guard) = scope {
 				tokio::select! {
-					_ = token.cancelled() => Ok(()),
-					result = listen => {
-						// Standalone transport owners may never transfer the handle to an App.
-						if let Err(error) = &result {
-							tracing::warn!(tag = inbound.tag(), %error, "managed inbound stopped");
-						}
-						result
-					},
+					_ = context.cancelled() => Ok(()),
+					result = listen => result,
 				}
 			} else {
 				listen.await
@@ -85,7 +76,6 @@ impl RunningInbound {
 		});
 		Self {
 			tag,
-			scope,
 			startup: Startup::Waiting(rx),
 			task,
 		}
@@ -161,9 +151,6 @@ impl RunningInbound {
 
 impl Drop for RunningInbound {
 	fn drop(&mut self) {
-		if let Some(token) = &self.scope {
-			token.cancel();
-		}
 		self.task.abort();
 	}
 }

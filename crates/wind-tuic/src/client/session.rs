@@ -269,7 +269,7 @@ async fn poll_session<C: QuicConnection>(
 				// datagram path above.
 				let udp_session = udp_session.clone();
 				let read_cancel = session_cancel.clone();
-				ctx.tasks.spawn(
+				ctx.spawn(
 					async move {
 						let mut data = Vec::new();
 						let mut limited = (&mut recv).take(MAX_PACKET_FRAME as u64);

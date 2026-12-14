@@ -357,7 +357,7 @@ impl TuicOutbound {
 		let connection = connect_and_auth(&endpoint, peer_addr, &server_name, &opts.auth, &resumption).await?;
 
 		Ok(Self {
-			token: ctx.token.child_token(),
+			token: ctx.child_token(),
 			ctx,
 			endpoint,
 			peer_addr,
@@ -453,7 +453,7 @@ impl TuicOutbound {
 				}
 			}
 		};
-		self.ctx.tasks.spawn(supervisor.in_current_span());
+		self.ctx.spawn(supervisor.in_current_span());
 
 		Ok(())
 	}
@@ -868,7 +868,6 @@ mod tests {
 
 	use bytes::BufMut as _;
 	use moka::future::Cache;
-	use wind_core::AppContext;
 
 	use super::{QuinnConnection, ReconnectConfig, TuicOutbound, TuicOutboundOpts, peer_family_differs, validate_reconnect};
 	use crate::{
@@ -995,7 +994,7 @@ mod tests {
 
 		let err = match tokio::time::timeout(
 			Duration::from_secs(5),
-			TuicOutbound::new(Arc::new(AppContext::default()), opts),
+			TuicOutbound::new(wind_core::AppHandle::new().context(), opts),
 		)
 		.await
 		{

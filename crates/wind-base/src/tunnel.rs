@@ -573,7 +573,7 @@ mod tests {
 
 	/// Build a dispatcher wired to the given test handler.
 	fn standalone(handler: TestHandler) -> InboundStart {
-		let mut d = Dispatcher::new(ForwardRouter, Default::default());
+		let mut d = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 		d.add_handler("default", Arc::new(handler));
 		InboundStart::standalone(d.into_callback())
 	}

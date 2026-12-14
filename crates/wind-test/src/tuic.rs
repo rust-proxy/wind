@@ -15,7 +15,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tracing::{Instrument as _, warn};
 #[cfg(test)]
-use wind_core::AppContext;
+use wind_core::AppHandle;
 #[cfg(test)]
 use wind_core::{Dispatcher, FlowContext, InboundCallback, RouteDecision, RouteRequest, Router};
 use wind_core::{
@@ -226,12 +226,12 @@ mod tests {
 	struct TuicTestSetup {
 		server_addr: SocketAddr,
 		uuid: Uuid,
-		ctx: Arc<AppContext>,
+		ctx: AppHandle,
 	}
 
 	impl Drop for TuicTestSetup {
 		fn drop(&mut self) {
-			self.ctx.token.cancel();
+			self.ctx.cancel();
 		}
 	}
 
@@ -249,8 +249,7 @@ mod tests {
 	/// loop to prove it exits on cancellation — something
 	/// [`setup_tuic_server`] can't expose because [`TuicTestSetup`] owns a
 	/// `Drop` guard and can't surrender a field by move.
-	async fn spawn_tuic_server() -> eyre::Result<(Arc<AppContext>, SocketAddr, Uuid, tokio::task::JoinHandle<eyre::Result<()>>)>
-	{
+	async fn spawn_tuic_server() -> eyre::Result<(AppHandle, SocketAddr, Uuid, tokio::task::JoinHandle<eyre::Result<()>>)> {
 		spawn_tuic_server_with(false).await
 	}
 
@@ -262,7 +261,7 @@ mod tests {
 	/// throwaway socket reserved and then released.
 	async fn spawn_tuic_server_with(
 		zero_rtt: bool,
-	) -> eyre::Result<(Arc<AppContext>, SocketAddr, Uuid, tokio::task::JoinHandle<eyre::Result<()>>)> {
+	) -> eyre::Result<(AppHandle, SocketAddr, Uuid, tokio::task::JoinHandle<eyre::Result<()>>)> {
 		let uuid = Uuid::new_v4();
 		let (ctx, bound, handle) = spawn_server_on(ephemeral_loopback_addr(), uuid, zero_rtt).await;
 		Ok((ctx, bound, uuid, handle))
@@ -271,7 +270,7 @@ mod tests {
 	/// Connect a TUIC client to `addr`/`uuid` and start its heartbeat poll.
 	/// Used by the graceful-shutdown tests, which need a client whose lifetime
 	/// is independent of the [`TuicTestSetup`] `Drop` guard.
-	async fn connect_client(addr: SocketAddr, uuid: Uuid) -> eyre::Result<Arc<TuicOutbound>> {
+	async fn connect_client(addr: SocketAddr, uuid: Uuid) -> eyre::Result<(AppHandle, Arc<TuicOutbound>)> {
 		connect_client_with(addr, uuid, ReconnectConfig::default(), None, false).await
 	}
 
@@ -285,8 +284,8 @@ mod tests {
 		reconnect: ReconnectConfig,
 		peer_resolver: Option<PeerResolver>,
 		zero_rtt_handshake: bool,
-	) -> eyre::Result<Arc<TuicOutbound>> {
-		let ctx = Arc::new(AppContext::default());
+	) -> eyre::Result<(AppHandle, Arc<TuicOutbound>)> {
+		let host = AppHandle::new();
 		let opts = TuicOutboundOpts {
 			peer_addr: addr,
 			peer_resolver,
@@ -311,7 +310,7 @@ mod tests {
 			socket_wrapper: None,
 			crypto_wrapper: None,
 		};
-		let client = Arc::new(TuicOutbound::new(ctx, opts).await?);
+		let client = Arc::new(TuicOutbound::new(host.context(), opts).await?);
 		let poll_client = client.clone();
 		tokio::spawn(
 			async move {
@@ -320,11 +319,11 @@ mod tests {
 			.in_current_span(),
 		);
 		tokio::time::sleep(Duration::from_millis(150)).await;
-		Ok(client)
+		Ok((host, client))
 	}
 
 	async fn connect_tuic_client(setup: &TuicTestSetup) -> eyre::Result<Arc<TuicOutbound>> {
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new().context();
 		let opts = TuicOutboundOpts {
 			peer_addr: setup.server_addr,
 			peer_resolver: None,
@@ -369,7 +368,7 @@ mod tests {
 		use std::sync::atomic::{AtomicBool, Ordering};
 
 		let setup = setup_tuic_server().await.expect("start TUIC server");
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new().context();
 
 		let called = Arc::new(AtomicBool::new(false));
 		let factory_called = called.clone();
@@ -425,7 +424,7 @@ mod tests {
 		use std::sync::atomic::{AtomicUsize, Ordering};
 
 		let setup = setup_tuic_server().await.expect("start TUIC server");
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new().context();
 
 		let sockets = Arc::new(AtomicUsize::new(0));
 		let socket_count = sockets.clone();
@@ -608,7 +607,7 @@ mod tests {
 	#[tokio::test]
 	async fn test_tuic_auth_wrong_password() {
 		let setup = setup_tuic_server().await.expect("Failed to start TUIC server");
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new().context();
 		let opts = TuicOutboundOpts {
 			peer_addr: setup.server_addr,
 			peer_resolver: None,
@@ -648,7 +647,7 @@ mod tests {
 	#[tokio::test]
 	async fn test_tuic_auth_unknown_user() {
 		let setup = setup_tuic_server().await.expect("Failed to start TUIC server");
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new().context();
 		let opts = TuicOutboundOpts {
 			peer_addr: setup.server_addr,
 			peer_resolver: None,
@@ -925,7 +924,7 @@ mod tests {
 
 		// (2) TUIC server + a client configured for QUIC relay mode.
 		let setup = setup_tuic_server().await.expect("setup tuic server");
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new().context();
 		let opts = TuicOutboundOpts {
 			peer_addr: setup.server_addr,
 			peer_resolver: None,
@@ -1004,7 +1003,7 @@ mod tests {
 	async fn test_graceful_shutdown_idle_listen_loop_exits() {
 		let (ctx, _addr, _uuid, listen) = spawn_tuic_server().await.expect("Failed to start TUIC server");
 
-		ctx.token.cancel();
+		ctx.cancel();
 
 		let joined = tokio::time::timeout(Duration::from_secs(5), listen)
 			.await
@@ -1014,28 +1013,28 @@ mod tests {
 	}
 
 	/// Graceful shutdown — active connection. With a live client connected, the
-	/// server's per-connection handler is spawned into `ctx.tasks`. After
-	/// cancellation, the whole cancellation chain (listen loop →
+	/// server's per-connection handler is spawned into the server task group.
+	/// After cancellation, the whole cancellation chain (listen loop →
 	/// `serve_connection` → acceptor tasks) must wind down so the tracked
 	/// tasks drain and the accept loop returns — all within a bounded time.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn test_graceful_shutdown_drains_active_connection() {
 		let (ctx, addr, uuid, listen) = spawn_tuic_server().await.expect("Failed to start TUIC server");
 
-		// Establish a connection so the server spawns a handler into ctx.tasks.
+		// Establish a connection so the server spawns a handler into the server
+		// task group.
 		let _client = connect_client(addr, uuid).await.expect("Failed to connect TUIC client");
 		// Give the server's accept loop a moment to register the connection
 		// handler in the tracker.
 		tokio::time::sleep(Duration::from_millis(200)).await;
 
 		// Trigger graceful shutdown.
-		ctx.token.cancel();
+		ctx.cancel();
 
-		// The connection handler(s) tracked in ctx.tasks must finish promptly —
-		// before the cancellation-chain fix, the acceptor tasks would keep
-		// `serve_connection` alive and this would hang.
-		ctx.tasks.close();
-		tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait())
+		// The connection handler(s) tracked in the server task group must
+		// finish promptly — before the cancellation-chain fix, the acceptor
+		// tasks would keep `serve_connection` alive and this would hang.
+		tokio::time::timeout(Duration::from_secs(5), ctx.wait())
 			.await
 			.expect("tracked connection tasks did not drain within 5s of cancellation");
 
@@ -1074,7 +1073,7 @@ mod tests {
 			"the listener must stay on the interface the caller asked for"
 		);
 
-		ctx.token.cancel();
+		ctx.cancel();
 	}
 
 	/// A local loopback address whose port the OS assigns, so nothing has to
@@ -1119,11 +1118,11 @@ mod tests {
 		addr: SocketAddr,
 		uuid: Uuid,
 		zero_rtt: bool,
-	) -> (Arc<AppContext>, SocketAddr, tokio::task::JoinHandle<eyre::Result<()>>) {
+	) -> (AppHandle, SocketAddr, tokio::task::JoinHandle<eyre::Result<()>>) {
 		let (cert, key) = generate_tuic_test_cert();
 
 		let (bound_tx, mut bound_rx) = watch::channel(None);
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new();
 		let opts = TuicInboundOpts {
 			listen_addr: addr,
 			tls: wind_tuic::quinn::inbound::TlsProvider::Files {
@@ -1138,8 +1137,8 @@ mod tests {
 			bound_addr: Some(bound_tx),
 			..Default::default()
 		};
-		let server = TuicInbound::new(ctx.clone(), opts);
-		let callback = direct_callback(ctx.clone());
+		let server = TuicInbound::new(ctx.context(), opts);
+		let callback = direct_callback(ctx.context());
 		let handle = tokio::spawn(async move { server.listen(InboundStart::standalone(callback)).await }.in_current_span());
 
 		let bound = wait_for_reported_addr(&mut bound_rx, Duration::from_secs(5))
@@ -1157,7 +1156,7 @@ mod tests {
 	async fn spawn_server_on_with_retry(
 		addr: SocketAddr,
 		uuid: Uuid,
-	) -> (Arc<AppContext>, SocketAddr, tokio::task::JoinHandle<eyre::Result<()>>) {
+	) -> (AppHandle, SocketAddr, tokio::task::JoinHandle<eyre::Result<()>>) {
 		let mut last = None;
 		for _ in 0..50 {
 			let (ctx, bound, handle) = spawn_server_on(addr, uuid, false).await;
@@ -1215,14 +1214,14 @@ mod tests {
 
 		// Server #1 + client; confirm the proxy works.
 		let (ctx1, server_addr, handle1) = spawn_server_on(ephemeral_loopback_addr(), uuid, false).await;
-		let client = connect_client(server_addr, uuid).await.expect("connect client");
+		let (_client_host, client) = connect_client(server_addr, uuid).await.expect("connect client");
 		let got = proxy_echo_once(&client, echo_port, b"before")
 			.await
 			.expect("initial proxied echo must succeed");
 		assert_eq!(got, b"before");
 
 		// Drop server #1 and wait for the listen loop to release the UDP port.
-		ctx1.token.cancel();
+		ctx1.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), handle1).await;
 		tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -1243,7 +1242,7 @@ mod tests {
 		}
 		assert!(reconnected, "client did not reconnect and proxy after server restart");
 
-		ctx2.token.cancel();
+		ctx2.cancel();
 	}
 
 	/// A forced reconnect with a cached ticket must resume, authenticate
@@ -1267,7 +1266,7 @@ mod tests {
 
 		// Server advertises 0-RTT early data; client attempts it on reconnect.
 		let (ctx, server_addr, uuid, _listen) = spawn_tuic_server_with(true).await.expect("start 0-RTT TUIC server");
-		let client = connect_client_with(server_addr, uuid, ReconnectConfig::default(), None, true)
+		let (_client_host, client) = connect_client_with(server_addr, uuid, ReconnectConfig::default(), None, true)
 			.await
 			.expect("connect 0-RTT client");
 
@@ -1302,7 +1301,7 @@ mod tests {
 			"reconnect did not take the into_0rtt() path; zero_rtt_handshake is not wired into the outbound"
 		);
 
-		ctx.token.cancel();
+		ctx.cancel();
 	}
 
 	/// The supervisor must re-resolve the peer before reconnecting: the client
@@ -1335,7 +1334,7 @@ mod tests {
 		// The resolver only returns the failover target; the initial connection
 		// still goes to `peer_addr` (server A).
 		let resolver: PeerResolver = Arc::new(move || Box::pin(async move { Ok(addr_b) }));
-		let client = connect_client_with(addr_a, uuid, ReconnectConfig::default(), Some(resolver), false)
+		let (_client_host, client) = connect_client_with(addr_a, uuid, ReconnectConfig::default(), Some(resolver), false)
 			.await
 			.expect("connect client");
 
@@ -1346,7 +1345,7 @@ mod tests {
 
 		// Kill A. The supervisor notices the drop, re-resolves to B, and
 		// reconnects there.
-		ctx_a.token.cancel();
+		ctx_a.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), handle_a).await;
 		tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -1362,7 +1361,7 @@ mod tests {
 		}
 		assert!(reconnected, "client did not re-resolve and reconnect to the failover server");
 
-		ctx_b.token.cancel();
+		ctx_b.cancel();
 	}
 
 	/// Shutting the client down while its supervisor is stuck in the reconnect
@@ -1373,19 +1372,18 @@ mod tests {
 		let uuid = Uuid::new_v4();
 
 		let (ctx1, server_addr, handle1) = spawn_server_on(ephemeral_loopback_addr(), uuid, false).await;
-		let client = connect_client(server_addr, uuid).await.expect("connect client");
+		let (client_host, _client) = connect_client(server_addr, uuid).await.expect("connect client");
 
 		// Kill the server so the supervisor enters its reconnect backoff loop.
-		ctx1.token.cancel();
+		ctx1.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), handle1).await;
 		// Let the supervisor notice the drop and start retrying.
 		tokio::time::sleep(Duration::from_millis(500)).await;
 
-		// Now shut the client down. The supervisor (sharing `client.ctx`) must
+		// Now shut the client down. The supervisor (sharing `client_host`) must
 		// stop reconnecting and its tracked tasks must drain.
-		client.ctx.token.cancel();
-		client.ctx.tasks.close();
-		tokio::time::timeout(Duration::from_secs(5), client.ctx.tasks.wait())
+		client_host.cancel();
+		tokio::time::timeout(Duration::from_secs(5), client_host.wait())
 			.await
 			.expect("client tasks did not drain within 5s while reconnecting");
 	}
@@ -1411,7 +1409,7 @@ mod tests {
 		let uuid = Uuid::new_v4();
 
 		let (ctx1, server_addr, handle1) = spawn_server_on(ephemeral_loopback_addr(), uuid, false).await;
-		let client = connect_client_with(
+		let (_client_host, client) = connect_client_with(
 			server_addr,
 			uuid,
 			ReconnectConfig {
@@ -1431,7 +1429,7 @@ mod tests {
 		assert_eq!(got, b"before");
 
 		// Drop server #1, restart on the same address.
-		ctx1.token.cancel();
+		ctx1.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), handle1).await;
 		tokio::time::sleep(Duration::from_millis(300)).await;
 		let (ctx2, _bound2, _handle2) = spawn_server_on_with_retry(server_addr, uuid).await;
@@ -1448,7 +1446,7 @@ mod tests {
 		}
 		assert!(!recovered, "client reconnected despite reconnect being disabled");
 
-		ctx2.token.cancel();
+		ctx2.cancel();
 	}
 
 	/// End-to-end hooks test (quinn backend): a custom-configured TUIC server
@@ -1514,7 +1512,7 @@ mod tests {
 		let uuid = Uuid::new_v4();
 		let (bound_tx, mut bound_rx) = watch::channel(None);
 
-		let ctx = Arc::new(AppContext::default());
+		let ctx = AppHandle::new();
 		let hooks = InboundHooks {
 			stats: Some(stats.clone()),
 			connection: Some(limiter.clone()),
@@ -1535,8 +1533,8 @@ mod tests {
 			bound_addr: Some(bound_tx),
 			..Default::default()
 		};
-		let server = TuicInbound::new(ctx.clone(), opts);
-		let callback = direct_callback(ctx.clone());
+		let server = TuicInbound::new(ctx.context(), opts);
+		let callback = direct_callback(ctx.context());
 		let listen = tokio::spawn(async move { server.listen(InboundStart::standalone(callback)).await }.in_current_span());
 		let server_addr = wait_for_reported_addr(&mut bound_rx, Duration::from_secs(5))
 			.await
@@ -1544,7 +1542,7 @@ mod tests {
 		tokio::time::sleep(Duration::from_millis(300)).await;
 
 		let connect = |reconnect: ReconnectConfig| async move {
-			let cctx = Arc::new(AppContext::default());
+			let cctx = AppHandle::new().context();
 			let opts = TuicOutboundOpts {
 				peer_addr: server_addr,
 				peer_resolver: None,
@@ -1631,7 +1629,7 @@ mod tests {
 			"a second connection for the same user must be rejected by the limit hook"
 		);
 
-		ctx.token.cancel();
+		ctx.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), listen).await;
 	}
 }

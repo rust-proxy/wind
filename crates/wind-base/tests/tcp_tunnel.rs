@@ -85,7 +85,7 @@ async fn prebound_forward_relays_bytes_preserves_context_and_drains_active_conne
 		assert!(std::net::TcpListener::bind(listen).is_err());
 		let (context_tx, mut context_rx) = mpsc::unbounded_channel();
 		let active = Arc::new(AtomicUsize::new(0));
-		let mut dispatcher = Dispatcher::new(InspectRouter(context_tx), Default::default());
+		let mut dispatcher = Dispatcher::new(InspectRouter(context_tx), wind_core::AppHandle::new().context());
 		dispatcher.add_handler("default", Arc::new(LoopbackOutbound(active.clone())));
 		let inbound_task = AbortOnDropHandle::new(tokio::spawn(async move {
 			inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await

@@ -125,7 +125,7 @@ async fn spawn_limited(
 		.with_mode(mode)
 		.with_admission(admission)
 		.with_handshake_timeout(timeout);
-	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
+	let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 	dispatcher.add_handler("default", outbound);
 	tokio::spawn(async move {
 		let _ = inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await;

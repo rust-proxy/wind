@@ -168,7 +168,7 @@ impl TuicheOutbound {
 		// re-dial in a hot loop instead of waiting between attempts.
 		validate_reconnect(&opts.reconnect)?;
 
-		let token = ctx.token.child_token();
+		let token = ctx.child_token();
 		let session: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
 		let connection = establish(&opts, None, socket_factory.as_ref(), prefer_post_quantum).await?;
 
@@ -277,7 +277,7 @@ impl TuicheOutbound {
 				}
 			}
 		};
-		self.ctx.tasks.spawn(supervisor.in_current_span());
+		self.ctx.spawn(supervisor.in_current_span());
 
 		Ok(())
 	}
@@ -353,7 +353,7 @@ fn spawn_ticket_capture(
 	session: Arc<Mutex<Option<Vec<u8>>>>,
 	shutdown: CancellationToken,
 ) {
-	ctx.tasks.spawn(
+	ctx.spawn(
 		async move {
 			for _ in 0..SESSION_TICKET_POLLS {
 				if let Some(ticket) = conn.session().await {
@@ -588,7 +588,7 @@ impl TuicheOutboundBuilder {
 			connection: self.connection,
 		};
 
-		TuicheOutbound::new(self.context.unwrap_or_default(), opts).await
+		TuicheOutbound::new(self.context.unwrap_or_else(|| wind_core::AppHandle::new().context()), opts).await
 	}
 }
 
@@ -684,7 +684,7 @@ mod tests {
 
 		let err = match tokio::time::timeout(
 			Duration::from_secs(5),
-			TuicheOutbound::new(Arc::new(AppContext::default()), opts),
+			TuicheOutbound::new(wind_core::AppHandle::new().context(), opts),
 		)
 		.await
 		{
@@ -858,7 +858,7 @@ mod tests {
 				.connection_opts(server_opts);
 			let inbound = configure(builder).build().await?;
 
-			let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
+			let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 			dispatcher.add_handler("default", Arc::new(EchoOutbound) as Arc<dyn Outbound>);
 			tokio::spawn(async move {
 				let _ = inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await;
@@ -1042,7 +1042,7 @@ mod tests {
 								cert_path.to_string_lossy().into_owned(),
 								key_path.to_string_lossy().into_owned(),
 								store,
-								ctx.token.clone(),
+								ctx.child_token(),
 								None,
 								hooks,
 								None,
@@ -1052,7 +1052,7 @@ mod tests {
 						})
 					}
 				};
-				let ctx = app.context().clone();
+				let ctx = app.handle();
 				let run = tokio::spawn(app.run());
 				tokio::time::timeout(Duration::from_secs(15), async {
 					let addr = rx.wait_for(Option::is_some).await?.unwrap();
@@ -1070,13 +1070,13 @@ mod tests {
 						assert_eq!(&buf, b"echo");
 					}
 					assert!(sink.0.lock().unwrap().is_empty());
-					ctx.token.cancel();
+					ctx.cancel();
 					run.await??;
 					client.close();
 					Ok::<_, eyre::Report>(())
 				})
 				.await??;
-				assert!(ctx.tasks.is_empty() && stats.snapshot().is_empty(), "{backend}");
+				assert!(ctx.task_count() == 0 && stats.snapshot().is_empty(), "{backend}");
 				let rows = sink.0.lock().unwrap();
 				assert_eq!(rows.len(), 1, "{backend}");
 				assert_eq!(rows[0].user_id, UserId::from("account"), "{backend}");

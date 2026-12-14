@@ -115,11 +115,11 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 					hooks,
 					bound_addr: Some(bound),
 				},
-				ctx.token.clone(),
+				ctx.child_token(),
 			)
 			.with_socket_options(Some(false), 65535)
 		});
-	let ctx = app.context().clone();
+	let ctx = app.handle();
 	let run = tokio::spawn(app.run());
 	addr.changed().await?;
 	assert_eq!(reports.recv().await.unwrap()[0].user_id, UserId::from("initial"));
@@ -138,7 +138,7 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 	let mut packet = worker.rx.recv().await.unwrap();
 	assert_eq!(packet.target, target);
 	assert_eq!(packet.payload, &b"first"[..]);
-	assert_eq!(ctx.tasks.len(), 2, "listener and UDP replay must share the app tracker");
+	assert_eq!(ctx.task_count(), 2, "listener and UDP replay must share the app tracker");
 	packet.payload = "response".into();
 	worker.tx.send(packet).await?;
 	let mut reply = [0; 64];
@@ -149,11 +149,11 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 		control.shutdown().await?;
 		worker.tx.closed().await;
 		assert!(worker.rx.recv().await.is_none());
-		assert!(!ctx.token.is_cancelled());
+		assert!(!ctx.is_cancelled());
 	}
-	ctx.token.cancel();
+	ctx.cancel();
 	run.await??;
-	assert!(ctx.tasks.is_empty());
+	assert!(ctx.task_count() == 0);
 	assert!(worker.tx.is_closed(), "download counter survived app shutdown");
 	assert!(worker.rx.is_closed(), "upload replay survived app shutdown");
 	let batch = reports.recv().await.unwrap();

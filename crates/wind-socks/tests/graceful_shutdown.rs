@@ -61,7 +61,7 @@ async fn spawn_inbound(cancel: CancellationToken) -> (SocketAddr, tokio::task::J
 		hooks: Default::default(),
 		bound_addr: None,
 	};
-	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
+	let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 	dispatcher.add_handler("default", Arc::new(ParkOutbound));
 	let inbound = SocksInbound::new(opts, cancel);
 	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });

@@ -1505,7 +1505,7 @@ pub(super) mod tests {
 				"127.0.0.1:12345".parse().unwrap(),
 				Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),
 				Duration::from_secs(5),
-				Dispatcher::new(TestRouter, Default::default()).into_callback(),
+				Dispatcher::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
 				cancel.clone(),
 				None,
 				InboundHooks {
@@ -1544,7 +1544,7 @@ pub(super) mod tests {
 	}
 
 	fn callback(handler: impl Outbound) -> InboundCallback {
-		let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
+		let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
 		dispatcher.add_handler("test", Arc::new(handler));
 		dispatcher.into_callback()
 	}
@@ -2107,7 +2107,7 @@ pub(super) mod tests {
 	/// the auth state before sharing it.
 	fn unauthenticated_test_ctx(conn: DummyConn, auth: Arc<dyn TuicAuthenticator>) -> InboundCtx<DummyConn> {
 		InboundCtx {
-			callback: Dispatcher::new(TestRouter, Default::default()).into_callback(),
+			callback: Dispatcher::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
 			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc::default(),
 			conn,

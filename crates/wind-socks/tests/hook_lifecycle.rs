@@ -141,7 +141,7 @@ async fn spawn_inbound(
 		bound_addr: None,
 	};
 	let cancel = CancellationToken::new();
-	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
+	let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 	dispatcher.add_handler("default", Arc::new(ParkOutbound));
 	let inbound = SocksInbound::new(opts, cancel.clone());
 	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
@@ -250,7 +250,7 @@ async fn rejected_connection_reports_only_the_connect_hook() {
 		bound_addr: None,
 	};
 	let cancel = CancellationToken::new();
-	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
+	let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 	dispatcher.add_handler("default", Arc::new(ParkOutbound));
 	let inbound = SocksInbound::new(opts, cancel.clone());
 	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });

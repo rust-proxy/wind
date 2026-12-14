@@ -50,7 +50,7 @@ where
 {
 	let (tx, rx) = mpsc::channel(SPSC_BUFFER_SIZE);
 
-	ctx.tasks.spawn(
+	ctx.spawn(
 		async move {
 			loop {
 				tokio::select! {

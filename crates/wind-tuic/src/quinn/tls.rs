@@ -242,7 +242,7 @@ mod tests {
 			.expect("current-thread runtime");
 		// Neither rejected options nor caller-provided TLS need a process
 		// default.
-		let ctx = Arc::new(wind_core::AppContext::default());
+		let ctx = wind_core::AppHandle::new().context();
 		let mut opts = opts_with(vec!["h3".into()]);
 		opts.stream_receive_window = Some(u64::MAX);
 		let result = rt.block_on(TuicOutbound::new(ctx.clone(), opts));

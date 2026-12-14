@@ -65,7 +65,8 @@ async fn domain_rule_selects_outbound_and_only_explicit_override_changes_target(
 			.build()
 			.unwrap();
 		let p: TlsSnifferConfig = serde_json::from_value(json!({"enabled":true,"override_destination":override_dest})).unwrap();
-		let mut dispatcher = Dispatcher::new(LoggingRouter(acl), Default::default()).with_tls_sniffer(p.build().unwrap());
+		let mut dispatcher =
+			Dispatcher::new(LoggingRouter(acl), wind_core::AppHandle::new().context()).with_tls_sniffer(p.build().unwrap());
 		let wire = support::client_hello("sni.example");
 		let target = if override_dest {
 			TargetAddr::Domain("sni.example".into(), 443)

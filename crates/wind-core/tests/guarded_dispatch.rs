@@ -18,7 +18,7 @@ use tokio::{
 };
 use wind_acl::{AclEngine, GuardConfig};
 use wind_core::{
-	AppContext, ConnectRequest, ConnectTarget, Dispatcher, FlowContext, InboundCallback, Outbound, RouteAction, RouteDecision,
+	AppHandle, ConnectRequest, ConnectTarget, Dispatcher, FlowContext, InboundCallback, Outbound, RouteAction, RouteDecision,
 	RouteRequest, RoutedFlow, Router,
 	hooks::{Protocol, UserId},
 	resolve::{Resolver, resolve_target_with_preference},
@@ -192,7 +192,10 @@ async fn guarded_tcp_pins_checked_ip_and_matches_original_domain() {
 	for public in ["203.0.113.1", "2001:db8::1"] {
 		let resolver = Arc::new(ChangingResolver::new(public));
 		let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
-		let mut dispatcher = Dispatcher::new(LoggingRouter(engine(resolver.clone(), true)), Default::default());
+		let mut dispatcher = Dispatcher::new(
+			LoggingRouter(engine(resolver.clone(), true)),
+			wind_core::AppHandle::new().context(),
+		);
 		dispatcher.add_handler("guarded", handler.clone());
 		let (stream, _peer) = tokio::io::duplex(64);
 		dispatcher
@@ -234,8 +237,11 @@ async fn sniffed_tcp_preserves_request_and_pins_only_the_routed_destination() ->
 			override_destination,
 			..Default::default()
 		};
-		let mut dispatcher = Dispatcher::new(LoggingRouter(engine(resolver.clone(), true)), Default::default())
-			.with_tls_sniffer(sniffer.build()?);
+		let mut dispatcher = Dispatcher::new(
+			LoggingRouter(engine(resolver.clone(), true)),
+			wind_core::AppHandle::new().context(),
+		)
+		.with_tls_sniffer(sniffer.build()?);
 		dispatcher.add_handler("guarded", handler.clone());
 
 		let original = TargetAddr::Domain("other.example".into(), 443);
@@ -285,7 +291,7 @@ async fn sniffed_tcp_preserves_request_and_pins_only_the_routed_destination() ->
 async fn disabled_guards_preserve_domain_and_outbound_resolution() {
 	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
 	let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
-	let mut dispatcher = Dispatcher::new(engine(resolver.clone(), false), Default::default());
+	let mut dispatcher = Dispatcher::new(engine(resolver.clone(), false), wind_core::AppHandle::new().context());
 	dispatcher.add_handler("guarded", handler.clone());
 	let domain = TargetAddr::Domain("rebind.example".into(), 443);
 	let (stream, _peer) = tokio::io::duplex(64);
@@ -310,7 +316,7 @@ async fn disabled_guards_preserve_domain_and_outbound_resolution() {
 async fn disabled_guards_preserve_udp_domains_for_every_packet() {
 	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
 	let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
-	let mut dispatcher = Dispatcher::new(engine(resolver.clone(), false), Default::default());
+	let mut dispatcher = Dispatcher::new(engine(resolver.clone(), false), wind_core::AppHandle::new().context());
 	dispatcher.add_handler("guarded", handler.clone());
 	let first = TargetAddr::Domain("rebind.example".into(), 53);
 	let later = TargetAddr::Domain("other.example".into(), 5353);
@@ -357,7 +363,7 @@ async fn guarded_dispatch_rejects_resolved_local_and_private_targets_before_outb
 	] {
 		let resolver = Arc::new(ChangingResolver::new(ip));
 		let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
-		let mut dispatcher = Dispatcher::new(engine(resolver, true), Default::default());
+		let mut dispatcher = Dispatcher::new(engine(resolver, true), wind_core::AppHandle::new().context());
 		dispatcher.add_handler("guarded", handler.clone());
 		let callback = dispatcher.into_callback();
 		let domain = TargetAddr::Domain("rebind.example".into(), 53);
@@ -429,7 +435,7 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 		.resolver(resolver.clone())
 		.build()
 		.unwrap();
-	let mut dispatcher = Dispatcher::new(LoggingRouter(acl), Default::default());
+	let mut dispatcher = Dispatcher::new(LoggingRouter(acl), wind_core::AppHandle::new().context());
 	dispatcher.add_handler("guarded", handler.clone());
 	dispatcher.add_handler("other", other.clone());
 	let domain = TargetAddr::Domain("rebind.example".into(), 53);
@@ -496,7 +502,10 @@ impl Router for PacketRouter {
 #[tokio::test]
 async fn udp_close_before_first_packet_never_routes_the_placeholder() -> eyre::Result<()> {
 	let calls = Arc::new(Mutex::new(Vec::new()));
-	let dispatcher = Dispatcher::new(LoggingRouter(PacketRouter(calls.clone())), Default::default());
+	let dispatcher = Dispatcher::new(
+		LoggingRouter(PacketRouter(calls.clone())),
+		wind_core::AppHandle::new().context(),
+	);
 	let (tx, _replies) = mpsc::channel(1);
 	let (input, rx) = mpsc::channel(1);
 	drop(input);
@@ -511,7 +520,10 @@ async fn udp_close_before_first_packet_never_routes_the_placeholder() -> eyre::R
 #[tokio::test]
 async fn only_routed_udp_uses_fallback_and_custom_packet_checks() -> eyre::Result<()> {
 	let calls = Arc::new(Mutex::new(Vec::new()));
-	let mut dispatcher = Dispatcher::new(LoggingRouter(PacketRouter(calls.clone())), Default::default());
+	let mut dispatcher = Dispatcher::new(
+		LoggingRouter(PacketRouter(calls.clone())),
+		wind_core::AppHandle::new().context(),
+	);
 	let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
 	let fallback = Arc::new(ResolvingOutbound::new(resolver.clone()));
 	let fixed = Arc::new(ResolvingOutbound::new(resolver));
@@ -581,13 +593,13 @@ impl Outbound for CloseAfterLookupStarted {
 
 #[tokio::test]
 async fn udp_target_lookup_is_cancelled_when_outbound_closes() {
-	let context = Arc::new(AppContext::default());
+	let context = AppHandle::new();
 	let started = Arc::new(Notify::new());
 	let mut dispatcher = Dispatcher::new(
 		PendingTargetRouter {
 			started: started.clone(),
 		},
-		context.clone(),
+		context.context(),
 	);
 	dispatcher.add_handler("default", Arc::new(CloseAfterLookupStarted { started }));
 	let (tx, _rx) = mpsc::channel(1);
@@ -611,12 +623,9 @@ async fn udp_target_lookup_is_cancelled_when_outbound_closes() {
 	.await
 	.unwrap()
 	.unwrap();
-	context.tasks.close();
-	tokio::time::timeout(Duration::from_secs(5), context.tasks.wait())
-		.await
-		.unwrap();
+	tokio::time::timeout(Duration::from_secs(5), context.wait()).await.unwrap();
 	assert!(
-		context.tasks.is_empty(),
+		context.task_count() == 0,
 		"a pending target lookup must not hold up task drain after outbound exit"
 	);
 	drop(input);
@@ -624,13 +633,13 @@ async fn udp_target_lookup_is_cancelled_when_outbound_closes() {
 
 #[tokio::test]
 async fn udp_target_lookup_is_cancelled_on_application_shutdown() {
-	let context = Arc::new(AppContext::default());
+	let context = AppHandle::new();
 	let started = Arc::new(Notify::new());
 	let mut dispatcher = Dispatcher::new(
 		PendingTargetRouter {
 			started: started.clone(),
 		},
-		context.clone(),
+		context.context(),
 	);
 	let handler = Arc::new(ResolvingOutbound::new(Arc::new(ChangingResolver::new("203.0.113.1"))));
 	dispatcher.add_handler("default", handler);
@@ -655,11 +664,8 @@ async fn udp_target_lookup_is_cancelled_on_application_shutdown() {
 	tokio::time::timeout(Duration::from_secs(5), started.notified())
 		.await
 		.unwrap();
-	context.token.cancel();
-	context.tasks.close();
-	tokio::time::timeout(Duration::from_secs(5), context.tasks.wait())
-		.await
-		.unwrap();
+	context.cancel();
+	tokio::time::timeout(Duration::from_secs(5), context.wait()).await.unwrap();
 	tokio::time::timeout(Duration::from_secs(5), dispatch)
 		.await
 		.unwrap()

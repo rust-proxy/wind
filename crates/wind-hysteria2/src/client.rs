@@ -229,8 +229,8 @@ impl Hysteria2Outbound {
 		let udp = (supports_udp && conn.max_datagram_size().is_some()).then(|| Arc::new(Sessions::default()));
 		let routes = udp.clone();
 		let transport = conn.clone();
-		let token = self.ctx.token.clone();
-		self.ctx.tasks.spawn(async move {
+		let token = self.ctx.child_token();
+		self.ctx.spawn(async move {
 			// Dropping the last request sender closes the HTTP/3 connection.
 			let _sender = sender;
 			let datagrams = async {
@@ -277,7 +277,7 @@ impl Outbound for Hysteria2Outbound {
 			copy_bidirectional(&mut local, &mut remote).await?;
 			Ok(())
 		};
-		tokio::select! { _ = self.ctx.token.cancelled() => Ok(()), result = relay => result }
+		tokio::select! { _ = self.ctx.cancelled() => Ok(()), result = relay => result }
 	}
 
 	async fn handle_udp(&self, _ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
@@ -285,7 +285,7 @@ impl Outbound for Hysteria2Outbound {
 			let session = self.session().await?;
 			session.relay_udp(stream, 1200).await
 		};
-		tokio::select! { _ = self.ctx.token.cancelled() => Ok(()), result = relay => result }
+		tokio::select! { _ = self.ctx.cancelled() => Ok(()), result = relay => result }
 	}
 }
 

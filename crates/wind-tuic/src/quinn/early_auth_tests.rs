@@ -124,7 +124,8 @@ async fn run(with_initial: bool) {
 	let client = Endpoint::client(local).unwrap();
 	let config = client_config(&tls);
 	client.set_default_client_config(config.clone());
-	let ctx = Arc::new(AppContext::default());
+	let host = wind_core::AppHandle::new();
+	let ctx = host.context();
 	let (bound, mut address) = watch::channel(None);
 	let inbound = TuicInbound::new(
 		ctx.clone(),
@@ -308,7 +309,7 @@ async fn run(with_initial: bool) {
 					true,
 					None,
 					callback.clone(),
-					ctx.token.child_token(),
+					ctx.child_token(),
 					inbound.opts.hooks.clone(),
 					None,
 					Arc::from("test"),
@@ -352,12 +353,11 @@ async fn run(with_initial: bool) {
 		assert!(err.to_string().contains("resumed connection was replaced"));
 		assert!(replaced.write(b"late").await.is_err());
 		assert!(replaced.read_u8().await.is_err());
-		ctx.token.cancel();
+		host.cancel();
 	};
 	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(callback.clone())), exercise);
 	result.unwrap();
-	ctx.tasks.close();
-	ctx.tasks.wait().await;
+	host.wait().await;
 }
 
 
@@ -426,7 +426,8 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 	let id = Uuid::new_v4();
 	let tls = self_signed_tls();
 	let crypto = client_crypto(&tls);
-	let ctx = Arc::new(AppContext::default());
+	let host = wind_core::AppHandle::new();
+	let ctx = host.context();
 	let (bound, mut address) = watch::channel(None);
 	let (events, mut auth) = mpsc::unbounded_channel();
 	let observer = Arc::new(Observer(id, events));
@@ -548,13 +549,12 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 			_ = forward(&front, &back, server) => unreachable!(),
 			_ = run => {}
 		}
-		ctx.token.cancel();
+		host.cancel();
 	};
 	timeout(Duration::from_secs(12), async {
 		let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(callback)), exercise);
 		result.unwrap();
-		ctx.tasks.close();
-		ctx.tasks.wait().await;
+		host.wait().await;
 	})
 	.await
 	.expect("on-demand connector stalled");
@@ -575,7 +575,7 @@ async fn live_path_migration() {
 			tls,
 			..Default::default()
 		};
-		let inbound = TuicInbound::new(Arc::new(AppContext::default()), opts);
+		let inbound = TuicInbound::new(wind_core::AppHandle::new().context(), opts);
 		let server = Endpoint::server(inbound.create_server_config().unwrap(), local).unwrap();
 		let auth = (Uuid::new_v4(), Arc::<[u8]>::from(&b"test-secret"[..]));
 		let mode = Resumption::new(false, false);

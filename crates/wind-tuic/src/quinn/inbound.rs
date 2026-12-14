@@ -217,7 +217,7 @@ impl TuicInbound {
 			pmtu: true,
 			prefer_post_quantum: false,
 			opts,
-			cancel: ctx.token.child_token(),
+			cancel: ctx.child_token(),
 			ctx,
 		}
 	}
@@ -436,7 +436,7 @@ impl AbstractInbound for TuicInbound {
 			// Spawn into the shared TaskTracker so the context owner can
 			// drain connection handlers on shutdown (e.g. wind's
 			// `tasks.close()` + `tasks.wait()` after cancelling).
-			self.ctx.tasks.spawn(
+			self.ctx.spawn(
 				spawn_logged(
 					"Connection handler",
 					handle_connection(
@@ -618,7 +618,7 @@ mod tests {
 
 		let now = std::time::Instant::now();
 		let inbound = TuicInbound::new(
-			Arc::new(AppContext::default()),
+			wind_core::AppHandle::new().context(),
 			TuicInboundOpts {
 				congestion_control: CongestionControl::Bbr3,
 				initial_window: 40_500,
@@ -649,7 +649,7 @@ mod tests {
 			assert_eq!(name.parse(), Ok(cc));
 			assert_eq!(cc.effective_name(), name);
 			let inbound = TuicInbound::new(
-				Arc::new(AppContext::default()),
+				wind_core::AppHandle::new().context(),
 				TuicInboundOpts {
 					congestion_control: cc,
 					..Default::default()
@@ -688,7 +688,8 @@ mod tests {
 		ensure_crypto_provider();
 		let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 		let (tx, mut rx) = watch::channel(None);
-		let ctx = Arc::new(AppContext::default());
+		let host = wind_core::AppHandle::new();
+		let ctx = host.context();
 		let opts = TuicInboundOpts {
 			listen_addr: bind_addr,
 			tls: self_signed_tls(),
@@ -698,7 +699,7 @@ mod tests {
 		let inbound = TuicInbound::new(ctx.clone(), opts);
 		let dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 		let listener = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
-		let cancel = ctx.token.clone();
+
 
 		let reported = tokio::time::timeout(Duration::from_secs(5), async {
 			loop {
@@ -714,7 +715,7 @@ mod tests {
 
 		// Cancelling the context token makes `listen` return cleanly instead of
 		// leaving a detached endpoint (and a leaked test task) behind.
-		cancel.cancel();
+		host.cancel();
 		tokio::time::timeout(Duration::from_secs(5), listener)
 			.await
 			.expect("the listener did not stop after cancellation")

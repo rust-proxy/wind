@@ -5,7 +5,7 @@
 //! single composable [`wind_core::App`], matching how tuic-server /
 //! tuic-client wire their runtimes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use eyre::WrapErr;
 use tracing::info;
@@ -14,8 +14,7 @@ use wind_base::{
 	tunnel::{TunnelTcpInbound, TunnelUdpInbound},
 };
 use wind_core::{
-	AbstractInbound, AppContext, Dispatcher, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest, Router,
-	Startup,
+	AbstractInbound, AppContext, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest, Router, Startup,
 };
 use wind_naive::NaiveOutbound;
 use wind_socks::{action::SocksOutbound, inbound::SocksInbound};
@@ -55,10 +54,11 @@ impl WindPlugin {
 
 impl Plugin for WindPlugin {
 	async fn build(self, app: &mut Startup) -> eyre::Result<()> {
-		let ctx = app.context().clone();
+		let ctx = app.context();
 		app.set_tls_sniffer(self.cfg.sniffer.clone());
-
-		let mut handlers: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+		app.set_router(DefaultRouter {
+			default: self.cfg.default_tag,
+		});
 		let (socks, other): (Vec<_>, Vec<_>) = self
 			.cfg
 			.outbounds
@@ -66,22 +66,17 @@ impl Plugin for WindPlugin {
 			.partition(|ob| matches!(ob, ResolvedOutbound::Socks { .. }));
 		for ob in socks {
 			if let ResolvedOutbound::Socks { tag, opts, udp } = ob {
-				let out = SocksOutbound::new(opts).with_udp_options(udp, ctx.token.clone())?;
-				handlers.insert(tag, Arc::new(out));
+				let out = SocksOutbound::new(opts).with_udp_options(udp, ctx.child_token())?;
+				app.add_outbound(tag, Arc::new(out));
 			}
 		}
 		let mut inbounds = Vec::new();
 		for ib in self.cfg.inbounds {
 			if let ResolvedInboundOpts::Tunnel(ref tunnel) = ib.opts
 				&& let Some(name) = &ib.outbound
-				&& let Some(outbound) = handlers.get(name)
+				&& app.outbound(name).is_some()
 			{
-				let scope = ctx.child();
-				let inbound = bind_tunnel(tunnel, scope.token.clone())?;
-				let router = DefaultRouter { default: name.clone() };
-				let mut dispatcher = Dispatcher::new(router, scope).with_tls_sniffer(self.cfg.sniffer.clone());
-				dispatcher.add_handler(name.clone(), outbound.clone());
-				app.own_running_inbound(dispatcher.with_outbound(name.clone())?.start_inbound(inbound));
+				app.start_dependency(Some(name), |scope| bind_tunnel(tunnel, scope.child_token()))?;
 				continue;
 			}
 			inbounds.push(ib);
@@ -98,17 +93,17 @@ impl Plugin for WindPlugin {
 				} => {
 					let out = TuicOutbound::new_with_pq(ctx.clone(), opts, prefer_post_quantum).await?;
 					out.start_poll().await?;
-					handlers.insert(tag.clone(), Arc::new(out));
+					app.add_outbound(tag.clone(), Arc::new(out));
 					info!(target: "wind_boot", "outbound '{tag}' [tuic]");
 				}
 				ResolvedOutbound::Hysteria2 { tag, opts } => {
 					let out = wind_hysteria2::Hysteria2Outbound::new(ctx.clone(), opts);
 					info!(target: "wind_boot", "outbound '{tag}' [hysteria2]");
-					handlers.insert(tag, Arc::new(out));
+					app.add_outbound(tag, Arc::new(out));
 				}
 				ResolvedOutbound::Naive { tag, opts } => {
 					let out = NaiveOutbound::new(opts).await?;
-					handlers.insert(tag.clone(), Arc::new(out));
+					app.add_outbound(tag.clone(), Arc::new(out));
 					info!(target: "wind_boot", "outbound '{tag}' [naive]");
 				}
 				ResolvedOutbound::LoadBalance { tag, opts } => {
@@ -119,7 +114,7 @@ impl Plugin for WindPlugin {
 						.proxies
 						.iter()
 						.map(|t| {
-							handlers.get(t).cloned().ok_or_else(|| {
+							app.outbound(t).cloned().ok_or_else(|| {
 								eyre::eyre!(
 									"load-balance '{tag}' references proxy '{t}' that is not yet built (internal ordering \
 									 error)"
@@ -141,24 +136,17 @@ impl Plugin for WindPlugin {
 					// The outbound itself decides whether to probe: it is a
 					// no-op for `lazy` groups.
 					lb_arc.start_health_check();
-					handlers.insert(tag.clone(), lb_arc);
+					app.add_outbound(tag.clone(), lb_arc);
 					info!(target: "wind_boot", "outbound '{tag}' [load-balance]");
 				}
 			}
-		}
-
-		app.set_router(DefaultRouter {
-			default: self.cfg.default_tag,
-		});
-		for (name, handler) in handlers {
-			app.add_outbound(name, handler);
 		}
 
 		// Inbounds: materialized with the finalized hooks bundle + shared ctx.
 		for ib in inbounds {
 			match ib.opts {
 				ResolvedInboundOpts::Tunnel(tunnel) => {
-					let inbound = bind_tunnel(&tunnel, ctx.token.child_token())?;
+					let inbound = bind_tunnel(&tunnel, ctx.child_token())?;
 					let factory = move |_: InboundHooks, _: Arc<AppContext>| inbound;
 					match ib.outbound {
 						Some(name) => app.add_inbound_with_outbound(name, factory),
@@ -169,7 +157,7 @@ impl Plugin for WindPlugin {
 					let factory = move |hooks: InboundHooks, ctx: Arc<AppContext>| {
 						let mut opts = opts;
 						opts.hooks = hooks;
-						SocksInbound::new(opts, ctx.token.child_token()).with_mode(mode)
+						SocksInbound::new(opts, ctx.child_token()).with_mode(mode)
 					};
 					match ib.outbound {
 						Some(name) => app.add_inbound_with_outbound(name, factory),
@@ -304,7 +292,7 @@ mod tests {
 		let app = App::new()
 			.add_connection_hooks(events.clone())
 			.add_plugin(WindPlugin::new(cfg));
-		let ctx = app.context().clone();
+		let ctx = app.handle();
 		let run = tokio::spawn(app.run());
 		tokio::time::timeout(std::time::Duration::from_secs(5), async {
 			for (mut rx, custom) in listeners {
@@ -328,7 +316,7 @@ mod tests {
 					assert_eq!(&status, if accepted { b"HTTP/1.1 400" } else { b"HTTP/1.1 407" });
 				}
 			}
-			ctx.token.cancel();
+			ctx.cancel();
 			run.await?
 		})
 		.await??;
@@ -357,14 +345,14 @@ mod tests {
     outbound: upstream"#
 		))?;
 		let app = App::new().add_plugin(WindPlugin::new(cfg));
-		let ctx = app.context().clone();
+		let ctx = app.handle();
 		let run = app.run_with_ready(|| panic!("partially started app reported readiness"));
 		let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
 			.await?
 			.unwrap_err();
 		assert!(error.to_string().contains("inbound 'second' failed to start"), "{error:#}");
 		assert!(error.downcast_ref::<std::io::Error>().is_some(), "{error:#}");
-		assert!(ctx.token.is_cancelled() && ctx.tasks.is_empty());
+		assert!(ctx.is_cancelled() && ctx.task_count() == 0);
 		let _released = std::net::TcpListener::bind(addr)?;
 		Ok(())
 	}
@@ -388,14 +376,14 @@ mod tests {
 				occupied.local_addr()?
 			))?;
 			let app = App::new();
-			let ctx = app.context().clone();
+			let ctx = app.handle();
 			let run = app.add_plugin(WindPlugin::new(cfg)).run();
 			let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
 				.await?
 				.unwrap_err();
 			assert!(error.to_string().contains("inbound 'blocked' failed to start"), "{error:#}");
 			assert!(error.downcast_ref::<std::io::Error>().is_some(), "{error:#}");
-			assert!(ctx.token.is_cancelled() && ctx.tasks.is_empty());
+			assert!(ctx.is_cancelled() && ctx.task_count() == 0);
 			let _released = std::net::TcpListener::bind(addr)?;
 		}
 		Ok(())
@@ -419,14 +407,14 @@ mod tests {
 		))?;
 		drop(first);
 		let app = App::new().add_plugin(WindPlugin::new(cfg));
-		let ctx = app.context().clone();
+		let ctx = app.handle();
 		let run = app.run_with_ready(|| {
 			assert!(std::net::TcpListener::bind(socks).is_err());
 			assert!(std::net::TcpListener::bind(tunnel).is_err());
-			ctx.token.cancel();
+			ctx.cancel();
 		});
 		tokio::time::timeout(std::time::Duration::from_secs(2), run).await??;
-		assert!(ctx.tasks.is_empty());
+		assert!(ctx.task_count() == 0);
 		let _socks = std::net::TcpListener::bind(socks)?;
 		let _tunnel = std::net::TcpListener::bind(tunnel)?;
 		Ok(())
@@ -471,7 +459,7 @@ outbounds:
 		);
 		let config = ResolvedConfig::try_from(serde_yaml::from_str::<crate::conf::persistent::PersistentConfig>(&config)?)?;
 		let app = App::new();
-		let ctx = app.context().clone();
+		let ctx = app.handle();
 		drop(reservation);
 		{
 			let build = app.add_plugin(WindPlugin::new(config)).run();
@@ -498,7 +486,7 @@ outbounds:
 				assert_eq!(&packet[5..5 + name_len], b"proxy-only.invalid");
 				assert!(size > 7 + name_len, "expected QUIC handshake payload");
 				// The TUIC supervisor has not started yet.
-				assert_eq!(ctx.tasks.len(), 2, "early tunnel and UDP replay must share the app tracker");
+				assert_eq!(ctx.task_count(), 2, "early tunnel and UDP replay must share the app tracker");
 				eyre::Ok(())
 			};
 			tokio::select! {
@@ -509,12 +497,12 @@ outbounds:
 			// listeners.
 		}
 		tokio::time::timeout(Duration::from_secs(3), async {
-			while !ctx.tasks.is_empty() {
+			while ctx.task_count() != 0 {
 				tokio::task::yield_now().await;
 			}
 		})
 		.await?;
-		assert!(ctx.token.is_cancelled());
+		assert!(ctx.is_cancelled());
 		let _released = std::net::UdpSocket::bind(tunnel_addr)?;
 		Ok(())
 	}

@@ -153,7 +153,7 @@ async fn main() -> eyre::Result<()> {
 			rejected: AtomicUsize::new(0),
 		}));
 	// Exercise the real listener, then shut down as soon as it is ready.
-	let shutdown = app.context().token.clone();
+	let shutdown = app.handle();
 	app.run_with_ready(move || {
 		println!("TUIC listener ready with per-user limits and traffic reporting.");
 		shutdown.cancel();

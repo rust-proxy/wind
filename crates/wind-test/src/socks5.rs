@@ -370,12 +370,12 @@ pub async fn test_socks5_udp_large_packet(
 /// and UDP traffic by directly connecting to target addresses (no intermediary
 /// TUIC server needed).
 ///
-/// Returns the AppContext and bound SOCKS address.
+/// Returns the host control handle and bound SOCKS address.
 #[cfg(test)]
-async fn start_test_proxy() -> eyre::Result<(Arc<wind_core::AppContext>, SocketAddr)> {
+async fn start_test_proxy() -> eyre::Result<(wind_core::AppHandle, SocketAddr)> {
 	use wind_socks::inbound::SocksInboundOpt;
 
-	let ctx = Arc::new(wind_core::AppContext::default());
+	let ctx = wind_core::AppHandle::new();
 
 	let (bound, mut address) = tokio::sync::watch::channel(None);
 	let config = TestConfig {
@@ -392,7 +392,7 @@ async fn start_test_proxy() -> eyre::Result<(Arc<wind_core::AppContext>, SocketA
 		tuic_port: 0, // Let OS assign a port
 	};
 
-	run_test_proxy(ctx.clone(), config).await?;
+	run_test_proxy(ctx.context(), config).await?;
 	tokio::time::timeout(Duration::from_secs(5), address.changed()).await??;
 	let addr = (*address.borrow()).ok_or_else(|| eyre::eyre!("missing SOCKS listen address"))?;
 	Ok((ctx, addr))
@@ -477,22 +477,19 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 	}
 
 	let tuic_inbound = Arc::new(wind_tuic::quinn::inbound::TuicInbound::new(ctx.clone(), tuic_opts));
-	let socks_inbound = Arc::new(wind_socks::inbound::SocksInbound::new(
-		config.socks_opt,
-		ctx.token.child_token(),
-	));
+	let socks_inbound = Arc::new(wind_socks::inbound::SocksInbound::new(config.socks_opt, ctx.child_token()));
 
-	let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
+	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(TestManager) as Arc<dyn Outbound>);
 
 	let callback = dispatcher.into_callback();
 	let tuic_callback = callback.clone();
-	ctx.tasks.spawn(async move {
+	ctx.spawn(async move {
 		tuic_inbound.listen(InboundStart::standalone(tuic_callback)).await?;
 		eyre::Ok(())
 	});
 
-	ctx.tasks.spawn(async move {
+	ctx.spawn(async move {
 		socks_inbound.listen(InboundStart::standalone(callback)).await?;
 		eyre::Ok(())
 	});
@@ -720,9 +717,8 @@ mod tests {
 	async fn test_tcp_through_proxy() -> eyre::Result<()> {
 		let (ctx, proxy) = start_test_proxy().await?;
 		let result = with_http_origin(async |port| test_socks5_tcp(&proxy.to_string(), "127.0.0.1", port).await).await;
-		ctx.token.cancel();
-		ctx.tasks.close();
-		tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await?;
+		ctx.cancel();
+		tokio::time::timeout(Duration::from_secs(5), ctx.wait()).await?;
 		result
 	}
 
@@ -784,8 +780,8 @@ mod tests {
 			Err(_) => panic!("Echo server stop timeout in test_udp_through_proxy"),
 		}
 
-		ctx.token.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await;
+		ctx.cancel();
+		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.wait()).await;
 
 		match &result {
 			Ok(_) => println!("✓ UDP proxy test passed successfully"),
@@ -927,8 +923,8 @@ mod tests {
 			Err(_) => panic!("Echo server stop timeout in test_udp_large_packet_through_proxy"),
 		}
 
-		ctx.token.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await;
+		ctx.cancel();
+		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.wait()).await;
 	}
 
 	/// Helper function to test UDP echo server directly without proxy
@@ -1137,8 +1133,8 @@ mod tests {
 						println!("⚠ SOCKS5 server does not support UDP ASSOCIATE - skipping remaining tests");
 						echo_server_running.store(false, Ordering::Relaxed);
 						let _ = tokio::time::timeout(std::time::Duration::from_secs(5), echo_task).await;
-						ctx.token.cancel();
-						let _ = tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await;
+						ctx.cancel();
+						let _ = tokio::time::timeout(Duration::from_secs(5), ctx.wait()).await;
 						panic!("UDP ASSOCIATE command not supported by SOCKS5 server");
 					}
 					println!("⚠ Packet size {} bytes: FAILED - {}", size, e);
@@ -1154,7 +1150,7 @@ mod tests {
 			Err(_) => panic!("Echo server stop timeout in test_udp_multiple_mtu_sizes"),
 		}
 
-		ctx.token.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.tasks.wait()).await;
+		ctx.cancel();
+		let _ = tokio::time::timeout(Duration::from_secs(5), ctx.wait()).await;
 	}
 }

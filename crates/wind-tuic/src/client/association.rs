@@ -57,29 +57,28 @@ pub(crate) async fn run<C: QuicConnection>(
 ) -> eyre::Result<()> {
 	let cancel = token.child_token();
 	let _cancel_on_drop = cancel.clone().drop_guard();
-	let shutdown = ctx.token.clone();
+	let shutdown = ctx.child_token();
 	let sessions = sessions.clone();
 	let first = counter.fetch_add(1, Ordering::SeqCst);
 	// Registration and teardown run in the same tracked task. Dropping the
 	// caller cancels the relay but cannot interrupt a cache update or cleanup.
-	ctx.tasks
-		.spawn(
-			async move {
-				let (tx, rx) = mpsc::channel(256);
-				let register = RegisteredAssociation::register(first, sessions, connection, tx, &options, &cancel);
-				let Some(association) = register.await? else { return Ok(()) };
-				tokio::select! {
-					_ = cancel.cancelled() => {}
-					_ = shutdown.cancelled() => {}
-					_ = association.connection.closed() => {}
-					_ = association.relay(local, rx, options.gc_interval) => {}
-				}
-				association.finish(&cancel, &shutdown).await;
-				Ok(())
+	ctx.spawn(
+		async move {
+			let (tx, rx) = mpsc::channel(256);
+			let register = RegisteredAssociation::register(first, sessions, connection, tx, &options, &cancel);
+			let Some(association) = register.await? else { return Ok(()) };
+			tokio::select! {
+				_ = cancel.cancelled() => {}
+				_ = shutdown.cancelled() => {}
+				_ = association.connection.closed() => {}
+				_ = association.relay(local, rx, options.gc_interval) => {}
 			}
-			.in_current_span(),
-		)
-		.await?
+			association.finish(&cancel, &shutdown).await;
+			Ok(())
+		}
+		.in_current_span(),
+	)
+	.await?
 }
 
 impl<C: QuicConnection> RegisteredAssociation<C> {
@@ -240,7 +239,9 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn abandoned_caller_releases_its_id_when_dissociate_cannot_open_a_stream() {
-		let ctx = AppContext::default();
+		let handle = wind_core::AppHandle::new();
+		let ctx = handle.context();
+		let token = ctx.child_token();
 		let sessions = Sessions::new(1);
 		let started = CancellationToken::new();
 		let conn = DummyConn::with_blocked_uni(started.clone());
@@ -250,7 +251,7 @@ mod tests {
 		let counter = AtomicU16::new(8);
 		let mut owner = Box::pin(run(
 			&ctx,
-			&ctx.token,
+			&token,
 			&sessions,
 			&counter,
 			conn,
@@ -264,8 +265,7 @@ mod tests {
 		tokio::time::advance(ABANDONED_DISSOCIATE_GRACE * 2).await;
 		assert!(sessions.contains_key(&8));
 		drop(owner);
-		ctx.tasks.close();
-		tokio::time::timeout(ABANDONED_DISSOCIATE_GRACE * 2, ctx.tasks.wait())
+		tokio::time::timeout(ABANDONED_DISSOCIATE_GRACE * 2, handle.wait())
 			.await
 			.unwrap();
 		assert!(!sessions.contains_key(&8));
