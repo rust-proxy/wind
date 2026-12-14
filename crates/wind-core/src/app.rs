@@ -2,8 +2,8 @@
 //!
 //! Register outbounds, a router, inbound factories, and [`hooks`](crate::hooks)
 //! (auth / traffic / connection management), optionally grouped into
-//! [`Plugin`]s, then [`App::run`] wires a [`Dispatcher`], spawns every inbound
-//! plus the traffic-flush task, and drives graceful shutdown.
+//! [`Plugin`]s, then [`App::run`] wires a [`Dispatcher`], spawns every inbound,
+//! and drives traffic reporting and graceful shutdown.
 //!
 //! The `App` is generic over the concrete [`Router`] type so the router is
 //! dispatched statically (no vtable). Application crates typically wrap their
@@ -17,13 +17,15 @@
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use bytesize::ByteSize;
+use eyre::WrapErr;
+use tokio::time::{Instant, timeout_at};
 use tracing::{error, info, warn};
 
 use crate::{
 	AbstractInbound, AppContext, Dispatcher, Outbound, Router, RunningInbound,
 	hooks::{
 		ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, TuicAuthenticator,
-		UserPassAuthenticator,
+		UserPassAuthenticator, UserTraffic,
 	},
 };
 
@@ -59,9 +61,7 @@ pub struct App<R: Router> {
 	/// of a private one created inside [`App::run`].
 	stats_collector: Option<Arc<StatsCollector>>,
 	flush_interval: Duration,
-	/// Explicit cadence for the inbounds' traffic sampler. `None` keeps the
-	/// historic behavior of following [`App::set_flush_interval`].
-	sample_interval: Option<Duration>,
+	sample_interval: Duration,
 	shutdown_timeout: Duration,
 	inbounds: Vec<(Option<String>, InboundFactory<R>)>,
 	running_inbounds: Vec<RunningInbound>,
@@ -86,7 +86,7 @@ impl<R: Router> App<R> {
 			traffic_sink: None,
 			stats_collector: None,
 			flush_interval: Duration::from_secs(60),
-			sample_interval: None,
+			sample_interval: InboundHooks::default().sample_interval,
 			shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
 			inbounds: Vec::new(),
 			running_inbounds: Vec::new(),
@@ -103,10 +103,13 @@ impl<R: Router> App<R> {
 	pub async fn add_plugin(self, plugin: impl Plugin<R>) -> eyre::Result<Self> {
 		let ctx = self.ctx.clone();
 		let timeout = self.shutdown_timeout;
+		let traffic = self.traffic_sink.clone().zip(self.stats_collector.clone());
 		let result = plugin.build(self).await;
 		if result.is_err() {
 			// A failed build consumes the App, including any early listeners.
-			shutdown(&ctx, timeout).await;
+			if let Err(err) = shutdown(&ctx, timeout, &mut [], std::future::ready(()), traffic.as_ref()).await {
+				error!(%err, "shutdown after plugin failure was incomplete");
+			}
 		}
 		result
 	}
@@ -163,37 +166,24 @@ impl<R: Router> App<R> {
 
 	/// Cadence for the periodic traffic-stats flush to the sink (default 60s).
 	///
-	/// This also sets the inbounds' traffic-sampler cadence
-	/// ([`InboundHooks::sample_interval`]) unless it is given its own value
-	/// with [`App::set_sample_interval`] — the historic coupling, kept so
-	/// existing callers keep their behavior. Set
-	/// [`App::set_sample_interval`] when the sampling window and the
-	/// reporting window should differ (they pull in opposite directions: a
-	/// short flush window bounds reporting latency, while a short sampling
-	/// window only adds `byte_stats()` polling overhead).
+	/// This does not change the frequency of per-connection sampling.
 	pub fn set_flush_interval(mut self, interval: Duration) -> Self {
 		self.flush_interval = interval;
 		self
 	}
 
 	/// Cadence at which each inbound samples traffic into the shared
-	/// [`StatsCollector`] (default: whatever [`App::set_flush_interval`] is,
-	/// itself 60s by default).
-	///
-	/// Sampling is independent of the flush task: samples accumulate in the
-	/// collector until the next flush reports them, so this never changes what
-	/// is reported, only how finely a connection's traffic is sampled.
+	/// [`StatsCollector`] (default 60s), independently of periodic reports.
 	pub fn set_sample_interval(mut self, interval: Duration) -> Self {
-		self.sample_interval = Some(interval);
+		self.sample_interval = interval;
 		self
 	}
 
-	/// How long [`App::run`] may spend draining in-flight connection handlers
-	/// after the context token is cancelled (default 10s).
+	/// Total time for in-flight reports, connection handlers and the final
+	/// traffic flush after cancellation (default 10s).
 	///
-	/// Once the deadline passes `run` stops waiting, logs a warning, and lets
-	/// the runtime drop whatever is still registered — so a lower value
-	/// shortens shutdown at the cost of cutting long-lived handlers short.
+	/// Once the deadline passes, `run` returns an error. A task that ignores
+	/// cancellation may still be running when the caller regains control.
 	/// Tasks that finish earlier are not delayed: the deadline is an upper
 	/// bound, not a fixed wait.
 	pub fn set_shutdown_timeout(mut self, timeout: Duration) -> Self {
@@ -235,6 +225,8 @@ impl<R: Router> App<R> {
 
 	/// All listeners are required. A startup failure or unexpected exit
 	/// shuts down the group and returns the offending tag and cause.
+	/// On normal cancellation, a shutdown timeout or an undelivered final
+	/// traffic report also returns an error.
 	pub async fn run(self) -> eyre::Result<()> {
 		self.run_with_ready(|| {}).await
 	}
@@ -247,6 +239,18 @@ impl<R: Router> App<R> {
 		let _guard = ctx.token.clone().drop_guard();
 		let timeout = self.shutdown_timeout;
 		let mut running = std::mem::take(&mut self.running_inbounds);
+		let interval = self.flush_interval;
+		let traffic = self.traffic_sink.take().map(|sink| {
+			let stats = self.stats_collector.get_or_insert_with(Default::default);
+			(sink, stats.clone())
+		});
+		// Keep the submit future owned here so cancelling serve cannot drop
+		// an in-flight batch or leave a reporter running past shutdown.
+		let mut periodic = std::pin::pin!(report_periodically(&ctx, traffic.as_ref(), interval));
+		// A listener can cancel the token while serve is being polled, after
+		// the first branch has already checked it. Never poll a completed
+		// reporter twice.
+		let mut periodic_done = false;
 		let result = tokio::select! {
 			biased;
 			_ = ctx.token.cancelled() => {
@@ -261,15 +265,26 @@ impl<R: Router> App<R> {
 				// Cancellation may race with a listener returning on another worker.
 				if ctx.token.is_cancelled() { Ok(()) } else { result }
 			}
+			_ = &mut periodic => {
+				periodic_done = true;
+				Ok(())
+			}
 		};
 
 		// Keep the owners alive through the drain so listeners can finish
 		// their own connection shutdown before their handles are dropped.
-		shutdown(&ctx, timeout).await;
-		for listener in &mut running {
-			listener.abort_and_wait().await;
+		let finish_periodic = async {
+			if !periodic_done {
+				periodic.await;
+			}
+		};
+		let drained = shutdown(&ctx, timeout, &mut running, finish_periodic, traffic.as_ref()).await;
+		if result.is_err()
+			&& let Err(err) = &drained
+		{
+			error!(%err, "shutdown after application failure was incomplete");
 		}
-		result
+		result.and(drained)
 	}
 
 	async fn serve(self, running: &mut Vec<RunningInbound>, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
@@ -281,23 +296,12 @@ impl<R: Router> App<R> {
 			tuic_auth,
 			userpass_auth,
 			conn_hooks,
-			traffic_sink,
 			stats_collector,
-			flush_interval,
 			sample_interval,
 			inbounds,
 			..
 		} = self;
 		let router = router.ok_or_else(|| eyre::eyre!("App::run: no router set"))?;
-
-		// Stats are enabled iff a sink was registered or an external collector
-		// was injected via `set_stats_collector`. An injected collector takes
-		// priority so the inbound hooks and any external reader (e.g. a REST
-		// API) share the exact same instance.
-		let stats = match stats_collector {
-			Some(collector) => Some(collector),
-			None => traffic_sink.as_ref().map(|_| Arc::new(StatsCollector::new())),
-		};
 
 		// Finalize the hooks bundle from the registered pieces.
 		let connection = match conn_hooks.len() {
@@ -309,10 +313,8 @@ impl<R: Router> App<R> {
 			tuic_auth,
 			userpass_auth,
 			connection,
-			stats: stats.clone(),
-			// An explicit sampler cadence wins; otherwise keep the historic
-			// coupling to the flush interval.
-			sample_interval: sample_interval.unwrap_or(flush_interval),
+			stats: stats_collector,
+			sample_interval,
 		};
 
 		let mut dispatcher = Dispatcher::new(router).context(ctx.clone()).with_tls_sniffer(sniffer);
@@ -325,28 +327,6 @@ impl<R: Router> App<R> {
 			if let Some(name) = outbound {
 				dispatcher.with_outbound(name.clone())?;
 			}
-		}
-
-		// Periodic traffic flush (drains the collector → sink, restore on
-		// error, retried final flush on shutdown).
-		if let (Some(stats), Some(sink)) = (stats.clone(), traffic_sink.clone()) {
-			let token = ctx.token.clone();
-			let interval = flush_interval;
-			ctx.tasks.spawn(async move {
-				let mut tick = tokio::time::interval(interval);
-				tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-				loop {
-					tokio::select! {
-						_ = tick.tick() => {
-							flush_once(sink.as_ref(), &stats).await;
-						}
-						_ = token.cancelled() => {
-							flush_final(sink.as_ref(), &stats).await;
-							break;
-						}
-					}
-				}
-			});
 		}
 
 		// Start in registration order, supervising early dependencies too.
@@ -368,12 +348,52 @@ impl<R: Router> App<R> {
 	}
 }
 
-async fn shutdown(ctx: &AppContext, timeout: Duration) {
+type TrafficReport = (Arc<dyn TrafficSink>, Arc<StatsCollector>);
+
+async fn report_periodically(ctx: &AppContext, traffic: Option<&TrafficReport>, interval: Duration) {
+	let Some((sink, stats)) = traffic else {
+		return ctx.token.cancelled().await;
+	};
+	let mut tick = tokio::time::interval(interval);
+	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	loop {
+		tokio::select! {
+			biased;
+			_ = ctx.token.cancelled() => return,
+			_ = tick.tick() => {
+				flush_once(sink.as_ref(), stats).await;
+			}
+		}
+	}
+}
+
+async fn shutdown(
+	ctx: &AppContext,
+	timeout: Duration,
+	running: &mut [RunningInbound],
+	periodic: impl Future<Output = ()>,
+	traffic: Option<&TrafficReport>,
+) -> eyre::Result<()> {
+	// Match Tokio's handling of durations too large to add to an Instant.
+	let deadline = tokio::time::sleep(timeout).deadline();
 	ctx.token.cancel();
 	ctx.tasks.close();
-	if tokio::time::timeout(timeout, ctx.tasks.wait()).await.is_err() {
-		warn!("timed out waiting for tasks to drain; forcing runtime drop");
+	let phase = if timeout_at(deadline, periodic).await.is_err() {
+		"during periodic traffic submission"
+	} else if timeout_at(deadline, ctx.tasks.wait()).await.is_err() {
+		"draining connection tasks and traffic samplers"
+	} else {
+		if let Some((sink, stats)) = traffic {
+			flush_final(sink.as_ref(), stats, deadline).await?;
+		}
+		return Ok(());
+	};
+	for listener in running {
+		if timeout_at(deadline, listener.abort_and_wait()).await.is_err() {
+			warn!("shutdown deadline expired before listener termination was confirmed");
+		}
 	}
+	eyre::bail!("shutdown timed out {phase} ({} tracked tasks remaining)", ctx.tasks.len())
 }
 
 /// Attempts for the shutdown flush. The periodic flush can hand a rejected
@@ -387,14 +407,29 @@ const FINAL_FLUSH_ATTEMPTS: u32 = 3;
 const FINAL_FLUSH_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// What one flush pass did with the drained batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum FlushOutcome {
 	/// Nothing was pending, so nothing was submitted.
 	Idle,
 	/// The sink accepted the batch.
 	Delivered,
 	/// The sink rejected the batch; it was restored into the collector.
-	Restored,
+	Restored(eyre::Report),
+}
+
+/// A deadline can drop `submit` before it returns a result. Until the sink
+/// acknowledges the batch, the collector must be able to recover it.
+struct PendingBatch<'a> {
+	stats: &'a StatsCollector,
+	batch: Vec<UserTraffic>,
+}
+
+impl Drop for PendingBatch<'_> {
+	fn drop(&mut self) {
+		if !self.batch.is_empty() {
+			self.stats.restore(&self.batch);
+		}
+	}
 }
 
 /// Drain the collector once and submit; restore the batch if the sink fails.
@@ -412,7 +447,8 @@ async fn flush_once(sink: &dyn TrafficSink, stats: &StatsCollector) -> FlushOutc
 	let total_download: u64 = batch.iter().map(|t| t.download).sum();
 	let total_requests: u64 = batch.iter().map(|t| t.request_count).sum();
 
-	if let Err(e) = sink.submit(batch.clone()).await {
+	let mut pending = PendingBatch { stats, batch };
+	if let Err(e) = sink.submit(pending.batch.clone()).await {
 		warn!(
 			"traffic sink submit failed for {} user(s) ({}↑, {}↓, {} reqs): {e:?}",
 			user_count,
@@ -420,10 +456,10 @@ async fn flush_once(sink: &dyn TrafficSink, stats: &StatsCollector) -> FlushOutc
 			ByteSize::b(total_download).display().si(),
 			total_requests
 		);
-		stats.restore(&batch);
 
-		FlushOutcome::Restored
+		FlushOutcome::Restored(e)
 	} else {
+		pending.batch.clear();
 		info!(
 			"traffic reported: {} user(s), {}↑, {}↓, {} reqs",
 			user_count,
@@ -436,35 +472,28 @@ async fn flush_once(sink: &dyn TrafficSink, stats: &StatsCollector) -> FlushOutc
 	}
 }
 
-/// The last flush before the runtime drops the collector.
-///
-/// Nothing submits a restored batch again once this returns, so a rejected
-/// batch is retried in place. If every attempt fails the batch stays in the
-/// collector — an externally shared one (`App::set_stats_collector`) keeps
-/// reporting those counters — but it is reported as an error, because the sink
-/// will never receive it.
-async fn flush_final(sink: &dyn TrafficSink, stats: &StatsCollector) {
-	for attempt in 1..=FINAL_FLUSH_ATTEMPTS {
-		match flush_once(sink, stats).await {
-			FlushOutcome::Idle | FlushOutcome::Delivered => return,
-			FlushOutcome::Restored => {
-				if attempt == FINAL_FLUSH_ATTEMPTS {
-					error!(
-						"final traffic flush failed after {FINAL_FLUSH_ATTEMPTS} attempts; the batch stays in a collector \
-						 that nothing flushes again, so {} user(s) of traffic never reach the sink",
-						stats.user_count()
-					);
-
-					return;
-				}
-
-				warn!(
-					"final traffic flush attempt {attempt}/{FINAL_FLUSH_ATTEMPTS} failed; retrying in \
-					 {FINAL_FLUSH_RETRY_DELAY:?}"
-				);
-				tokio::time::sleep(FINAL_FLUSH_RETRY_DELAY).await;
-			}
+/// Retry a rejected final batch within the shared shutdown deadline.
+/// A failed or interrupted submission leaves the counters in the collector.
+async fn flush_final(sink: &dyn TrafficSink, stats: &StatsCollector, deadline: Instant) -> eyre::Result<()> {
+	let mut attempt = 1;
+	loop {
+		if Instant::now() >= deadline {
+			eyre::bail!("shutdown deadline reached before final traffic submission");
 		}
+		let outcome = timeout_at(deadline, flush_once(sink, stats))
+			.await
+			.wrap_err("shutdown timed out during final traffic submission")?;
+		let FlushOutcome::Restored(error) = outcome else {
+			return Ok(());
+		};
+		if attempt == FINAL_FLUSH_ATTEMPTS {
+			return Err(error.wrap_err(format!("final traffic flush failed after {attempt} attempts")));
+		}
+		warn!(attempt, "retrying final traffic submission in {FINAL_FLUSH_RETRY_DELAY:?}");
+		timeout_at(deadline, tokio::time::sleep(FINAL_FLUSH_RETRY_DELAY))
+			.await
+			.wrap_err("shutdown timed out waiting to retry final traffic submission")?;
+		attempt += 1;
 	}
 }
 
@@ -480,6 +509,7 @@ mod tests {
 
 	use async_trait::async_trait;
 	use portable_atomic::AtomicU64;
+	use tokio::sync::Notify;
 
 	use super::*;
 	use crate::{FlowContext, RouteAction, UserId, UserTraffic};
@@ -539,6 +569,293 @@ mod tests {
 
 			Ok(())
 		}
+	}
+
+	#[derive(Default)]
+	struct GatedSink {
+		started: Notify,
+		release: Notify,
+		attempts: Mutex<Vec<(u64, u64, u64)>>,
+		delivered: Mutex<Vec<(u64, u64, u64)>>,
+		failures: usize,
+	}
+
+	#[async_trait]
+	impl TrafficSink for GatedSink {
+		async fn submit(&self, batch: Vec<UserTraffic>) -> eyre::Result<()> {
+			assert_eq!(batch.len(), 1);
+			let row = &batch[0];
+			assert_eq!(row.user_id, UserId::from("alice"));
+			let counts = (row.upload, row.download, row.request_count);
+			let attempt = {
+				let mut attempts = self.attempts.lock().unwrap();
+				attempts.push(counts);
+				attempts.len()
+			};
+			if attempt == 1 {
+				self.started.notify_one();
+				self.release.notified().await;
+			}
+			if attempt <= self.failures {
+				eyre::bail!("sink unavailable");
+			}
+			self.delivered.lock().unwrap().push(counts);
+			Ok(())
+		}
+	}
+
+	struct SamplingInbound {
+		ctx: Arc<AppContext>,
+		stats: Arc<StatsCollector>,
+		release: Arc<Notify>,
+	}
+
+	#[async_trait]
+	impl AbstractInbound<StubRouter> for SamplingInbound {
+		async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+			self.ctx.token.cancelled().await;
+			self.release.notified().await;
+			let user = UserId::from("alice");
+			self.stats.record_bytes(&user, 41, 73);
+			self.stats.record_request(&user);
+			Ok(())
+		}
+
+		async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, ready: crate::InboundReady) -> eyre::Result<()> {
+			ready.signal();
+			self.listen(cb).await
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_flush_waits_for_the_last_sample() {
+		for failures in [0, 1, usize::MAX] {
+			let stats = Arc::new(StatsCollector::new());
+			stats.record_upload(&UserId::from("alice"), 11);
+			let sink = Arc::new(GatedSink {
+				failures,
+				..Default::default()
+			});
+			let release = Arc::new(Notify::new());
+			let gate = release.clone();
+			let app = App::new()
+				.set_router(StubRouter)
+				.set_stats_collector(stats.clone())
+				.set_traffic_sink(sink.clone())
+				.add_inbound_with(move |hooks, ctx| SamplingInbound {
+					ctx,
+					stats: hooks.stats.unwrap(),
+					release: gate,
+				});
+			let ctx = app.context().clone();
+			let ready = Arc::new(Notify::new());
+			let signal = ready.clone();
+			let run = tokio::spawn(app.run_with_ready(move || signal.notify_one()));
+			ready.notified().await;
+			sink.started.notified().await;
+			stats.record_download(&UserId::from("alice"), 7);
+			ctx.token.cancel();
+			sink.release.notify_one();
+			// Paused time advances only once all runnable tasks (including the
+			// periodic submit) have parked. Keep the last writer behind its
+			// gate.
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			release.notify_one();
+			let result = run.await.unwrap();
+			if failures == usize::MAX {
+				assert!(result.unwrap_err().to_string().contains("final traffic flush failed"));
+			} else {
+				result.unwrap();
+			}
+			assert!(ctx.tasks.is_empty());
+			let delivered = sink.delivered.lock().unwrap();
+			match failures {
+				0 => assert_eq!(*delivered, [(11, 0, 0), (41, 80, 1)]),
+				1 => assert_eq!(*delivered, [(52, 80, 1)]),
+				_ => {
+					assert!(delivered.is_empty());
+					let row = stats.snapshot_user(&UserId::from("alice")).unwrap();
+					assert_eq!((row.upload, row.download, row.request_count), (52, 80, 1));
+					assert_eq!(sink.attempts.lock().unwrap().len(), 1 + FINAL_FLUSH_ATTEMPTS as usize);
+					continue;
+				}
+			}
+			assert!(stats.snapshot().is_empty());
+			assert_eq!(sink.attempts.lock().unwrap().len(), 2);
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_flush_preserves_startup_and_listener_errors() {
+		struct FailingInbound(Option<tokio_util::sync::CancellationToken>);
+		#[async_trait]
+		impl AbstractInbound<StubRouter> for FailingInbound {
+			fn tag(&self) -> &str {
+				"failing"
+			}
+
+			async fn listen(&self, _: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+				eyre::bail!("listener error")
+			}
+
+			async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, ready: crate::InboundReady) -> eyre::Result<()> {
+				if let Some(trigger) = &self.0 {
+					ready.signal();
+					trigger.cancelled().await;
+				}
+				self.listen(cb).await
+			}
+		}
+
+		for (started, failures) in [(false, 1), (true, 1), (false, usize::MAX), (true, usize::MAX)] {
+			let stats = Arc::new(StatsCollector::new());
+			let sink = Arc::new(FlakySink::failing(failures));
+			let release = Arc::new(Notify::new());
+			let gate = release.clone();
+			let trigger = tokio_util::sync::CancellationToken::new();
+			let fail_after_ready = started.then(|| trigger.clone());
+			let app = app_with_traffic(stats.clone(), sink.clone())
+				.add_inbound_with(move |hooks, ctx| SamplingInbound {
+					ctx,
+					stats: hooks.stats.unwrap(),
+					release: gate,
+				})
+				.add_inbound_with(move |_, _| FailingInbound(fail_after_ready));
+			let ctx = app.context().clone();
+			let run = tokio::spawn(app.run_with_ready(move || {
+				assert!(started);
+				trigger.cancel();
+			}));
+			ctx.token.cancelled().await;
+			release.notify_one();
+			let error = run.await.unwrap().unwrap_err();
+			let phase = if started { "exited unexpectedly" } else { "failed to start" };
+			assert_eq!(error.to_string(), format!("inbound 'failing' {phase}"));
+			assert_eq!(error.root_cause().to_string(), "listener error");
+			assert!(ctx.tasks.is_empty());
+			if failures == usize::MAX {
+				assert_eq!(sink.attempts(), FINAL_FLUSH_ATTEMPTS as usize);
+				assert_eq!(stats.snapshot_user(&UserId::from("alice")).unwrap().upload, 41);
+			} else {
+				assert_eq!(sink.attempts(), 2);
+				assert_eq!(sink.delivered_upload(), 41);
+				assert!(stats.snapshot().is_empty());
+			}
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn plugin_rollback_flushes_after_early_writers_exit() {
+		struct BrokenPlugin(Arc<StatsCollector>);
+		impl Plugin<StubRouter> for BrokenPlugin {
+			async fn build(self, app: App<StubRouter>) -> eyre::Result<App<StubRouter>> {
+				let token = app.context().token.clone();
+				app.context().tasks.spawn(async move {
+					token.cancelled().await;
+					self.0.record_upload(&UserId::from("alice"), 41);
+				});
+				eyre::bail!("build failed")
+			}
+		}
+		let stats = Arc::new(StatsCollector::new());
+		let sink = Arc::new(FlakySink::failing(0));
+		let result = app_with_traffic(stats.clone(), sink.clone())
+			.add_plugin(BrokenPlugin(stats))
+			.await;
+		assert_eq!(result.err().unwrap().to_string(), "build failed");
+		assert_eq!(sink.delivered_upload(), 41);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn stuck_sampler_and_periodic_submit_share_one_deadline() {
+		let stats = Arc::new(StatsCollector::new());
+		let user = UserId::from("alice");
+		stats.record_upload(&user, 11);
+		let sink = Arc::new(GatedSink::default());
+		let timeout = Duration::from_secs(5);
+		let app = App::new()
+			.set_router(StubRouter)
+			.set_stats_collector(stats.clone())
+			.set_traffic_sink(sink.clone())
+			.set_flush_interval(Duration::from_secs(1))
+			.set_shutdown_timeout(timeout)
+			.add_inbound_with(|hooks, ctx| SamplingInbound {
+				ctx,
+				stats: hooks.stats.unwrap(),
+				release: Arc::default(),
+			});
+		let ctx = app.context().clone();
+		let run = tokio::spawn(app.run());
+		sink.started.notified().await;
+		let start = Instant::now();
+		ctx.token.cancel();
+		stats.record_download(&user, 7);
+		tokio::time::sleep(Duration::from_secs(3)).await;
+		sink.release.notify_one();
+		let error = run.await.unwrap().unwrap_err();
+		assert!(error.to_string().contains("timed out draining"));
+		assert!(start.elapsed().abs_diff(timeout) < Duration::from_millis(10));
+		assert!(ctx.tasks.is_empty());
+		assert_eq!(*sink.delivered.lock().unwrap(), [(11, 0, 0)]);
+		assert_eq!(stats.snapshot_user(&user).unwrap().download, 7);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn timed_out_submissions_leave_unconfirmed_counters_in_the_collector() {
+		for periodic in [true, false] {
+			let stats = Arc::new(StatsCollector::new());
+			let sink = Arc::new(GatedSink::default());
+			let user = UserId::from("alice");
+			let timeout = Duration::from_secs(5);
+			let app = App::new()
+				.set_router(StubRouter)
+				.set_stats_collector(stats.clone())
+				.set_traffic_sink(sink.clone())
+				.set_shutdown_timeout(timeout);
+			let ctx = app.context().clone();
+			stats.record_bytes(&user, 11, 7);
+			if !periodic {
+				ctx.token.cancel();
+			}
+			let start = Instant::now();
+			let run = tokio::spawn(app.run());
+			sink.started.notified().await;
+			ctx.token.cancel();
+			stats.record_bytes(&user, 41, 73);
+			let error = run.await.unwrap().unwrap_err();
+			let phase = if periodic { "periodic" } else { "final" };
+			assert!(error.to_string().contains(&format!("during {phase} traffic submission")));
+			assert!(start.elapsed().abs_diff(timeout) < Duration::from_millis(10));
+			assert_eq!(*sink.attempts.lock().unwrap(), [(11, 7, 0)]);
+			let row = stats.snapshot_user(&user).unwrap();
+			assert_eq!((row.upload, row.download), (52, 80));
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn retry_backoff_cannot_extend_the_drain_deadline() {
+		let stats = Arc::new(StatsCollector::new());
+		let sink = Arc::new(FlakySink::always_failing());
+		let gate = Arc::new(Notify::new());
+		let release = gate.clone();
+		let timeout = Duration::from_millis(250);
+		let app = app_with_traffic(stats.clone(), sink.clone())
+			.set_shutdown_timeout(timeout)
+			.add_inbound_with(move |hooks, ctx| SamplingInbound {
+				ctx,
+				stats: hooks.stats.unwrap(),
+				release,
+			});
+		let ctx = app.context().clone();
+		let start = Instant::now();
+		let run = tokio::spawn(app.run_with_ready(move || ctx.token.cancel()));
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		gate.notify_one();
+		let error = run.await.unwrap().unwrap_err();
+		assert!(error.to_string().contains("waiting to retry"));
+		assert!(start.elapsed().abs_diff(timeout) < Duration::from_millis(10));
+		assert_eq!(sink.attempts(), 1);
+		assert_eq!(stats.snapshot_user(&UserId::from("alice")).unwrap().upload, 41);
 	}
 
 	/// Hold the captured hooks until normal cancellation.
@@ -714,21 +1031,12 @@ mod tests {
 		);
 	}
 
-	/// The historic coupling: without an explicit sampler cadence, the flush
-	/// interval still drives sampling, so existing callers keep their behavior.
 	#[tokio::test]
-	async fn flush_interval_still_drives_the_sampler_when_sample_interval_is_unset() {
+	async fn changing_report_frequency_keeps_the_default_sample_interval() {
 		let hooks = run_and_capture_hooks(App::new().set_router(StubRouter).set_flush_interval(Duration::from_secs(7))).await;
-
-		assert_eq!(
-			hooks.sample_interval,
-			Duration::from_secs(7),
-			"an unset sample interval must keep following the flush interval"
-		);
+		assert_eq!(hooks.sample_interval, Duration::from_secs(60));
 	}
 
-	/// Regression (W33): setting the flush interval must not silently move the
-	/// sampler once the sampler has its own cadence.
 	#[tokio::test]
 	async fn sample_interval_is_independent_of_the_flush_interval() {
 		let hooks = run_and_capture_hooks(
@@ -747,26 +1055,11 @@ mod tests {
 	}
 
 	#[test]
-	fn default_sample_interval_stays_at_sixty_seconds() {
-		assert_eq!(
-			App::<StubRouter>::new().sample_interval,
-			None,
-			"an unset sampler cadence is what preserves the historic flush-interval coupling"
-		);
-		assert_eq!(
-			App::<StubRouter>::new().flush_interval,
-			Duration::from_secs(60),
-			"the pre-W33 sampler cadence is the backward-compatible default"
-		);
-	}
-
-	#[test]
-	fn default_shutdown_timeout_stays_at_ten_seconds() {
-		assert_eq!(
-			App::<StubRouter>::new().shutdown_timeout,
-			Duration::from_secs(10),
-			"the pre-W31 hardcoded drain deadline is the backward-compatible default"
-		);
+	fn default_intervals_and_timeout() {
+		let app = App::<StubRouter>::new();
+		assert_eq!(app.sample_interval, Duration::from_secs(60));
+		assert_eq!(app.flush_interval, Duration::from_secs(60));
+		assert_eq!(app.shutdown_timeout, Duration::from_secs(10));
 	}
 
 	/// A task registered on the app's `TaskTracker` that never returns, so the
@@ -794,7 +1087,8 @@ mod tests {
 
 		let cancelled_at = std::time::Instant::now();
 		ctx.token.cancel();
-		run_handle.await.expect("run task panicked").expect("run failed");
+		let error = run_handle.await.expect("run task panicked").unwrap_err();
+		assert!(error.to_string().contains("timed out draining"));
 		let elapsed = cancelled_at.elapsed();
 
 		assert!(
@@ -842,7 +1136,7 @@ mod tests {
 		let stats = StatsCollector::new();
 		stats.record_upload(&UserId::from("alice"), 4096);
 
-		assert_eq!(flush_once(sink.as_ref(), &stats).await, FlushOutcome::Restored);
+		assert!(matches!(flush_once(sink.as_ref(), &stats).await, FlushOutcome::Restored(_)));
 		assert_eq!(sink.attempts(), 1, "the periodic flush must not retry in place");
 		assert_eq!(
 			stats
@@ -886,12 +1180,13 @@ mod tests {
 		let stats = Arc::new(StatsCollector::new());
 		stats.record_upload(&UserId::from("alice"), 4096);
 
-		let _hooks = run_and_capture_hooks(app_with_traffic(stats.clone(), sink.clone())).await;
+		let app = app_with_traffic(stats.clone(), sink.clone());
+		app.context().token.cancel();
+		let error = app.run().await.unwrap_err();
+		assert_eq!(error.root_cause().to_string(), "sink unavailable");
+		assert!(error.to_string().contains("final traffic flush failed"));
 
-		assert!(
-			sink.attempts() >= 2,
-			"the shutdown flush must retry before declaring the batch lost"
-		);
+		assert_eq!(sink.attempts(), FINAL_FLUSH_ATTEMPTS as usize);
 		assert_eq!(sink.delivered_upload(), 0);
 		let batch = stats.snapshot();
 		assert_eq!(batch.len(), 1, "the undeliverable batch must stay readable");

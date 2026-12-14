@@ -179,18 +179,15 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 		// stops the accept loop *and* winds down every spawned connection
 		// handler, whose `serve_connection` closes its QUIC connection on
 		// cancellation.
-		let root_cancel = self.cancel.clone();
-		// Track connection handlers so shutdown can wait for them to finish
-		// closing — `serve_connection` returns right after issuing
-		// `conn.close`, and waiting here keeps the tokio-quiche workers alive
-		// long enough to flush the CONNECTION_CLOSE frames before the caller
-		// drops the runtime.
+		let root_cancel = self.cancel.child_token();
+		// Each handler waits for the driver's final counters before returning.
 		let conn_tasks = tokio_util::task::TaskTracker::new();
 
 		info!("wind-tuic (quiche) listening loop started");
 
 		loop {
 			let conn = tokio::select! {
+				biased;
 				_ = root_cancel.cancelled() => {
 					info!("wind-tuic (quiche) inbound shutting down");
 					break;
@@ -234,6 +231,10 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 			);
 		}
 
+		drop(acceptor);
+		// An unexpected acceptor exit must also stop existing connections,
+		// without cancelling the parent and hiding the listener failure.
+		root_cancel.cancel();
 		conn_tasks.close();
 		conn_tasks.wait().await;
 

@@ -11,7 +11,13 @@
 //! (the reference behavior) and the replacement for the bespoke `wind-tuiche`
 //! driver.
 
-use std::{collections::HashMap, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+	collections::HashMap,
+	future::Future,
+	net::SocketAddr,
+	sync::{Arc, OnceLock},
+	time::Duration,
+};
 
 use eyre::Context as _;
 use moka::future::Cache;
@@ -19,7 +25,7 @@ use tokio::{
 	io::{AsyncRead, AsyncReadExt as _},
 	sync::{mpsc, watch},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument as _, error, info, warn};
 use uuid::Uuid;
 use wind_core::{
@@ -81,13 +87,14 @@ async fn spawn_logged(label: &str, fut: impl std::future::Future<Output = eyre::
 	}
 }
 
-fn spawn_connection_child<F>(cancel: CancellationToken, fut: F) -> tokio::task::JoinHandle<()>
+fn spawn_connection_child<F>(tasks: &TaskTracker, cancel: CancellationToken, fut: F) -> tokio::task::JoinHandle<()>
 where
 	F: Future<Output = ()> + Send + 'static,
 {
-	tokio::spawn(
+	tasks.spawn(
 		async move {
 			tokio::select! {
+				biased;
 				_ = cancel.cancelled() => {}
 				_ = fut => {}
 			}
@@ -124,6 +131,7 @@ async fn acceptor_loop<A, AccFut, HFut, AccFn, HFn>(
 {
 	loop {
 		let result = tokio::select! {
+			biased;
 			_ = cancel.cancelled() => return,
 			r = accept() => r,
 		};
@@ -142,7 +150,11 @@ async fn acceptor_loop<A, AccFut, HFut, AccFn, HFn>(
 				}
 				return;
 			}
-			Ok(v) => handle(v).await,
+			Ok(v) => tokio::select! {
+				biased;
+				_ = cancel.cancelled() => return,
+				_ = handle(v) => {}
+			},
 		}
 	}
 }
@@ -164,6 +176,9 @@ struct InboundCtx<C: QuicConnection> {
 	/// all live bridge tasks at once (used when the parent connection
 	/// terminates).
 	udp_root_cancel: CancellationToken,
+	/// Capture the baseline before publishing the identity. A short-lived
+	/// connection can close before the sampler observes authentication.
+	traffic_baseline: OnceLock<(u64, u64)>,
 	/// Downstream extensibility hooks (auth / stats / connection management).
 	hooks: InboundHooks,
 	/// Per-connection context handed to connection-management hooks.
@@ -513,6 +528,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 		fragment_gc,
 		conn,
 		conn_span,
+		traffic_baseline: OnceLock::new(),
 		auth: watch::Sender::new(AuthState::initial()),
 		users,
 		auth_timeout,
@@ -556,16 +572,9 @@ pub async fn serve_connection_with_gc<C, CB>(
 		);
 	}
 
-	// Per-user traffic sampler. A TUIC connection is exactly one authenticated
-	// user, so the QUIC connection's own wire counters are that user's traffic.
-	// Once authenticated, sample the byte counters periodically (and once more
-	// on close), recording deltas against the user — no per-stream/per-packet
-	// counting needed. Unauthenticated / h3-masquerade connections never bill.
-	if connection.hooks.stats.is_some() {
-		let ctx = connection.clone();
-		let sampler_cancel = cancel.clone();
-		tokio::spawn(run_traffic_sampler(ctx, sampler_cancel).in_current_span());
-	}
+	// Count accept loops as well as their children: an accept already in
+	// progress can still spawn a request-count writer during cancellation.
+	let requests = TaskTracker::new();
 
 	// One cancellation token shared by all acceptor tasks; fired after the
 	// parent loop exits so `InboundCtx` (with its per-connection UDP session
@@ -582,7 +591,8 @@ pub async fn serve_connection_with_gc<C, CB>(
 		let cb = callback.clone();
 		let dg_cancel = acceptor_cancel.clone();
 		let dg_task_cancel = dg_cancel.clone();
-		tokio::spawn(
+		let children = requests.clone();
+		requests.spawn(
 			async move {
 				acceptor_loop(
 					dg_cancel,
@@ -591,6 +601,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 					|datagram| {
 						let conn = conn.clone();
 						let cb = cb.clone();
+						let children = &children;
 						let task_cancel = dg_task_cancel.clone();
 						async move {
 							if datagram.len() < 2 || !is_tuic_prefix([datagram[0], datagram[1]]) {
@@ -598,6 +609,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 							}
 							if conn.is_authenticated() {
 								spawn_connection_child(
+									children,
 									task_cancel,
 									spawn_logged("Datagram", handle_datagram(conn, datagram, cb)),
 								);
@@ -623,7 +635,8 @@ pub async fn serve_connection_with_gc<C, CB>(
 		let uni_cancel = acceptor_cancel.clone();
 		let uni_task_cancel = uni_cancel.clone();
 		let h3 = h3.clone();
-		tokio::spawn(
+		let children = requests.clone();
+		requests.spawn(
 			async move {
 				acceptor_loop(
 					uni_cancel,
@@ -633,9 +646,10 @@ pub async fn serve_connection_with_gc<C, CB>(
 						let conn = conn.clone();
 						let cb = cb.clone();
 						let h3 = h3.clone();
+						let children = &children;
 						let task_cancel = uni_task_cancel.clone();
 						async move {
-							spawn_connection_child(task_cancel, async move {
+							spawn_connection_child(children, task_cancel, async move {
 								let mut recv = recv;
 								let Some(prefix) = read_prefix(&mut recv).await else { return };
 								let recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
@@ -663,7 +677,8 @@ pub async fn serve_connection_with_gc<C, CB>(
 		let bi_cancel = acceptor_cancel.clone();
 		let bi_task_cancel = bi_cancel.clone();
 		let h3 = h3.clone();
-		tokio::spawn(
+		let children = requests.clone();
+		requests.spawn(
 			async move {
 				acceptor_loop(
 					bi_cancel,
@@ -673,9 +688,10 @@ pub async fn serve_connection_with_gc<C, CB>(
 						let conn = conn.clone();
 						let cb = cb.clone();
 						let h3 = h3.clone();
+						let children = &children;
 						let task_cancel = bi_task_cancel.clone();
 						async move {
-							spawn_connection_child(task_cancel, async move {
+							spawn_connection_child(children, task_cancel, async move {
 								let mut recv = recv;
 								let Some(prefix) = read_prefix(&mut recv).await else { return };
 								let recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
@@ -702,20 +718,28 @@ pub async fn serve_connection_with_gc<C, CB>(
 		);
 	}
 
-	// Exit on either server shutdown or peer disconnect.
-	tokio::select! {
-		_ = cancel.cancelled() => {
-			connection.conn.close(0, b"server shutdown");
-			info!("connection closed by server shutdown");
+	let drain = async {
+		// Exit on either server shutdown or peer disconnect.
+		tokio::select! {
+			_ = cancel.cancelled() => {
+				connection.conn.close(0, b"server shutdown");
+				info!("connection closed by server shutdown");
+			}
+			_ = connection.conn.closed() => {
+				info!("connection closed");
+			}
 		}
-		_ = connection.conn.closed() => {
-			info!("connection closed");
-		}
-	}
-	// Revoke outstanding credential turns before any asynchronous UDP cleanup.
-	connection.finish_authentication();
-	acceptor_cancel.cancel();
-	connection.udp_root_cancel.cancel();
+		// Revoke outstanding credential turns before any asynchronous UDP
+		// cleanup.
+		connection.finish_authentication();
+		acceptor_cancel.cancel();
+		connection.udp_root_cancel.cancel();
+		requests.close();
+		requests.wait().await;
+	};
+	// Both providers wait for the connection handler. Keep the sampler in
+	// that same future, including during rollback and peer disconnect.
+	tokio::join!(drain, run_traffic_sampler(&connection));
 	connection.udp_sessions.invalidate_all();
 	connection.udp_sessions.run_pending_tasks().await;
 
@@ -726,18 +750,17 @@ pub async fn serve_connection_with_gc<C, CB>(
 	}
 }
 
-/// Once authenticated, periodically sample the QUIC connection's wire byte
-/// counters and record the deltas as this user's traffic. Runs until the
-/// connection closes or `cancel` fires, doing a final sample on the way out.
-async fn run_traffic_sampler<C: QuicConnection>(ctx: Arc<InboundCtx<C>>, cancel: CancellationToken) {
-	if !ensure_authed(&ctx).await {
-		return; // unauthenticated / h3 masquerade — not billed
-	}
-	let Some(stats) = ctx.hooks.stats.clone() else { return };
+/// Only authenticated TUIC connections have a billable identity. A local
+/// close can be asynchronous: quiche publishes its last counters immediately
+/// before waking `closed()`, not when the cancellation token fires.
+async fn run_traffic_sampler<C: QuicConnection>(ctx: &InboundCtx<C>) {
+	let Some(stats) = &ctx.hooks.stats else { return };
+	let mut auth = ctx.auth.subscribe();
+	let _ = auth.wait_for(|state| !matches!(state, AuthState::Pending { .. })).await;
 	let Some(user) = ctx.user() else { return };
-
-	// Snap the cursor at auth time so pre-auth handshake bytes are not billed.
-	let mut cursor = ctx.conn.byte_stats().await.unwrap_or((0, 0));
+	let Some(mut cursor) = ctx.traffic_baseline.get().copied() else {
+		return;
+	};
 
 	let mut tick = tokio::time::interval(ctx.hooks.sample_interval);
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -745,35 +768,22 @@ async fn run_traffic_sampler<C: QuicConnection>(ctx: Arc<InboundCtx<C>>, cancel:
 
 	loop {
 		tokio::select! {
-			_ = tick.tick() => sample_once(&ctx, &stats, &user, &mut cursor).await,
-			_ = ctx.conn.closed() => {
-				sample_once(&ctx, &stats, &user, &mut cursor).await;
-				break;
-			}
-			_ = cancel.cancelled() => {
-				sample_once(&ctx, &stats, &user, &mut cursor).await;
-				break;
-			}
+			biased;
+			_ = ctx.conn.closed() => break,
+			_ = tick.tick() => sample_once(ctx, stats, &user, &mut cursor).await,
 		}
 	}
+	sample_once(ctx, stats, &user, &mut cursor).await;
 }
 
 /// Read the connection's `(sent, recv)` wire counters and record the delta
 /// since `cursor` as download/upload for `user`, then advance the cursor.
-async fn sample_once<C: QuicConnection>(
-	ctx: &Arc<InboundCtx<C>>,
-	stats: &StatsCollector,
-	user: &UserId,
-	cursor: &mut (u64, u64),
-) {
+async fn sample_once<C: QuicConnection>(ctx: &InboundCtx<C>, stats: &StatsCollector, user: &UserId, cursor: &mut (u64, u64)) {
 	if let Some((sent, recv)) = ctx.conn.byte_stats().await {
 		let download = sent.saturating_sub(cursor.0);
 		let upload = recv.saturating_sub(cursor.1);
-		if upload > 0 {
-			stats.record_upload(user, upload);
-		}
-		if download > 0 {
-			stats.record_download(user, download);
+		if upload > 0 || download > 0 {
+			stats.record_bytes(user, upload, download);
 		}
 		*cursor = (sent, recv);
 	}
@@ -1015,6 +1025,10 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 		return Ok(());
 	}
 
+	if connection.hooks.stats.is_some() {
+		let baseline = connection.conn.byte_stats().await.unwrap_or_default();
+		let _ = connection.traffic_baseline.set(baseline);
+	}
 	if attempt.publish_identity(user.clone()) {
 		connection.conn_span.record("user", tracing::field::display(&user));
 		info!(uuid = %uuid, "authenticated");
@@ -1355,6 +1369,7 @@ pub(super) mod tests {
 	pub(crate) struct DummyConn {
 		blocked_uni: Option<CancellationToken>,
 		obs: Option<Arc<ConnObservations>>,
+		traffic: Option<Arc<TestTraffic>>,
 	}
 
 	impl DummyConn {
@@ -1410,6 +1425,16 @@ pub(super) mod tests {
 		}
 
 		async fn accept_uni(&self) -> Result<Self::RecvStream, QuicError> {
+			if let Some(traffic) = &self.traffic
+				&& !traffic.auth_sent.swap(true, Ordering::SeqCst)
+			{
+				use tokio::io::AsyncWriteExt;
+				let (mut tx, rx) = DummyQuicStream::pair();
+				tx.write_all(&[5, CommandTag::Auth as u8]).await.unwrap();
+				tx.write_all(traffic.user.as_bytes()).await.unwrap();
+				tx.write_all(&[0xAB; 32]).await.unwrap();
+				return Ok(rx);
+			}
 			future::pending().await
 		}
 
@@ -1441,6 +1466,9 @@ pub(super) mod tests {
 		}
 
 		fn close(&self, code: u32, reason: &[u8]) {
+			if let Some(traffic) = &self.traffic {
+				traffic.closing.notify_one();
+			}
 			if let Some(obs) = &self.obs {
 				obs.closes
 					.lock()
@@ -1450,7 +1478,86 @@ pub(super) mod tests {
 		}
 
 		async fn closed(&self) {
-			future::pending::<()>().await;
+			if let Some(traffic) = &self.traffic {
+				traffic.closed.cancelled().await;
+			} else {
+				future::pending::<()>().await;
+			}
+		}
+
+		async fn byte_stats(&self) -> Option<(u64, u64)> {
+			let traffic = self.traffic.as_ref()?;
+			if traffic.closed.is_cancelled() {
+				traffic.sampling.notify_one();
+				traffic.release.notified().await;
+				Some((83, 61))
+			} else {
+				traffic.baseline.notify_one();
+				Some((10, 20))
+			}
+		}
+	}
+
+	#[derive(Default)]
+	struct TestTraffic {
+		user: Uuid,
+		auth_sent: AtomicBool,
+		baseline: Notify,
+		closing: Notify,
+		closed: CancellationToken,
+		sampling: Notify,
+		release: Notify,
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn connection_waits_for_final_wire_counters() {
+		for peer_close in [false, true] {
+			let traffic = Arc::new(TestTraffic {
+				user: Uuid::new_v4(),
+				..Default::default()
+			});
+			let conn = DummyConn {
+				traffic: Some(traffic.clone()),
+				..Default::default()
+			};
+			let stats = Arc::new(StatsCollector::new());
+			let cancel = CancellationToken::new();
+			let mut task = tokio::spawn(serve_connection(
+				conn,
+				"127.0.0.1:12345".parse().unwrap(),
+				Arc::new(HashMap::from([(traffic.user, String::new())])),
+				Duration::from_secs(5),
+				HangingUdpCallback {
+					started: Arc::default(),
+					dropped: Arc::default(),
+					was_dropped: Arc::default(),
+				},
+				cancel.clone(),
+				None,
+				InboundHooks {
+					stats: Some(stats.clone()),
+					..Default::default()
+				},
+				None,
+				Arc::from("test"),
+			));
+			let limit = Duration::from_secs(1);
+			tokio::time::timeout(limit, traffic.baseline.notified()).await.unwrap();
+			if !peer_close {
+				cancel.cancel();
+				tokio::time::timeout(limit, traffic.closing.notified()).await.unwrap();
+				assert!(
+					tokio::time::timeout(limit, &mut task).await.is_err(),
+					"driver is still closing"
+				);
+			}
+			traffic.closed.cancel();
+			tokio::time::timeout(limit, traffic.sampling.notified()).await.unwrap();
+			assert!(tokio::time::timeout(limit, &mut task).await.is_err(), "final read is blocked");
+			traffic.release.notify_one();
+			tokio::time::timeout(limit, task).await.unwrap().unwrap();
+			let row = stats.snapshot_user(&UserId::from(traffic.user)).unwrap();
+			assert_eq!((row.upload, row.download), (41, 73));
 		}
 	}
 
@@ -1481,7 +1588,7 @@ pub(super) mod tests {
 		let task = {
 			let dropped = dropped.clone();
 			let was_dropped = was_dropped.clone();
-			spawn_connection_child(cancel.clone(), async move {
+			spawn_connection_child(&TaskTracker::new(), cancel.clone(), async move {
 				let _guard = NotifyOnDrop { dropped, was_dropped };
 				future::pending::<()>().await;
 			})
@@ -1554,6 +1661,7 @@ pub(super) mod tests {
 			},
 			conn: DummyConn::default(),
 			conn_span: tracing::Span::none(),
+			traffic_baseline: OnceLock::new(),
 			auth: watch::Sender::new(AuthState::Authenticated(UserId::from("test-user"))),
 			users: Arc::new(HashMap::new()),
 			auth_timeout: Duration::from_secs(1),
@@ -2029,6 +2137,7 @@ pub(super) mod tests {
 			fragment_gc: FragmentGc::default(),
 			conn,
 			conn_span: tracing::Span::none(),
+			traffic_baseline: OnceLock::new(),
 			auth: watch::Sender::new(AuthState::initial()),
 			users: Arc::new(HashMap::new()),
 			auth_timeout: Duration::from_secs(1),

@@ -168,12 +168,14 @@ pub trait ConnectionHooks: Send + Sync + 'static {
 	async fn on_disconnect(&self, _info: &ConnInfo, _user: Option<&UserId>) {}
 }
 
-/// Receives periodic batches of per-user traffic from the flush task.
+/// Receives periodic and final batches of per-user traffic.
 #[async_trait]
 pub trait TrafficSink: Send + Sync + 'static {
-	/// Submit one flush cycle's batch. On `Err`, the flush task `restore`s the
-	/// batch: the periodic flush rolls it into the next cycle, and the final
-	/// shutdown flush retries it in place, since no later cycle will run.
+	/// Return `Ok` to acknowledge the batch. On `Err`, the application restores
+	/// the batch for the next cycle or a bounded shutdown retry. If the shared
+	/// shutdown deadline interrupts submission, the unconfirmed batch stays
+	/// in the collector. A sink that commits before acknowledging may need
+	/// its own deduplication if the caller replays those counters.
 	async fn submit(&self, batch: Vec<UserTraffic>) -> eyre::Result<()>;
 }
 

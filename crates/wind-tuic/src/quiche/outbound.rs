@@ -959,6 +959,125 @@ mod tests {
 			Ok(echoed.payload)
 		}
 
+		// Leave the stream open and both intervals far in the future. Only the
+		// server's shutdown path can deliver the post-authentication echo
+		// bytes.
+		#[tokio::test]
+		async fn app_flushes_active_tuic_connection_on_shutdown() -> eyre::Result<()> {
+			use wind_core::{App, StatsCollector, TrafficSink, UserTraffic};
+
+			#[derive(Default)]
+			struct Sink(std::sync::Mutex<Vec<UserTraffic>>);
+			#[async_trait]
+			impl TrafficSink for Sink {
+				async fn submit(&self, batch: Vec<UserTraffic>) -> eyre::Result<()> {
+					self.0.lock().unwrap().extend(batch);
+					Ok(())
+				}
+			}
+
+			for backend in [
+				"quiche",
+				#[cfg(feature = "quinn")]
+				"quinn",
+			] {
+				let dir = tempfile::tempdir()?;
+				let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+				let user = Uuid::new_v4();
+				let password = "test-password";
+				let users = std::collections::HashMap::from([(user, password.to_owned())]);
+				let stats = Arc::new(StatsCollector::new());
+				let sink = Arc::new(Sink::default());
+				let (tx, mut rx) = tokio::sync::watch::channel(None);
+				let app = App::new()
+					.set_router(ForwardRouter)
+					.add_outbound("default", Arc::new(EchoOutbound))
+					.set_stats_collector(stats.clone())
+					.set_traffic_sink(sink.clone())
+					.set_flush_interval(Duration::from_secs(3600));
+				let listen_addr = "127.0.0.1:0".parse()?;
+				let app = match backend {
+					#[cfg(feature = "quinn")]
+					"quinn" => {
+						use crate::quinn::inbound::{TlsProvider, TuicInbound, TuicInboundOpts};
+						let tls = TlsProvider::Files {
+							certificate: vec![cert.cert.into()],
+							private_key: rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+						};
+						app.add_inbound_with(move |hooks, ctx| {
+							TuicInbound::new(
+								ctx,
+								TuicInboundOpts {
+									listen_addr,
+									tls,
+									users,
+									hooks,
+									bound_addr: Some(tx),
+									..Default::default()
+								},
+							)
+						})
+					}
+					_ => {
+						let cert_path = dir.path().join("cert.pem");
+						let key_path = dir.path().join("key.pem");
+						let pem = cert.cert.pem();
+						let key = cert.signing_key.serialize_pem();
+						std::fs::write(&cert_path, &pem)?;
+						std::fs::write(&key_path, &key)?;
+						let store = wind_quic::quiche::CertStore::from_pem(pem.as_bytes(), key.as_bytes())?;
+						app.add_inbound_with(move |hooks, ctx| {
+							crate::quiche::TuicheInbound::new(
+								listen_addr,
+								users,
+								ConnectionOpts::default(),
+								cert_path.to_string_lossy().into_owned(),
+								key_path.to_string_lossy().into_owned(),
+								store,
+								ctx.token.clone(),
+								None,
+								hooks,
+								None,
+								Arc::from("test"),
+								Some(tx),
+							)
+						})
+					}
+				};
+				let ctx = app.context().clone();
+				let run = tokio::spawn(app.run());
+				tokio::time::timeout(Duration::from_secs(15), async {
+					let addr = rx.wait_for(Option::is_some).await?.unwrap();
+					let client = client_builder(addr, user, password, TransportUdpRelayMode::Datagram)
+						.reconnect(no_reconnect())
+						.build()
+						.await?;
+					client.start_poll().await?;
+					let mut io = client.connect_tcp(&TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 80)).await?;
+					for _ in 0..2 {
+						io.write_all(b"echo").await?;
+						io.flush().await?;
+						let mut buf = [0; 4];
+						io.read_exact(&mut buf).await?;
+						assert_eq!(&buf, b"echo");
+					}
+					assert!(sink.0.lock().unwrap().is_empty());
+					ctx.token.cancel();
+					run.await??;
+					client.close();
+					Ok::<_, eyre::Report>(())
+				})
+				.await??;
+				assert!(ctx.tasks.is_empty() && stats.snapshot().is_empty(), "{backend}");
+				let rows = sink.0.lock().unwrap();
+				assert_eq!(rows.len(), 1, "{backend}");
+				assert_eq!(rows[0].user_id, wind_core::UserId::from(user));
+				assert_eq!(rows[0].request_count, 1);
+				assert!(rows[0].upload >= 4 && rows[0].download >= 4, "{backend}");
+			}
+			Ok(())
+		}
+
 		#[tokio::test]
 		async fn quiche_outbound_tcp_roundtrip() -> eyre::Result<()> {
 			let uuid = Uuid::new_v4();

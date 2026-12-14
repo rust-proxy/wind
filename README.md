@@ -117,6 +117,8 @@ For library users, `AclEngine` checks each UDP destination while keeping the fir
 
 Use `TunnelTcpInbound::bind` to reserve a port during setup or `from_socket` to supply a bound socket.
 
+[`App::set_flush_interval` and `App::set_sample_interval`](crates/wind-core/src/app.rs) now operate independently. Both default to 60 seconds. Set both to keep the same custom interval. `App::run` and `run_with_ready` return an error if shutdown times out or the final traffic report exhausts its retries. Earlier application errors take precedence.
+
 ## GeoData matching
 
 `GEOSITE,media@ads@cn,REJECT` and `reject(geosite:media@ads@cn)` select rules in `media` that carry both keys on the same domain entry. Keys match regardless of ASCII case or stored value. `!cn` is a literal key. The bare tag `media` includes all entries.
