@@ -704,7 +704,7 @@ mod tests {
 			..Default::default()
 		};
 		let inbound = TuicInbound::new(ctx.clone(), opts);
-		let dispatcher = Dispatcher::new(TestRouter);
+		let dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 		let listener = tokio::spawn(async move { inbound.listen(&dispatcher).await });
 		let cancel = ctx.token.clone();
 

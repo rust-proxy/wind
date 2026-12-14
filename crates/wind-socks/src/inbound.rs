@@ -26,6 +26,9 @@ use wind_core::{
 
 use crate::wire;
 
+#[cfg(test)]
+mod tests;
+
 pub struct SocksInboundOpt {
 	/// Bind on address address. eg. `127.0.0.1:1080`
 	pub listen_addr: SocketAddr,
@@ -470,20 +473,21 @@ async fn handle_session<C: InboundCallback>(
 				tx: tx_to_out,
 				rx: rx_from_out,
 			};
-			let udp = match (stats, stats_user) {
-				(Some(s), Some(u)) => count_udp(udp, s, u),
-				_ => udp,
-			};
 			let relay = UdpStream {
 				tx: tx_to_in,
 				rx: rx_from_in,
 			};
-			tokio::select! {
-				_ = stream.read_u8() => {}
-				// A callback can hand its channels to a worker and return successfully.
-				// The relay then lives until a channel or the control socket closes.
-				Err(error) = cb.handle_udpstream(ctx, udp) => return Err(error),
-				res = crate::udp::serve_udp_with_client_limit(socket.into(), relay, Some(expected_client_ip), max_packet_size) => res?,
+			let serve = |udp| async move {
+				tokio::select! {
+					_ = stream.read_u8() => Ok(()),
+					// A successful callback may have handed its channels to a worker.
+					Err(error) = cb.handle_udpstream(ctx, udp) => Err(error),
+					res = crate::udp::serve_udp_with_client_limit(socket.into(), relay, Some(expected_client_ip), max_packet_size) => Ok(res?),
+				}
+			};
+			match (stats, stats_user) {
+				(Some(s), Some(u)) => count_udp(udp, s, u, serve).await?,
+				_ => serve(udp).await?,
 			}
 		}
 		_ => wire::write_command(&mut stream, 7, &bound).await?,
@@ -491,40 +495,42 @@ async fn handle_session<C: InboundCallback>(
 	Ok(())
 }
 
-/// Interpose counting forwarders on a callback-facing [`UdpStream`]: payloads
-/// the callback reads (client→proxy) are recorded as upload, payloads it writes
-/// (proxy→client) as download. Used only when SOCKS5 stats are enabled — the
-/// default path keeps the raw channels with zero overhead. The forwarder tasks
-/// exit when either side closes its channel.
-fn count_udp(stream: UdpStream, stats: Arc<StatsCollector>, user: UserId) -> UdpStream {
-	let UdpStream {
-		tx: inner_tx,
-		rx: mut inner_rx,
-	} = stream;
-	let (cb_tx, mut cb_tx_rx) = mpsc::channel::<UdpPacket>(100); // callback writes here (download)
-	let (up_tx, cb_rx) = mpsc::channel::<UdpPacket>(100); // callback reads here (upload)
-
-	// download: callback → client.
-	let dl_stats = stats.clone();
-	let dl_user = user.clone();
-	tokio::spawn(async move {
-		while let Some(pkt) = cb_tx_rx.recv().await {
-			dl_stats.record_download(&dl_user, pkt.payload.len() as u64);
-			if inner_tx.send(pkt).await.is_err() {
-				break;
+/// Poll both directions inside the tracked connection. Ending or cancelling
+/// the association drops even a blocked send before the disconnect hook runs.
+async fn count_udp<F: Future>(
+	stream: UdpStream,
+	stats: Arc<StatsCollector>,
+	user: UserId,
+	serve: impl FnOnce(UdpStream) -> F,
+) -> F::Output {
+	async fn forward(mut rx: mpsc::Receiver<UdpPacket>, tx: mpsc::Sender<UdpPacket>, record: impl Fn(u64)) {
+		loop {
+			let packet = tokio::select! {
+				_ = tx.closed() => return,
+				packet = rx.recv() => packet,
+			};
+			let Some(packet) = packet else { return };
+			// Count payload bytes on receipt, even if forwarding then blocks.
+			record(packet.payload.len() as u64);
+			if tx.send(packet).await.is_err() {
+				return;
 			}
 		}
-	});
+	}
 
-	// upload: client → callback.
-	tokio::spawn(async move {
-		while let Some(pkt) = inner_rx.recv().await {
-			stats.record_upload(&user, pkt.payload.len() as u64);
-			if up_tx.send(pkt).await.is_err() {
-				break;
-			}
-		}
-	});
-
-	UdpStream { tx: cb_tx, rx: cb_rx }
+	let (tx, download) = mpsc::channel(100);
+	let (upload, rx) = mpsc::channel(100);
+	let session = serve(UdpStream { tx, rx });
+	tokio::pin!(session);
+	let counters = async {
+		tokio::join!(
+			forward(stream.rx, upload, |n| stats.record_upload(&user, n)),
+			forward(download, stream.tx, |n| stats.record_download(&user, n)),
+		);
+	};
+	tokio::select! {
+		result = &mut session => result,
+		// The relay can still have queued replies to send.
+		() = counters => session.await,
+	}
 }

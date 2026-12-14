@@ -13,7 +13,7 @@ use wind_base::{
 	load_balance::{LoadBalanceOpts, LoadBalanceOutbound},
 	tunnel::{TunnelTcpInbound, TunnelUdpInbound},
 };
-use wind_core::{AbstractInbound, App, AppContext, Dispatcher, InboundHooks, Outbound, Plugin, Router, RunningInbound};
+use wind_core::{AbstractInbound, App, AppContext, Dispatcher, InboundHooks, Outbound, Plugin, Router};
 use wind_naive::NaiveOutbound;
 use wind_socks::{action::SocksOutbound, inbound::SocksInbound};
 use wind_tuic::quinn::outbound::TuicOutbound;
@@ -98,16 +98,12 @@ impl Plugin<WindRouter> for WindPlugin {
 				&& let Some(name) = &ib.outbound
 				&& let Some(outbound) = handlers.get(name)
 			{
-				let scope = Arc::new(AppContext {
-					tasks: ctx.tasks.clone(),
-					token: ctx.token.child_token(),
-				});
+				let scope = ctx.child();
 				let inbound = bind_tunnel(tunnel, scope.token.clone())?;
-				let mut dispatcher = Dispatcher::new(WindRouter::Default(DefaultRouter { default: name.clone() }))
-					.context(scope.clone())
-					.with_tls_sniffer(self.cfg.sniffer.clone());
+				let router = WindRouter::Default(DefaultRouter { default: name.clone() });
+				let mut dispatcher = Dispatcher::new(router, scope).with_tls_sniffer(self.cfg.sniffer.clone());
 				dispatcher.add_handler(name.clone(), outbound.clone());
-				app = app.own_running_inbound(RunningInbound::start(scope, inbound, dispatcher.with_outbound(name.clone())?));
+				app = app.own_running_inbound(dispatcher.with_outbound(name.clone())?.start_inbound(inbound));
 				continue;
 			}
 			inbounds.push(ib);
@@ -434,6 +430,8 @@ outbounds:
 				let name_len = usize::from(packet[4]);
 				assert_eq!(&packet[5..5 + name_len], b"proxy-only.invalid");
 				assert!(size > 7 + name_len, "expected QUIC handshake payload");
+				// The TUIC supervisor has not started yet.
+				assert_eq!(ctx.tasks.len(), 2, "early tunnel and UDP replay must share the app tracker");
 				eyre::Ok(())
 			};
 			tokio::select! {

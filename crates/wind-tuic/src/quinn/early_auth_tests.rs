@@ -144,7 +144,7 @@ async fn run(with_initial: bool) {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	let target_tcp = tokio::net::TcpListener::bind(local).await.unwrap();
 	let dest = target_tcp.local_addr().unwrap();
-	let mut dispatcher = Dispatcher::new(TestRouter).context(ctx.clone());
+	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(latency::Forwarder(dest)));
 	let exercise = async {
 		address.changed().await.unwrap();
@@ -447,7 +447,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 	let echo = tokio::net::TcpListener::bind(local).await.unwrap();
 	let dest = echo.local_addr().unwrap();
 	let target = wind_core::types::TargetAddr::from(dest);
-	let mut dispatcher = Dispatcher::new(TestRouter).context(ctx.clone());
+	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(latency::Forwarder(dest)));
 	let exercise = async {
 		address.changed().await.unwrap();

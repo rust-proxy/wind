@@ -94,7 +94,7 @@ pub trait Router: Send + Sync + 'static {
 /// # Construction
 ///
 /// ```ignore
-/// let mut dispatcher = Dispatcher::new(my_router);
+/// let mut dispatcher = Dispatcher::new(my_router, Default::default());
 /// dispatcher.add_handler("default", Arc::new(DirectOutbound::new(/* ... */)));
 /// dispatcher.add_handler("socks5", Arc::new(SocksOutbound::new(/* ... */)));
 /// ```
@@ -105,37 +105,24 @@ pub struct Dispatcher<R: Router> {
 	handlers: Arc<HashMap<String, Arc<dyn Outbound>>>,
 	fixed_outbound: Option<String>,
 	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
-	/// Owner of the dispatcher's internal tasks. Without one, dispatcher-local
-	/// helper tasks are detached (see [`Dispatcher::context`]).
 	context: Arc<AppContext>,
 }
 
 impl<R: Router> Dispatcher<R> {
-	/// Create a new dispatcher with the given router and no handlers yet.
-	pub fn new(router: R) -> Self {
+	/// Use the listener's task tracker and cancellation token for all flows.
+	/// An independent caller can supply a dedicated [`AppContext`].
+	pub fn new(router: R, context: Arc<AppContext>) -> Self {
 		Self {
 			router: Arc::new(router),
 			handlers: Arc::new(HashMap::new()),
 			fixed_outbound: None,
 			sniffer: None,
-			context: Arc::new(AppContext::default()),
+			context,
 		}
 	}
 
 	pub fn with_tls_sniffer(mut self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) -> Self {
 		self.sniffer = sniffer;
-		self
-	}
-
-	/// Attach the application context that owns this dispatcher's internal
-	/// tasks, so graceful shutdown drains them like any other task.
-	///
-	/// Pass the same context the inbound driving this dispatcher was built
-	/// with. Without this call the dispatcher owns a private context whose
-	/// tasks are never drained by `App::run`; they are still all
-	/// self-terminating, so this is a shutdown-timing gap rather than a leak.
-	pub fn context(mut self, ctx: Arc<AppContext>) -> Self {
-		self.context = ctx;
 		self
 	}
 
@@ -146,6 +133,14 @@ impl<R: Router> Dispatcher<R> {
 	/// is not otherwise registered.
 	pub fn add_handler(&mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) {
 		Arc::make_mut(&mut self.handlers).insert(name.into(), handler);
+	}
+
+	/// Start a transport dependency before [`App::run`](crate::App::run).
+	/// Build this dispatcher with [`AppContext::child`]. Dropping the owner
+	/// cancels that scope, including UDP replay tasks.
+	pub fn start_inbound(self, inbound: impl crate::AbstractInbound<R>) -> crate::RunningInbound {
+		let ctx = self.context.clone();
+		crate::RunningInbound::spawn(&ctx, Box::new(inbound), self, Some(ctx.token.clone()))
 	}
 
 	/// Derive an inbound-specific dispatcher that bypasses the router.
@@ -372,7 +367,6 @@ mod tests {
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	use async_trait::async_trait;
-	use tokio::sync::oneshot;
 
 	use super::*;
 	use crate::{hooks::Protocol, rule::NetworkType, types::TargetAddr};
@@ -447,7 +441,10 @@ mod tests {
 	async fn fixed_outbound_bypasses_router_without_default_fallback() -> eyre::Result<()> {
 		let selected = Arc::new(MockHandler::new());
 		let fallback = Arc::new(MockHandler::new());
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Reject("router must be bypassed".into())));
+		let mut dispatcher = Dispatcher::new(
+			StubRouter::new(RouteAction::Reject("router must be bypassed".into())),
+			Default::default(),
+		);
 		dispatcher.add_handler("selected", selected.clone());
 		dispatcher.add_handler("default", fallback.clone());
 		assert!(dispatcher.with_outbound("missing").is_err());
@@ -478,7 +475,7 @@ mod tests {
 		let proxy_handler = Arc::new(MockHandler::new());
 		let default_handler = Arc::new(MockHandler::new());
 
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("proxy_out".into())));
+		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("proxy_out".into())), Default::default());
 		dispatcher.add_handler("proxy_out", proxy_handler.clone());
 		dispatcher.add_handler("default", default_handler.clone());
 
@@ -495,7 +492,7 @@ mod tests {
 	async fn dispatcher_routes_udp_to_correct_handler() {
 		let handler = Arc::new(MockHandler::new());
 
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("relay".into())));
+		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("relay".into())), Default::default());
 		dispatcher.add_handler("relay", handler.clone());
 
 		let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -520,7 +517,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatcher_rejects_connection() {
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Reject("blocked by test".into())));
+		let mut dispatcher = Dispatcher::new(
+			StubRouter::new(RouteAction::Reject("blocked by test".into())),
+			Default::default(),
+		);
 		dispatcher.add_handler("default", Arc::new(MockHandler::new()));
 
 		let (client, _server) = tokio::io::duplex(1024);
@@ -534,7 +534,10 @@ mod tests {
 	#[tokio::test]
 	async fn dispatcher_fallback_to_default_handler() {
 		let default_handler = Arc::new(MockHandler::new());
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("special_out".into())));
+		let mut dispatcher = Dispatcher::new(
+			StubRouter::new(RouteAction::Forward("special_out".into())),
+			Default::default(),
+		);
 		dispatcher.add_handler("default", default_handler.clone());
 
 		let (client, _server) = tokio::io::duplex(1024);
@@ -549,7 +552,10 @@ mod tests {
 		// Router returns a name that isn't registered — should fall back to
 		// "default"
 		let default_handler = Arc::new(MockHandler::new());
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("nonexistent_handler".into())));
+		let mut dispatcher = Dispatcher::new(
+			StubRouter::new(RouteAction::Forward("nonexistent_handler".into())),
+			Default::default(),
+		);
 		dispatcher.add_handler("default", default_handler.clone());
 
 		let (client, _server) = tokio::io::duplex(1024);
@@ -562,7 +568,7 @@ mod tests {
 	#[tokio::test]
 	async fn dispatcher_no_handler_returns_error() {
 		// No handlers registered at all — should error
-		let dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("missing".into())));
+		let dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("missing".into())), Default::default());
 
 		let (client, _server) = tokio::io::duplex(1024);
 		let result = dispatcher
@@ -571,112 +577,80 @@ mod tests {
 		assert!(result.is_err());
 	}
 
-	/// Signals the test once the replayed first packet arrives, then keeps the
-	/// session open until the test flips `open` to `false`. That gives the
-	/// replay task a well-defined end: it stops when this handler drops its
-	/// receiver.
-	struct SignalThenEnd {
-		seen: std::sync::Mutex<Option<oneshot::Sender<()>>>,
-		open: Arc<AtomicBool>,
-	}
+	/// Keep the outbound channels alive independently of the dispatch future.
+	struct Handoff(tokio::sync::mpsc::UnboundedSender<UdpStream>);
 
 	#[async_trait]
-	impl Outbound for SignalThenEnd {
-		async fn handle_tcp(&self, _ctx: FlowContext, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-			Ok(())
+	impl Outbound for Handoff {
+		async fn handle_tcp(&self, _: FlowContext, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+			unreachable!()
 		}
 
-		async fn handle_udp(&self, _ctx: FlowContext, mut stream: UdpStream) -> eyre::Result<()> {
-			let packet = stream.rx.recv().await.expect("the replay task must deliver the first packet");
-			assert_eq!(
-				packet.target,
-				TargetAddr::Domain("drain.example".into(), 53),
-				"the replayed packet must be the one the session was routed on"
-			);
-			if let Some(seen) = self.seen.lock().unwrap().take() {
-				let _ = seen.send(());
-			}
-			while self.open.load(Ordering::Relaxed) {
-				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-			}
-			// Dropping `stream` here closes the relay channel, which is what
-			// tells the replay task to finish.
+		async fn handle_udp(&self, _: FlowContext, stream: UdpStream) -> eyre::Result<()> {
+			self.0.send(stream).unwrap();
 			Ok(())
 		}
 	}
 
-	/// The UDP first-packet replayer must be registered on the dispatcher's
-	/// `AppContext`, so graceful shutdown drains it instead of leaving a
-	/// detached task holding the session's upstream receiver and buffers.
-	///
-	/// A bare `tokio::spawn` leaves the replayer invisible to the tracker, so
-	/// the drain would complete while the session is still live.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn udp_replay_task_participates_in_the_shutdown_drain() {
-		let ctx = Arc::new(crate::AppContext::default());
-		let open = Arc::new(AtomicBool::new(true));
-		let (seen_tx, seen_rx) = oneshot::channel();
+		use std::time::Duration;
 
-		let mut dispatcher = Dispatcher::new(StubRouter::new(RouteAction::Forward("relay".into()))).context(ctx.clone());
-		dispatcher.add_handler(
-			"relay",
-			Arc::new(SignalThenEnd {
-				seen: std::sync::Mutex::new(Some(seen_tx)),
-				open: open.clone(),
-			}),
-		);
+		use tokio::{sync::mpsc, time::timeout};
 
-		let (tx, _rx) = tokio::sync::mpsc::channel(1);
-		let (tx2, rx2) = tokio::sync::mpsc::channel(1);
-		tx2.send(crate::udp::UdpPacket {
-			source: None,
-			target: TargetAddr::Domain("drain.example".into(), 53),
-			payload: bytes::Bytes::new(),
-		})
-		.await
-		.unwrap();
-		let stream = UdpStream { tx, rx: rx2 };
+		enum End {
+			HandlerClosed,
+			CancelIdle,
+			CancelFull,
+		}
+		for end in [End::HandlerClosed, End::CancelIdle, End::CancelFull] {
+			let ctx = Arc::new(crate::AppContext::default());
+			let router = StubRouter::new(RouteAction::Forward("relay".into()));
+			let mut dispatcher = Dispatcher::new(router, ctx.clone());
+			let (handoff, mut worker) = mpsc::unbounded_channel();
+			dispatcher.add_handler("relay", Arc::new(Handoff(handoff)));
+			if matches!(end, End::CancelFull) {
+				dispatcher = dispatcher.with_outbound("relay").unwrap();
+			}
 
-		let dispatch = tokio::spawn({
-			let dispatcher = dispatcher.clone();
-			async move { dispatcher.handle_udpstream(fc_udp(), stream).await }
-		});
-		tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx)
-			.await
-			.expect("the handler never saw the replayed first packet")
-			.expect("the handler dropped its signal");
-
-		// The session is live, so a drain must still be waiting on the
-		// replayer.
-		assert!(
-			!ctx.tasks.is_empty(),
-			"the UDP replay task must be registered on the app's TaskTracker"
-		);
-		ctx.tasks.close();
-		assert!(
-			tokio::time::timeout(std::time::Duration::from_secs(5), ctx.tasks.wait())
+			let (tx, _replies) = mpsc::channel(1);
+			let (input, rx) = mpsc::channel(1);
+			let packet = crate::udp::UdpPacket {
+				source: None,
+				target: TargetAddr::Domain("drain.example".into(), 53),
+				payload: "first".into(),
+			};
+			input.send(packet.clone()).await.unwrap();
+			dispatcher.handle_udpstream(fc_udp(), UdpStream { tx, rx }).await.unwrap();
+			let mut stream = worker.try_recv().unwrap();
+			let first = timeout(Duration::from_secs(1), stream.rx.recv()).await.unwrap().unwrap();
+			assert_eq!(first.target, packet.target);
+			assert_eq!(first.payload, packet.payload);
+			if matches!(end, End::CancelFull) {
+				// The last send into a one-slot input proves the replayer
+				// already took a packet it cannot forward to the full output.
+				timeout(Duration::from_secs(1), async {
+					for _ in 0..stream.rx.max_capacity() + 2 {
+						input.send(packet.clone()).await.unwrap();
+					}
+				})
 				.await
-				.is_err(),
-			"the drain must await the replay task while the session is still live"
-		);
+				.unwrap();
+				assert_eq!(stream.rx.capacity(), 0);
+			}
 
-		// End the session; the same drain must now complete and leave nothing
-		// behind.
-		open.store(false, Ordering::Relaxed);
-		assert!(
-			tokio::time::timeout(std::time::Duration::from_secs(5), ctx.tasks.wait())
-				.await
-				.is_ok(),
-			"the drain must finish once the session's handler is gone"
-		);
-		assert!(ctx.tasks.is_empty(), "no replay task may be left behind after the drain");
-		assert!(
-			tokio::time::timeout(std::time::Duration::from_secs(5), dispatch)
-				.await
-				.expect("dispatch_udp did not return after the session ended")
-				.expect("dispatch task panicked")
-				.is_ok(),
-			"the UDP session must end without an error"
-		);
+			ctx.tasks.close();
+			assert_eq!(ctx.tasks.len(), 1);
+			assert!(timeout(Duration::from_secs(1), ctx.tasks.wait()).await.is_err());
+			assert!(!input.is_closed());
+			match end {
+				End::HandlerClosed => stream.rx.close(),
+				End::CancelIdle | End::CancelFull => ctx.token.cancel(),
+			}
+			timeout(Duration::from_secs(1), ctx.tasks.wait()).await.unwrap();
+			assert!(ctx.tasks.is_empty());
+			assert!(input.is_closed());
+			assert!(stream.rx.is_closed());
+		}
 	}
 }

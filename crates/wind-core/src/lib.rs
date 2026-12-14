@@ -43,15 +43,24 @@ mod udp_tests;
 
 /// Shared task ownership and cancellation for one runtime.
 ///
-/// Everything spawned through `tasks` is drained by the owning `App::run` on
-/// shutdown, so any component that spawns connection or session work must be
-/// given the live context — inbounds receive it from their factory, and a
-/// [`Dispatcher`](crate::Dispatcher) takes it through
-/// [`Dispatcher::context`](crate::Dispatcher::context). A component left on a
-/// private default context is cancelled but never awaited.
+/// On shutdown [`App::run`] cancels the token and waits for `tasks` until
+/// the shared deadline. Inbound factories receive this context directly.
+/// Pass it to [`Dispatcher::new`] so the same drain includes UDP
+/// replay tasks. A private default context is independent of the app.
 pub struct AppContext {
 	pub tasks: TaskTracker,
 	pub token: CancellationToken,
+}
+
+impl AppContext {
+	/// Share the application drain while allowing an early dependency to
+	/// stop independently of its parent.
+	pub fn child(&self) -> std::sync::Arc<Self> {
+		std::sync::Arc::new(Self {
+			tasks: self.tasks.clone(),
+			token: self.token.child_token(),
+		})
+	}
 }
 
 impl Default for AppContext {

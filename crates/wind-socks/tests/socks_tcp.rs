@@ -119,7 +119,7 @@ async fn spawn_limited(
 		.with_mode(mode)
 		.with_admission(admission)
 		.with_handshake_timeout(timeout);
-	let mut dispatcher = Dispatcher::new(ForwardRouter);
+	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
 	dispatcher.add_handler("default", outbound);
 	tokio::spawn(async move {
 		let _ = inbound.listen(&dispatcher).await;

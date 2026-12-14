@@ -487,7 +487,7 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 		ctx.token.child_token(),
 	));
 
-	let mut dispatcher = Dispatcher::new(TestRouter);
+	let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
 	dispatcher.add_handler("default", Arc::new(TestManager) as Arc<dyn Outbound>);
 
 	let dispatcher_for_tuic = dispatcher.clone();

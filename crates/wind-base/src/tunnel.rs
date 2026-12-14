@@ -581,7 +581,7 @@ mod tests {
 
 	/// Build a dispatcher wired to the given test handler.
 	fn dispatcher(handler: TestHandler) -> Dispatcher<ForwardRouter> {
-		let mut d = Dispatcher::new(ForwardRouter);
+		let mut d = Dispatcher::new(ForwardRouter, Default::default());
 		d.add_handler("default", Arc::new(handler));
 		d
 	}

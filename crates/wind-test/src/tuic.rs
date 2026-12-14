@@ -163,8 +163,8 @@ impl Router for DirectRouter {
 
 /// Build a dispatcher wired to a [`DirectCallback`] outbound.
 #[cfg(test)]
-fn direct_dispatcher() -> Dispatcher<DirectRouter> {
-	let mut d = Dispatcher::new(DirectRouter);
+fn direct_dispatcher(ctx: Arc<wind_core::AppContext>) -> Dispatcher<DirectRouter> {
+	let mut d = Dispatcher::new(DirectRouter, ctx);
 	d.add_handler("default", Arc::new(DirectCallback));
 	d
 }
@@ -1131,7 +1131,7 @@ mod tests {
 			..Default::default()
 		};
 		let server = TuicInbound::new(ctx.clone(), opts);
-		let dispatcher = direct_dispatcher();
+		let dispatcher = direct_dispatcher(ctx.clone());
 		let handle = tokio::spawn(async move { server.listen(&dispatcher).await }.in_current_span());
 
 		let bound = wait_for_reported_addr(&mut bound_rx, Duration::from_secs(5))
@@ -1531,7 +1531,7 @@ mod tests {
 			..Default::default()
 		};
 		let server = TuicInbound::new(ctx.clone(), opts);
-		let dispatcher = direct_dispatcher();
+		let dispatcher = direct_dispatcher(ctx.clone());
 		let listen = tokio::spawn(async move { server.listen(&dispatcher).await }.in_current_span());
 		let server_addr = wait_for_reported_addr(&mut bound_rx, Duration::from_secs(5))
 			.await

@@ -317,7 +317,7 @@ impl<R: Router> App<R> {
 			sample_interval,
 		};
 
-		let mut dispatcher = Dispatcher::new(router).context(ctx.clone()).with_tls_sniffer(sniffer);
+		let mut dispatcher = Dispatcher::new(router, ctx.clone()).with_tls_sniffer(sniffer);
 		for (name, handler) in &outbounds {
 			dispatcher.add_handler(name.clone(), handler.clone());
 		}
@@ -767,6 +767,36 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn drain_timeout_returns_without_claiming_a_final_report() {
+		let stats = Arc::new(StatsCollector::new());
+		let sink = Arc::new(FlakySink::failing(0));
+		let timeout = Duration::from_secs(5);
+		let app = app_with_traffic(stats.clone(), sink.clone()).set_shutdown_timeout(timeout);
+		let ctx = app.context().clone();
+		let (release, stalled) = tokio::sync::oneshot::channel();
+		let task = ctx.tasks.spawn(stalled);
+		let start = Instant::now();
+		let error = app
+			.run_with_ready(|| {
+				stats.record_upload(&UserId::from("alice"), 41);
+				ctx.token.cancel();
+			})
+			.await
+			.unwrap_err();
+
+		assert!(error.to_string().contains("timed out draining"));
+		assert!(start.elapsed().abs_diff(timeout) < Duration::from_millis(10));
+		assert!(!task.is_finished());
+		assert_eq!(ctx.tasks.len(), 1);
+		assert_eq!(sink.attempts(), 0);
+		release.send(()).unwrap();
+		task.await.unwrap().unwrap();
+		assert!(ctx.tasks.is_empty());
+		assert_eq!(stats.snapshot_user(&UserId::from("alice")).unwrap().upload, 41);
+		assert_eq!(sink.attempts(), 0);
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn stuck_sampler_and_periodic_submit_share_one_deadline() {
 		let stats = Arc::new(StatsCollector::new());
 		let user = UserId::from("alice");
@@ -938,19 +968,11 @@ mod tests {
 
 		let app = App::new().set_router(StubRouter);
 		let ctx = app.context().clone();
-		let scope = Arc::new(AppContext {
-			token: ctx.token.child_token(),
-			tasks: ctx.tasks.clone(),
-		});
 		let trigger = tokio_util::sync::CancellationToken::new();
-		let early = RunningInbound::start(
-			scope.clone(),
-			ExitingInbound {
-				exit: trigger.clone(),
-				fail: true,
-			},
-			Dispatcher::new(StubRouter).context(scope),
-		);
+		let early = Dispatcher::new(StubRouter, ctx.child()).start_inbound(ExitingInbound {
+			exit: trigger.clone(),
+			fail: true,
+		});
 		let app = app
 			.own_running_inbound(early)
 			.add_inbound_with(move |_, ctx| StartingInbound { trigger, ctx });

@@ -48,13 +48,6 @@ pub struct RunningInbound {
 }
 
 impl RunningInbound {
-	/// `ctx` must be a dedicated child scope shared by the listener and
-	/// dispatcher. The scope is cancelled when the listener returns, fails
-	/// or is dropped.
-	pub fn start<R: Router>(ctx: Arc<crate::AppContext>, inbound: impl AbstractInbound<R>, dispatcher: Dispatcher<R>) -> Self {
-		Self::spawn(&ctx, Box::new(inbound), dispatcher, Some(ctx.token.clone()))
-	}
-
 	pub(crate) fn spawn<R: Router>(
 		ctx: &crate::AppContext,
 		inbound: Box<dyn AbstractInbound<R>>,

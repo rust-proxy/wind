@@ -863,7 +863,7 @@ mod tests {
 				.connection_opts(server_opts);
 			let inbound = configure(builder).build().await?;
 
-			let mut dispatcher = Dispatcher::new(ForwardRouter);
+			let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
 			dispatcher.add_handler("default", Arc::new(EchoOutbound) as Arc<dyn Outbound>);
 			tokio::spawn(async move {
 				let _ = inbound.listen(&dispatcher).await;
