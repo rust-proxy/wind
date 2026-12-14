@@ -27,19 +27,25 @@ pub use udp::wrap_server_socket;
 use crate::{
 	config::{ClientTlsConfig, QuinnTransport, ServerTlsConfig, TransportConfig},
 	error::QuicError,
-	traits::{QuicConnection, QuicRecvStream, QuicSendStream},
+	traits::{QuicConnection, QuicRecvStream, QuicSendStream, send_error},
 };
 
 /// Quinn send half. Use `tokio::io::join(recv, send)` with [`QuinnRecv`]
 /// for a bidirectional Tokio stream.
-pub struct QuinnSend(quinn::SendStream);
+pub struct QuinnSend {
+	inner: quinn::SendStream,
+	end: Option<Result<(), QuicError>>,
+}
 
 /// quinn recv half.
 pub struct QuinnRecv(quinn::RecvStream);
 
 impl From<quinn::SendStream> for QuinnSend {
 	fn from(stream: quinn::SendStream) -> Self {
-		Self(stream)
+		Self {
+			inner: stream,
+			end: None,
+		}
 	}
 }
 
@@ -49,34 +55,70 @@ impl From<quinn::RecvStream> for QuinnRecv {
 	}
 }
 
+impl QuinnSend {
+	fn check(&mut self) -> crate::Result<()> {
+		if let Some(result) = &self.end {
+			return result.clone();
+		}
+		// Native finish treats STOP_SENDING as success and native flush is
+		// a no-op. Sample only an already known failure. Awaiting stopped()
+		// here would wait for peer ACKs (or forever on an open stream).
+		let cause = match std::pin::pin!(self.inner.stopped())
+			.as_mut()
+			.poll(&mut Context::from_waker(std::task::Waker::noop()))
+		{
+			Poll::Pending => return Ok(()),
+			Poll::Ready(Ok(Some(code))) => QuicError::Reset(code.into_inner()),
+			Poll::Ready(Ok(None)) => QuicError::Other("QUIC send stream already closed".into()),
+			Poll::Ready(Err(err)) => quinn::WriteError::from(err).into(),
+		};
+		self.end = Some(Err(cause.clone()));
+		Err(cause)
+	}
+}
+
 impl AsyncWrite for QuinnSend {
 	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		Pin::new(&mut self.0).poll_write(cx, buf).map_err(io::Error::other)
+		if let Some(end) = &self.end {
+			end.clone().map_err(send_error)?;
+			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+		}
+		Pin::new(&mut self.inner).poll_write(cx, buf).map_err(|err| {
+			self.end = Some(Err(err.clone().into()));
+			io::Error::from(err)
+		})
 	}
 
-	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Pin::new(&mut self.0).poll_flush(cx)
+	fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		// Quinn writes directly into its local transport buffer.
+		Poll::Ready(self.check().map_err(send_error))
 	}
 
-	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Pin::new(&mut self.0).poll_shutdown(cx)
+	fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Poll::Ready(self.finish().map_err(send_error))
 	}
 }
 
 impl QuicSendStream for QuinnSend {
 	fn finish(&mut self) -> Result<(), QuicError> {
-		// `finish` only errors if the stream was already finished/reset, which
-		// is a no-op from the caller's perspective.
-		let _ = self.0.finish();
+		self.check()?;
+		if self.end.is_none() {
+			let result = self.inner.finish().map_err(|err| QuicError::Other(err.to_string()));
+			self.end = Some(result.clone());
+			return result;
+		}
 		Ok(())
 	}
 
 	fn reset(&mut self, code: u64) {
-		let _ = self.0.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+		if self.check().is_ok() {
+			let _ = self.inner.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+			self.end = Some(Err(QuicError::Other("QUIC send stream reset locally".into())));
+		}
 	}
 
 	fn id(&self) -> u64 {
-		self.0.id().into()
+		self.inner.id().into()
 	}
 }
 
@@ -148,17 +190,17 @@ impl QuicConnection for QuinnConnection {
 
 	async fn open_bi(&self) -> Result<(QuinnSend, QuinnRecv), QuicError> {
 		let (s, r) = self.conn.open_bi().await?;
-		Ok((QuinnSend(s), QuinnRecv(r)))
+		Ok((s.into(), QuinnRecv(r)))
 	}
 
 	async fn accept_bi(&self) -> Result<(QuinnSend, QuinnRecv), QuicError> {
 		let (s, r) = self.conn.accept_bi().await?;
-		Ok((QuinnSend(s), QuinnRecv(r)))
+		Ok((s.into(), QuinnRecv(r)))
 	}
 
 	async fn open_uni(&self) -> Result<QuinnSend, QuicError> {
 		let s = self.conn.open_uni().await?;
-		Ok(QuinnSend(s))
+		Ok(s.into())
 	}
 
 	async fn accept_uni(&self) -> Result<QuinnRecv, QuicError> {

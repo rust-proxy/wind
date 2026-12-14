@@ -15,17 +15,43 @@ use crate::error::QuicError;
 /// A fallible QUIC operation that can move between executor threads.
 pub trait QuicFuture<T> = Future<Output = crate::Result<T>> + Send;
 
+#[cfg(any(feature = "quinn", feature = "quiche"))]
+pub(crate) fn send_error(error: QuicError) -> std::io::Error {
+	use std::io::ErrorKind;
+
+	let kind = match error {
+		QuicError::Reset(_) => ErrorKind::ConnectionReset,
+		QuicError::TimedOut => ErrorKind::TimedOut,
+		QuicError::ApplicationClosed { .. } | QuicError::LocallyClosed | QuicError::ConnectionLost(_) => {
+			ErrorKind::ConnectionAborted
+		}
+		_ => ErrorKind::BrokenPipe,
+	};
+	std::io::Error::new(kind, error)
+}
+
 /// The send half of a QUIC stream.
 ///
-/// `AsyncWrite` carries the payload; [`finish`](QuicSendStream::finish) marks a
-/// clean end-of-stream (so the peer observes EOF rather than a reset), and
-/// [`reset`](QuicSendStream::reset) abandons it with an error code.
+/// A successful write transfers the reported prefix to the backend, which
+/// may queue it. A pending write consumes nothing. [`AsyncWrite::poll_flush`]
+/// waits for the local QUIC transport to accept those bytes and leaves an
+/// open stream writable. [`AsyncWrite::poll_shutdown`] also requests FIN and
+/// waits for local FIN acceptance. Either wait may need flow-control credit.
+/// Cancelling a wait preserves queued bytes and any FIN already requested.
+///
+/// None of these operations waits for packet transmission, peer ACKs or
+/// application reads. Keep the connection alive for delivery. Known failures
+/// before local completion propagate to subsequent operations. Repeating
+/// graceful shutdown after local success is harmless.
 pub trait QuicSendStream: AsyncWrite + Unpin + Send + 'static {
-	/// Cleanly finish the stream: flush the FIN so the peer reads EOF.
-	/// Idempotent.
+	/// Stop accepting writes and request one FIN after queued bytes.
+	/// Idempotent and synchronous. Success may precede transport acceptance.
+	/// Use asynchronous shutdown to observe a later drain or FIN error.
 	fn finish(&mut self) -> Result<(), QuicError>;
 
-	/// Abruptly reset the stream with `code`, discarding unsent data.
+	/// Best-effort abort with the first supplied code, discarding queued
+	/// data and superseding a pending FIN. Already transmitted data or FIN
+	/// may still reach the peer. Writes, flush and graceful finish then fail.
 	fn reset(&mut self, code: u64);
 
 	/// The QUIC stream id of this send half.

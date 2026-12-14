@@ -322,6 +322,131 @@ async fn run_bulk<C: QuicConnection>(server: C, client: C) {
 	let _ = tokio::time::timeout(Duration::from_secs(2), client.closed()).await;
 }
 
+async fn send_contract<C: QuicConnection>(server: C, client: C) {
+	use wind_quic::QuicRecvStream;
+
+	let (mut send, mut recv) = client.open_bi().await.unwrap();
+	send.write_all(b"prefix").await.unwrap();
+	send.flush().await.unwrap();
+	let (mut reply, mut request) = server.accept_bi().await.unwrap();
+	send.write_all(b"tail").await.unwrap();
+	send.finish().unwrap();
+	send.finish().unwrap();
+	send.shutdown().await.unwrap();
+	send.shutdown().await.unwrap();
+	send.flush().await.unwrap();
+	assert!(send.write(b"x").await.is_err());
+	let mut body = Vec::new();
+	request.read_to_end(&mut body).await.unwrap();
+	assert_eq!(body, b"prefixtail");
+	reply.write_all(b"reply").await.unwrap();
+	reply.shutdown().await.unwrap();
+	reply.finish().unwrap();
+	body.clear();
+	recv.read_to_end(&mut body).await.unwrap();
+	assert_eq!(body, b"reply");
+
+	let mut send = client.open_uni().await.unwrap();
+	send.write_all(b"x").await.unwrap();
+	let mut reader = server.accept_uni().await.unwrap();
+	reader.stop(33);
+	// Wait for STOP_SENDING to reach the local transport without another write.
+	while send.flush().await.is_ok() {
+		tokio::task::yield_now().await;
+	}
+	assert!(matches!(send.finish(), Err(QuicError::Reset(33))));
+	assert!(matches!(
+		QuicError::from(send.shutdown().await.unwrap_err()),
+		QuicError::Reset(33)
+	));
+
+	#[cfg(feature = "h3")]
+	{
+		use std::future::poll_fn;
+
+		use h3::quic::{OpenStreams, SendStream};
+
+		let mut conn = wind_quic::h3_adapter::client_connection(client.clone());
+		let mut h3 = poll_fn(|cx| conn.poll_open_send(cx)).await.unwrap();
+		for _ in 0..2 {
+			poll_fn(|cx| h3.poll_finish(cx)).await.unwrap();
+		}
+		let mut reader = server.accept_uni().await.unwrap();
+		assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+		let mut h3 = poll_fn(|cx| conn.poll_open_send(cx)).await.unwrap();
+		h3.reset(7);
+		assert!(poll_fn(|cx| h3.poll_finish(cx)).await.is_err());
+	}
+
+	let mut unfinished = client.open_uni().await.unwrap();
+	server.close(42, b"abort");
+	client.closed().await;
+	for err in [
+		unfinished.flush().await.unwrap_err(),
+		unfinished.shutdown().await.unwrap_err(),
+		unfinished.write(b"x").await.unwrap_err(),
+	] {
+		assert!(matches!(QuicError::from(err), QuicError::ApplicationClosed { code: 42 }));
+	}
+	assert!(matches!(unfinished.finish(), Err(QuicError::ApplicationClosed { code: 42 })));
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn quinn_send_contract() {
+	use wind_quic::quinn;
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, mut transport) = configs(&cert, &key);
+	transport.max_stream_receive_window = Some(64);
+	let acceptor = quinn::bind_server(([127, 0, 0, 1], 0).into(), &server_tls, &transport).unwrap();
+	let local = acceptor.local_addr().unwrap();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), quinn::connect(local, &client_tls, &transport));
+		let (server, client) = (server.unwrap().unwrap(), client.unwrap());
+		let mut writer = client.open_uni().await.unwrap();
+		writer.write_all(&[1; 64]).await.unwrap();
+		// No task switch or packet exchange between writing the full
+		// window and checking local shutdown.
+		tokio::select! {
+			biased;
+			_ = writer.write(b"cancelled") => panic!("stream window exhausted"),
+			_ = std::future::ready(()) => {}
+		}
+		tokio::select! {
+			biased;
+			result = writer.shutdown() => result.unwrap(),
+			_ = std::future::ready(()) => panic!("shutdown waited for an ACK"),
+		}
+		let mut reader = server.accept_uni().await.unwrap();
+		let mut body = Vec::new();
+		reader.read_to_end(&mut body).await.unwrap();
+		assert_eq!(body, [1; 64]);
+		send_contract(server, client).await;
+	})
+	.await
+	.unwrap();
+}
+
+#[cfg(feature = "quiche")]
+#[tokio::test]
+async fn quiche_send_contract() {
+	use wind_quic::quiche;
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, transport) = configs(&cert, &key);
+	let mut acceptor = quiche::bind_server(([127, 0, 0, 1], 0).into(), &server_tls, &transport, None)
+		.await
+		.unwrap();
+	let local = acceptor.local_addr();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(local, &client_tls, &transport));
+		send_contract(server.unwrap(), client.unwrap()).await;
+	})
+	.await
+	.unwrap();
+}
+
 /// An explicit peer reset (`reset(code)`) must surface on the receiver as an
 /// I/O error, not a clean EOF — otherwise a truncated/aborted stream looks
 /// complete. Both backends must behave identically.
@@ -333,6 +458,11 @@ async fn run_reset_visibility<C: QuicConnection>(server: C, client: C) {
 		send.write_all(b"partial").await.expect("server write partial");
 		// Explicitly reset the send half.
 		send.reset(7);
+		send.reset(9);
+		assert!(send.write(b"x").await.is_err());
+		assert!(send.finish().is_err());
+		assert!(send.flush().await.is_err());
+		assert!(send.shutdown().await.is_err());
 		// Hold the connection open long enough for the reset to propagate.
 		tokio::time::sleep(Duration::from_millis(200)).await;
 	});

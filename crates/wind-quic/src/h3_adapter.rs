@@ -169,10 +169,30 @@ impl<R: QuicRecvStream> RecvStream for PrefixedRecv<R> {
 	}
 }
 
+enum SendState {
+	Open,
+	Finishing,
+	Finished,
+	Failed(QuicError),
+	Reset,
+}
+
+fn send_failure(cause: QuicError) -> StreamErrorIncoming {
+	match cause {
+		QuicError::Reset(error_code) => StreamErrorIncoming::StreamTerminated { error_code },
+		other => StreamErrorIncoming::Unknown(Box::new(other)),
+	}
+}
+
+fn closed_writer() -> StreamErrorIncoming {
+	StreamErrorIncoming::Unknown(Box::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+}
+
 /// `h3::quic::SendStream` over the backend's send stream.
 pub struct H3Send<C: QuicConnection> {
 	inner: C::SendStream,
 	id: u64,
+	state: SendState,
 	/// At most one `WriteBuf` is buffered at a time; `poll_ready`/`poll_finish`
 	/// drain it through the underlying `AsyncWrite`.
 	pending: Option<WriteBuf<Bytes>>,
@@ -184,8 +204,16 @@ impl<C: QuicConnection> H3Send<C> {
 		Self {
 			inner,
 			id,
+			state: SendState::Open,
 			pending: None,
 		}
+	}
+
+	fn fail(&mut self, error: std::io::Error) -> StreamErrorIncoming {
+		let cause = QuicError::from(error);
+		self.state = SendState::Failed(cause.clone());
+		self.pending = None;
+		send_failure(cause)
 	}
 
 	/// Flush the buffered `WriteBuf` (if any) to the underlying stream. Returns
@@ -196,13 +224,13 @@ impl<C: QuicConnection> H3Send<C> {
 				let chunk = buf.chunk();
 				match Pin::new(&mut self.inner).poll_write(cx, chunk) {
 					Poll::Ready(Ok(0)) => {
-						return Poll::Ready(Err(StreamErrorIncoming::Unknown(Box::new(std::io::Error::new(
+						return Poll::Ready(Err(self.fail(std::io::Error::new(
 							std::io::ErrorKind::WriteZero,
 							"h3 send stream wrote zero bytes",
-						)))));
+						))));
 					}
 					Poll::Ready(Ok(n)) => buf.advance(n),
-					Poll::Ready(Err(e)) => return Poll::Ready(Err(StreamErrorIncoming::Unknown(Box::new(e)))),
+					Poll::Ready(Err(e)) => return Poll::Ready(Err(self.fail(e))),
 					Poll::Pending => return Poll::Pending,
 				}
 			}
@@ -214,7 +242,11 @@ impl<C: QuicConnection> H3Send<C> {
 
 impl<C: QuicConnection> SendStream<Bytes> for H3Send<C> {
 	fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-		self.poll_flush_pending(cx)
+		match &self.state {
+			SendState::Open => self.poll_flush_pending(cx),
+			SendState::Failed(cause) => Poll::Ready(Err(send_failure(cause.clone()))),
+			_ => Poll::Ready(Err(closed_writer())),
+		}
 	}
 
 	fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
@@ -224,7 +256,7 @@ impl<C: QuicConnection> SendStream<Bytes> for H3Send<C> {
 		// frame and hand h3 a response it believes was sent in full;
 		// report the misuse instead, as `h3-quinn` does. h3 turns this
 		// into H3_INTERNAL_ERROR.
-		if self.pending.is_some() {
+		if self.pending.is_some() || !matches!(self.state, SendState::Open) {
 			return Err(StreamErrorIncoming::ConnectionErrorIncoming {
 				connection_error: ConnectionErrorIncoming::InternalError(
 					"send_data called while the h3 send stream is not ready".to_owned(),
@@ -236,24 +268,26 @@ impl<C: QuicConnection> SendStream<Bytes> for H3Send<C> {
 	}
 
 	fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-		match self.poll_flush_pending(cx) {
-			Poll::Ready(Ok(())) => match Pin::new(&mut self.inner).poll_flush(cx) {
-				Poll::Ready(Ok(())) => {
-					// The backend reports a FIN it could not queue (e.g. an
-					// already-reset stream) through this `Result`. Discarding
-					// it told h3 the stream ended cleanly; propagate it, as
-					// `h3-quinn` does.
-					Poll::Ready(self.inner.finish().map_err(|e| StreamErrorIncoming::Unknown(Box::new(e))))
-				}
-				Poll::Ready(Err(e)) => Poll::Ready(Err(StreamErrorIncoming::Unknown(Box::new(e)))),
-				Poll::Pending => Poll::Pending,
-			},
-			other => other,
+		match self.state {
+			SendState::Finished => return Poll::Ready(Ok(())),
+			SendState::Failed(ref cause) => return Poll::Ready(Err(send_failure(cause.clone()))),
+			SendState::Reset => return Poll::Ready(Err(closed_writer())),
+			SendState::Open | SendState::Finishing => self.state = SendState::Finishing,
 		}
+		std::task::ready!(self.poll_flush_pending(cx))?;
+		// Shutdown covers both local data and FIN acceptance. A separate
+		// synchronous finish would only request FIN and could submit it twice.
+		std::task::ready!(Pin::new(&mut self.inner).poll_shutdown(cx)).map_err(|e| self.fail(e))?;
+		self.state = SendState::Finished;
+		Poll::Ready(Ok(()))
 	}
 
 	fn reset(&mut self, reset_code: u64) {
-		self.inner.reset(reset_code);
+		if !matches!(self.state, SendState::Reset) {
+			self.pending = None;
+			self.state = SendState::Reset;
+			self.inner.reset(reset_code);
+		}
 	}
 
 	fn send_id(&self) -> StreamId {
@@ -514,6 +548,7 @@ mod tests {
 		id: u64,
 		finishes: Arc<AtomicUsize>,
 		fail_finish: bool,
+		block_shutdown: bool,
 	}
 
 	impl FakeSend {
@@ -522,6 +557,7 @@ mod tests {
 				id: 4,
 				finishes: Arc::new(AtomicUsize::new(0)),
 				fail_finish,
+				block_shutdown: false,
 			}
 		}
 	}
@@ -535,8 +571,11 @@ mod tests {
 			Poll::Ready(Ok(()))
 		}
 
-		fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-			Poll::Ready(Ok(()))
+		fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			if self.block_shutdown {
+				return Poll::Pending;
+			}
+			Poll::Ready(self.finish().map_err(io::Error::other))
 		}
 	}
 
@@ -643,6 +682,8 @@ mod tests {
 			}
 			other => panic!("a failed finish must surface as a stream error, got {other:?}"),
 		}
+		assert!(matches!(poll_finish(&mut send), Poll::Ready(Err(_))));
+		assert_eq!(send.inner.finishes.load(Ordering::SeqCst), 1);
 	}
 
 	/// The positive control for the test above: an accepted finish is still
@@ -653,6 +694,11 @@ mod tests {
 		let finishes = Arc::clone(&stream.finishes);
 		let mut send = H3Send::<FakeConn>::new(stream);
 
+		send.inner.block_shutdown = true;
+		assert!(poll_finish(&mut send).is_pending());
+		assert_eq!(finishes.load(Ordering::SeqCst), 0);
+		send.inner.block_shutdown = false;
+		assert!(matches!(poll_finish(&mut send), Poll::Ready(Ok(()))));
 		assert!(matches!(poll_finish(&mut send), Poll::Ready(Ok(()))));
 		assert_eq!(finishes.load(Ordering::SeqCst), 1, "the FIN must reach the backend");
 	}

@@ -55,7 +55,7 @@ use crate::{
 	QuicError,
 	quiche::{
 		conn::QuicheConnection as Handle,
-		stream::{QuicheRecv, QuicheSend},
+		stream::{QuicheRecv, QuicheSend, SendProgress},
 	},
 };
 
@@ -249,9 +249,6 @@ enum SendPhase {
 	Backpressured(mpsc::Receiver<Bytes>),
 	Draining,
 	Finished,
-	/// A data write failed. The driver still attempts a best-effort FIN
-	/// while the receive half lives, but the writer is already terminal.
-	FailedPendingFin,
 	Failed,
 }
 
@@ -272,20 +269,8 @@ impl SendPhase {
 		}
 	}
 
-	fn needs_fin(&self) -> bool {
-		matches!(self, Self::Draining | Self::FailedPendingFin)
-	}
-
-	fn finish_attempted(&mut self) {
-		match self {
-			Self::Draining => *self = Self::Finished,
-			Self::FailedPendingFin => *self = Self::Failed,
-			_ => {}
-		}
-	}
-
 	fn is_terminal(&self) -> bool {
-		matches!(self, Self::Absent | Self::Failed | Self::FailedPendingFin | Self::Finished)
+		matches!(self, Self::Absent | Self::Failed | Self::Finished)
 	}
 }
 
@@ -298,19 +283,52 @@ struct StreamIo {
 	/// Total bytes currently buffered in `out_queue` (for the outbound cap).
 	out_queue_len: usize,
 	send: SendPhase,
+	progress: Option<Arc<SendProgress>>,
 	/// True while queued for a turn, including while waiting for credit.
 	scheduled: bool,
 }
 
 impl StreamIo {
-	fn new(recv: Option<ReceiveHalf>, send: SendPhase) -> Self {
+	fn new(recv: Option<ReceiveHalf>, progress: Option<Arc<SendProgress>>) -> Self {
 		Self {
 			recv,
 			out_queue: VecDeque::new(),
 			out_queue_len: 0,
-			send,
+			send: if progress.is_some() {
+				SendPhase::Open
+			} else {
+				SendPhase::Absent
+			},
+			progress,
 			scheduled: false,
 		}
+	}
+
+	fn with_sender(sid: u64, cmd: CmdTx, recv: Option<ReceiveHalf>) -> (Self, QuicheSend, WaitOut) {
+		let (tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
+		let progress = Arc::new(SendProgress::default());
+		let writer = QuicheSend::new(sid, cmd, tx, progress.clone());
+		(Self::new(recv, Some(progress)), writer, WaitOut::new(sid, rx))
+	}
+
+	fn complete_send(&mut self, result: crate::Result<()>) {
+		if let Some(progress) = self.progress.take() {
+			let success = result.is_ok();
+			// Publish the cause before dropping a parked receiver wakes
+			// writers.
+			progress.complete(result);
+			self.send = if success { SendPhase::Finished } else { SendPhase::Failed };
+			self.out_queue.clear();
+			self.out_queue_len = 0;
+			self.scheduled = false;
+		}
+	}
+}
+
+fn send_cause(err: quiche::Error) -> QuicError {
+	match err {
+		quiche::Error::StreamStopped(code) => QuicError::Reset(code),
+		other => other.into(),
 	}
 }
 
@@ -530,12 +548,13 @@ impl BridgeDriver {
 		self.blocked.clear();
 		self.local_bi.pending.clear();
 		self.local_uni.pending.clear();
-		self.waiters.clear();
-		for (_, stream) in self.streams.drain() {
+		for (_, mut stream) in self.streams.drain() {
+			stream.complete_send(Err(cause.clone()));
 			if let Some(recv) = stream.recv {
 				recv.finish(Err(cause.clone()));
 			}
 		}
+		self.waiters.clear();
 		self.shared.closed.cancel();
 	}
 
@@ -573,23 +592,21 @@ impl BridgeDriver {
 	fn open_local_streams(&mut self, qconn: &mut QuicheConnection) -> QuicResult<()> {
 		self.local_bi.process(qconn, |sid, reply| {
 			let (inbound, recv) = ReceiveHalf::new(sid, self.cmd_tx_handles.clone());
-			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-			let send = QuicheSend::new(sid, self.shared.terminal_tx.clone(), out_tx);
+			let (stream, send, waiter) = StreamIo::with_sender(sid, self.shared.terminal_tx.clone(), Some(inbound));
 			if reply.send((send, recv)).is_err() {
 				return false;
 			}
-			self.streams.insert(sid, StreamIo::new(Some(inbound), SendPhase::Open));
-			self.waiters.push(WaitOut::new(sid, out_rx));
+			self.streams.insert(sid, stream);
+			self.waiters.push(waiter);
 			true
 		})?;
 		self.local_uni.process(qconn, |sid, reply| {
-			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-			let send = QuicheSend::new(sid, self.shared.terminal_tx.clone(), out_tx);
+			let (stream, send, waiter) = StreamIo::with_sender(sid, self.shared.terminal_tx.clone(), None);
 			if reply.send(send).is_err() {
 				return false;
 			}
-			self.streams.insert(sid, StreamIo::new(None, SendPhase::Open));
-			self.waiters.push(WaitOut::new(sid, out_rx));
+			self.streams.insert(sid, stream);
+			self.waiters.push(waiter);
 			true
 		})
 	}
@@ -603,13 +620,12 @@ impl BridgeDriver {
 		let uni = sid & 2 != 0;
 		let (inbound, recv) = ReceiveHalf::new(sid, self.cmd_tx_handles.clone());
 		if uni {
-			self.streams.insert(sid, StreamIo::new(Some(inbound), SendPhase::Absent));
+			self.streams.insert(sid, StreamIo::new(Some(inbound), None));
 			let _ = self.accept_uni_tx.send(recv);
 		} else {
-			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-			self.streams.insert(sid, StreamIo::new(Some(inbound), SendPhase::Open));
-			self.waiters.push(WaitOut::new(sid, out_rx));
-			let send = QuicheSend::new(sid, self.shared.terminal_tx.clone(), out_tx);
+			let (stream, send, waiter) = StreamIo::with_sender(sid, self.shared.terminal_tx.clone(), Some(inbound));
+			self.streams.insert(sid, stream);
+			self.waiters.push(waiter);
 			let _ = self.accept_bi_tx.send((send, recv));
 		}
 	}
@@ -701,13 +717,25 @@ impl BridgeDriver {
 	/// can return connection credit without a packet. A capacity query also
 	/// consumes STOP_SENDING, so dispatch errors to the writer too.
 	fn check_last_byte(&mut self, qconn: &mut QuicheConnection) {
+		let mut failed = Vec::new();
 		self.blocked.retain(|&sid| {
-			if matches!(qconn.stream_capacity(sid), Ok(1) | Err(_)) {
-				self.ready.push_back(sid);
-				return false;
+			match qconn.stream_capacity(sid) {
+				Ok(1) => self.ready.push_back(sid),
+				Err(err) => failed.push((sid, err)),
+				_ => return true,
 			}
-			true
+			false
 		});
+		for (sid, err) in failed {
+			self.fail_writer(sid, err);
+		}
+	}
+
+	fn fail_writer(&mut self, sid: u64, err: quiche::Error) {
+		if let Some(st) = self.streams.get_mut(&sid) {
+			st.complete_send(Err(send_cause(err)));
+			self.maybe_cleanup(sid);
+		}
 	}
 
 	/// Give each runnable writer one channel chunk per turn. quiche re-arms
@@ -723,6 +751,9 @@ impl BridgeDriver {
 		if let Some(front) = st.out_queue.front_mut() {
 			match qconn.stream_send(sid, front, false) {
 				Ok(n) => {
+					if let Some(progress) = &st.progress {
+						progress.accepted(n);
+					}
 					front.advance(n);
 					st.out_queue_len -= n;
 					if front.is_empty() {
@@ -734,20 +765,15 @@ impl BridgeDriver {
 				Err(quiche::Error::Done) => blocked = true,
 				Err(e) => {
 					debug!(stream = sid, "stream_send error: {e}");
-					st.out_queue.clear();
-					st.out_queue_len = 0;
-					st.send = SendPhase::FailedPendingFin;
+					st.complete_send(Err(send_cause(e)));
 				}
 			}
 		}
-		if st.send.needs_fin() && st.out_queue.is_empty() {
+		if matches!(st.send, SendPhase::Draining) && st.out_queue.is_empty() {
 			match qconn.stream_send(sid, b"", true) {
-				Ok(_) => st.send.finish_attempted(),
+				Ok(_) => st.complete_send(Ok(())),
 				Err(quiche::Error::Done) => blocked = true,
-				Err(e) => {
-					debug!(stream = sid, "stream_send fin error: {e}");
-					st.send.finish_attempted();
-				}
+				Err(e) => st.complete_send(Err(send_cause(e))),
 			}
 		}
 		if blocked {
@@ -1015,10 +1041,7 @@ impl ApplicationOverQuic for BridgeDriver {
 			// at the peer).
 			if let Some(st) = self.streams.get_mut(&sid) {
 				if reset_send {
-					st.out_queue.clear();
-					st.out_queue_len = 0;
-					st.send = SendPhase::Failed;
-					st.scheduled = false;
+					st.complete_send(Err(QuicError::Other("QUIC send stream reset locally".into())));
 					self.blocked.remove(&sid);
 				} else if let Some(recv) = st.recv.take() {
 					recv.finish(Err(QuicError::Other("receive stream stopped".into())));
@@ -1045,6 +1068,12 @@ impl ApplicationOverQuic for BridgeDriver {
 		while let Some(sid) = qconn.stream_writable_next() {
 			if self.blocked.remove(&sid) {
 				self.write_stream(qconn, sid);
+			} else if self.streams.get(&sid).is_some_and(|st| st.progress.is_some())
+				&& let Err(err) = qconn.stream_capacity(sid)
+			{
+				// STOP_SENDING also wakes idle writers. Save the code before
+				// quiche collects the stopped stream.
+				self.fail_writer(sid, err);
 			}
 		}
 		// Requeued writers wait at the tail until the next pass.
@@ -1203,6 +1232,108 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn send_contract_waits_for_local_data_and_fin_but_not_ack() {
+		let mut pipe = connected_pipe();
+		let (mut driver, handle) = client_driver(&mut pipe.client);
+		let mut writer = open_stream(&mut driver, &mut pipe.client, handle.open_uni());
+		writer.write_all(b"first").await.unwrap();
+		assert!(writer.flush().now_or_never().is_none());
+		driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
+		assert!(writer.flush().now_or_never().is_none());
+		driver.process_writes(&mut pipe.client).unwrap();
+		writer.flush().now_or_never().unwrap().unwrap();
+
+		writer.write_all(b"tail").await.unwrap();
+		assert!(writer.shutdown().now_or_never().is_none());
+		writer.finish().unwrap();
+		driver.process_writes(&mut pipe.client).unwrap();
+		assert!(writer.shutdown().now_or_never().is_none());
+		driver.process_writes(&mut pipe.client).unwrap();
+		writer.shutdown().now_or_never().unwrap().unwrap();
+		writer.shutdown().now_or_never().unwrap().unwrap();
+		// No packets have crossed the pipe since opening this stream.
+		pipe.advance().unwrap();
+		let mut buf = [0; 9];
+		assert_eq!(pipe.server.stream_recv(2, &mut buf).unwrap(), (9, true));
+		assert_eq!(&buf, b"firsttail");
+	}
+
+	#[tokio::test]
+	async fn send_contract_rejected_fin_is_terminal() {
+		let mut pipe = connected_pipe();
+		let (mut driver, handle) = client_driver(&mut pipe.client);
+		let mut writer = open_stream(&mut driver, &mut pipe.client, handle.open_uni());
+		writer.write_all(b"sent").await.unwrap();
+		driver.process_writes(&mut pipe.client).unwrap();
+		writer.flush().now_or_never().unwrap().unwrap();
+		writer.finish().unwrap();
+		driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
+		pipe.advance().unwrap();
+		pipe.server.stream_shutdown(2, Shutdown::Read, 19).unwrap();
+		pipe.advance().unwrap();
+		// Force stream_send(FIN) itself to observe STOP before polling the
+		// writable notification that would otherwise report it.
+		driver.write_stream(&mut pipe.client, 2);
+		assert!(driver.streams.is_empty());
+		assert!(matches!(writer.finish(), Err(QuicError::Reset(19))));
+		let error = writer.shutdown().now_or_never().unwrap().unwrap_err();
+		assert!(matches!(QuicError::from(error), QuicError::Reset(19)));
+	}
+
+	#[tokio::test]
+	async fn send_contract_cancelled_driver_wakes_shutdown_with_a_full_channel() {
+		let mut pipe = connected_pipe();
+		let (mut driver, handle) = client_driver(&mut pipe.client);
+		let mut writer = open_stream(&mut driver, &mut pipe.client, handle.open_uni());
+		for _ in 0..STREAM_CHAN_CAP {
+			writer.write_all(b"x").await.unwrap();
+		}
+		assert!(writer.write(b"cancelled").now_or_never().is_none());
+		assert!(writer.flush().now_or_never().is_none());
+		let (started, waiting) = oneshot::channel();
+		let shutdown = tokio::spawn(async move {
+			// On this current-thread runtime the test resumes only once the
+			// shutdown task has parked with its own waker.
+			started.send(()).unwrap();
+			writer.shutdown().await
+		});
+		waiting.await.unwrap();
+		assert!(!shutdown.is_finished());
+		drop(driver);
+		let error = tokio::time::timeout(std::time::Duration::from_secs(1), shutdown)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap_err();
+		assert!(matches!(QuicError::from(error), QuicError::ConnectionLost(_)));
+	}
+
+	#[tokio::test]
+	async fn send_contract_preserves_stop_while_blocked_or_idle() {
+		for len in [32, 96] {
+			let mut pipe = connected_pipe();
+			let (mut driver, handle) = client_driver(&mut pipe.client);
+			let mut writer = open_stream(&mut driver, &mut pipe.client, handle.open_uni());
+			writer.write_all(&[7; 96][..len]).await.unwrap();
+			driver.process_writes(&mut pipe.client).unwrap();
+			assert_eq!(writer.flush().now_or_never().is_none(), len > 64);
+			pipe.advance().unwrap();
+			pipe.server.stream_shutdown(2, Shutdown::Read, 13).unwrap();
+			pipe.advance().unwrap();
+			driver.process_reads(&mut pipe.client).unwrap();
+			driver.process_writes(&mut pipe.client).unwrap();
+			for error in [
+				writer.flush().now_or_never().unwrap().unwrap_err(),
+				writer.shutdown().now_or_never().unwrap().unwrap_err(),
+				writer.write(b"x").now_or_never().unwrap().unwrap_err(),
+			] {
+				assert!(matches!(QuicError::from(error), QuicError::Reset(13)));
+			}
+			assert!(matches!(writer.finish(), Err(QuicError::Reset(13))));
+		}
+	}
+
+	#[tokio::test]
 	async fn blocked_writes_resume_on_stream_and_connection_credit_without_new_app_data() {
 		for (connection, stream) in [(128, 64), (64, 128)] {
 			let mut pipe = pipe_with_limits(connection, stream);
@@ -1213,6 +1344,8 @@ mod tests {
 			driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
 			driver.process_writes(&mut pipe.client).unwrap();
 			assert_eq!(driver.streams[&2].out_queue_len, 32);
+			assert!(writer.flush().now_or_never().is_none());
+			assert!(writer.shutdown().now_or_never().is_none());
 			assert!(driver.wait_for_data(&mut pipe.client).now_or_never().is_none());
 			driver.process_writes(&mut pipe.client).unwrap();
 			assert_eq!(driver.write_visits, [2]);
@@ -1224,6 +1357,7 @@ mod tests {
 			driver.process_reads(&mut pipe.client).unwrap();
 			driver.process_writes(&mut pipe.client).unwrap();
 			assert_eq!(driver.write_visits, [2, 2]);
+			writer.shutdown().now_or_never().unwrap().unwrap();
 			assert!(driver.streams.is_empty());
 			pipe.advance().unwrap();
 			assert_eq!(pipe.server.stream_recv(2, &mut buf[64..]).unwrap(), (32, true));
@@ -1285,7 +1419,9 @@ mod tests {
 		assert!(remaining < MAX_PENDING_OUT);
 		driver.wait_for_data(&mut pipe.client).now_or_never().unwrap().unwrap();
 		assert_eq!(driver.streams[&0].out_queue_len, remaining + 1);
+		assert!(writer.shutdown().now_or_never().is_none());
 		writer.reset(7);
+		assert!(writer.shutdown().now_or_never().unwrap().is_err());
 		driver.process_writes(&mut pipe.client).unwrap();
 		assert!(driver.blocked.is_empty());
 		assert_eq!(driver.streams[&0].out_queue_len, 0);
@@ -1454,7 +1590,7 @@ mod tests {
 
 		let (mut driver, _ready) = BridgeDriver::new(true, quiche::test_utils::Pipe::client_addr(), Span::none());
 		let (inbound, mut reader) = ReceiveHalf::new(2, driver.cmd_tx_handles.clone());
-		let mut stream = StreamIo::new(Some(inbound), SendPhase::Absent);
+		let mut stream = StreamIo::new(Some(inbound), None);
 		let recv = stream.recv.as_mut().unwrap();
 		recv.pending.push_back(Bytes::from(vec![0; MAX_PENDING_IN]));
 		recv.pending_len = MAX_PENDING_IN;
@@ -1533,7 +1669,7 @@ mod tests {
 			}
 			recv.pending.push_back(Bytes::from_static(b"abc"));
 			recv.pending_len = 3;
-			driver.streams.insert(2, StreamIo::new(Some(recv), SendPhase::Absent));
+			driver.streams.insert(2, StreamIo::new(Some(recv), None));
 
 			match event {
 				Fin => {
@@ -1576,19 +1712,12 @@ mod tests {
 	fn closing_the_writer_preserves_abort_and_failed_write_semantics() {
 		let mut phase = SendPhase::Open;
 		phase.writer_closed();
-		assert!(phase.needs_fin());
+		assert!(matches!(phase, SendPhase::Draining));
 		assert!(!phase.is_terminal());
-		phase.finish_attempted();
-		assert!(matches!(phase, SendPhase::Finished));
-
-		let mut phase = SendPhase::FailedPendingFin;
-		phase.writer_closed();
-		assert!(phase.needs_fin());
-		assert!(phase.is_terminal());
-		phase.finish_attempted();
-		phase.writer_closed();
-		assert!(matches!(phase, SendPhase::Failed));
-		assert!(!phase.needs_fin());
+		for mut phase in [SendPhase::Failed, SendPhase::Finished] {
+			phase.writer_closed();
+			assert!(phase.is_terminal());
+		}
 	}
 
 

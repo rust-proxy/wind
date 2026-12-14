@@ -14,10 +14,15 @@
 use std::{
 	io,
 	pin::Pin,
+	sync::{
+		Arc, OnceLock,
+		atomic::{AtomicUsize, Ordering},
+	},
 	task::{Context, Poll},
 };
 
 use bytes::Bytes;
+use futures_util::task::AtomicWaker;
 use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadBuf},
 	sync::{mpsc, oneshot},
@@ -28,76 +33,136 @@ use tokio_util::sync::PollSender;
 use crate::{
 	error::QuicError,
 	quiche::driver::{CmdTx, DriverCommand, ReceiveEnd},
-	traits::{QuicRecvStream, QuicSendStream},
+	traits::{QuicRecvStream, QuicSendStream, send_error},
 };
 
 /// Largest chunk handed to the worker per `poll_write`.
 const WRITE_CHUNK: usize = 16 * 1024;
 
-/// Send half of a quiche stream.
-///
-/// Completion is tracked where it is authoritative: the worker's per-stream
-/// `StreamIo` send phase emits the FIN only after the queued
-/// outbound bytes drain. The handle therefore keeps no "finished" flag of its
-/// own — [`finish`](QuicSendStream::finish) and
-/// [`poll_shutdown`](AsyncWrite::poll_shutdown) just close `tx` (closing is
-/// idempotent), and [`reset`](QuicSendStream::reset) queues the shutdown
-/// command before closing it. Once `tx` is closed, `poll_write` fails with
-/// `BrokenPipe` so a writer cannot silently succeed into a discarded stream.
+/// One writer and one driver. Count bytes across both the channel and the
+/// driver queue, including the suffix of a short transport write.
+#[derive(Default)]
+pub(super) struct SendProgress {
+	buffered: AtomicUsize,
+	end: OnceLock<crate::Result<()>>,
+	waker: AtomicWaker,
+}
+
+impl SendProgress {
+	pub(super) fn accepted(&self, n: usize) {
+		if self.buffered.fetch_sub(n, Ordering::Release) == n {
+			self.waker.wake();
+		}
+	}
+
+	pub(super) fn complete(&self, result: crate::Result<()>) {
+		if self.end.set(result).is_ok() {
+			self.waker.wake();
+		}
+	}
+}
+
+/// Send half of a quiche stream. Closing `tx` requests FIN after all accepted
+/// writes. Only the driver can report local transport acceptance of that FIN.
 pub struct QuicheSend {
 	sid: u64,
 	cmd_tx: CmdTx,
-	/// Target → peer payload, drained by the worker for `stream_send`.
 	tx: PollSender<Bytes>,
+	progress: Arc<SendProgress>,
+	reset: bool,
 }
 
 impl QuicheSend {
-	pub(crate) fn new(sid: u64, cmd_tx: CmdTx, tx: mpsc::Sender<Bytes>) -> Self {
+	pub(super) fn new(sid: u64, cmd_tx: CmdTx, tx: mpsc::Sender<Bytes>, progress: Arc<SendProgress>) -> Self {
 		Self {
 			sid,
 			cmd_tx,
 			tx: PollSender::new(tx),
+			progress,
+			reset: false,
 		}
+	}
+
+	fn fin_accepted(&self) -> crate::Result<bool> {
+		if self.reset {
+			return Err(QuicError::Other("QUIC send stream reset locally".into()));
+		}
+		match self.progress.end.get() {
+			Some(result) => result.clone().map(|()| true),
+			None => Ok(false),
+		}
+	}
+
+	fn poll_progress(&self, cx: &mut Context<'_>, fin: bool) -> Poll<io::Result<()>> {
+		// Recheck after registration so a concurrent drain or failure cannot
+		// lose a wakeup. A cancelled wait leaves all progress on the stream.
+		let ready = || -> io::Result<bool> {
+			Ok(self.fin_accepted().map_err(send_error)? || (!fin && self.progress.buffered.load(Ordering::Acquire) == 0))
+		};
+		if !ready()? {
+			self.progress.waker.register(cx.waker());
+			if !ready()? {
+				return Poll::Pending;
+			}
+		}
+		Poll::Ready(Ok(()))
 	}
 }
 
 impl AsyncWrite for QuicheSend {
 	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-		match self.tx.poll_reserve(cx) {
-			Poll::Ready(Ok(())) => {
-				let n = data.len().min(WRITE_CHUNK);
-				match self.tx.send_item(Bytes::copy_from_slice(&data[..n])) {
-					Ok(()) => Poll::Ready(Ok(n)),
-					Err(_) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "quic stream closed"))),
-				}
-			}
-			Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "quic stream closed"))),
-			Poll::Pending => Poll::Pending,
+		self.fin_accepted().map_err(send_error)?;
+		if self.tx.is_closed() {
+			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
 		}
+		if data.is_empty() {
+			return Poll::Ready(Ok(0));
+		}
+		if std::task::ready!(self.tx.poll_reserve(cx)).is_err() {
+			self.fin_accepted().map_err(send_error)?;
+			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+		}
+		// A permit may outlive its receiver. Check the driver's outcome
+		// again before committing the write.
+		if let Err(cause) = self.fin_accepted() {
+			self.tx.abort_send();
+			return Poll::Ready(Err(send_error(cause)));
+		}
+		// Publish the count before handing off the chunk: the driver can
+		// consume it on another thread before send_item returns.
+		let n = data.len().min(WRITE_CHUNK);
+		self.progress.buffered.fetch_add(n, Ordering::Relaxed);
+		if self.tx.send_item(Bytes::copy_from_slice(&data[..n])).is_err() {
+			self.progress.accepted(n);
+			self.fin_accepted().map_err(send_error)?;
+			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+		}
+		Poll::Ready(Ok(n))
 	}
 
-	fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Poll::Ready(Ok(()))
+	fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.poll_progress(cx, false)
 	}
 
-	fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		// Closing the sender makes the worker observe end-of-data on this
-		// stream's back-channel and emit a FIN on the QUIC stream.
-		self.tx.close();
-		Poll::Ready(Ok(()))
+	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.finish().map_err(send_error)?;
+		self.poll_progress(cx, true)
 	}
 }
 
 impl QuicSendStream for QuicheSend {
 	fn finish(&mut self) -> Result<(), QuicError> {
-		// Closing the channel signals the worker to flush a FIN. Idempotent.
+		self.fin_accepted()?;
 		self.tx.close();
 		Ok(())
 	}
 
 	fn reset(&mut self, code: u64) {
-		// Best-effort: ask the worker to reset the stream's send side, then
-		// drop the back-channel so no further data is queued.
+		if self.fin_accepted().is_err() {
+			return;
+		}
+		self.reset = true;
+		// Submit RESET before channel EOF so it supersedes a queued FIN.
 		let _ = self.cmd_tx.send(DriverCommand::StreamShutdown {
 			sid: self.sid,
 			direction: Shutdown::Write,
@@ -212,7 +277,7 @@ mod tests {
 	fn send_half(sid: u64) -> (QuicheSend, mpsc::UnboundedReceiver<DriverCommand>, mpsc::Receiver<Bytes>) {
 		let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 		let (tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
-		(QuicheSend::new(sid, cmd_tx, tx), cmd_rx, rx)
+		(QuicheSend::new(sid, cmd_tx, tx, Arc::default()), cmd_rx, rx)
 	}
 
 	/// Assert the worker observes end-of-data as a closed back-channel. Bounded
@@ -261,15 +326,14 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn shutdown_closes_the_back_channel() {
+	async fn shutdown_closes_the_back_channel_and_waits_for_the_driver() {
+		use futures_util::FutureExt;
+
 		let (mut send, _cmd_rx, mut out_rx) = send_half(12);
-
-		tokio::time::timeout(Duration::from_secs(5), send.shutdown())
-			.await
-			.expect("shutdown must not hang")
-			.expect("shutdown");
-
+		assert!(send.shutdown().now_or_never().is_none());
 		assert_back_channel_closed(&mut out_rx).await;
+		send.progress.complete(Ok(()));
+		send.shutdown().now_or_never().unwrap().unwrap();
 	}
 
 	#[tokio::test]
