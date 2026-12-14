@@ -181,6 +181,16 @@ impl<C: QuicConnection> UdpStream<C> {
 			.map_err(|e| eyre::eyre!("Failed to send packet to receive channel: {:?}", e))
 	}
 
+	/// Drop the newest DATAGRAM when this association cannot keep up.
+	#[cfg(all(feature = "client", any(feature = "quinn", feature = "quiche")))]
+	pub(crate) fn try_receive_datagram(&self, packet: UdpPacket) -> eyre::Result<()> {
+		use mpsc::error::TrySendError;
+		match self.receive_tx.try_send(packet) {
+			Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+			Err(TrySendError::Closed(_)) => eyre::bail!("UDP receive channel closed"),
+		}
+	}
+
 	pub async fn collect_garbage(&self) {
 		self.fragment_buffer.cleanup_expired().await;
 	}

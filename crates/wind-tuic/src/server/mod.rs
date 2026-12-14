@@ -1420,9 +1420,17 @@ pub(super) mod tests {
 		obs: Option<Arc<ConnObservations>>,
 		traffic: Option<Arc<TestTraffic>>,
 		datagrams: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>>>,
+		pub(crate) heartbeat_sent: Arc<Notify>,
 	}
 
 	impl DummyConn {
+		pub(crate) fn with_datagrams(datagrams: mpsc::UnboundedReceiver<Bytes>) -> Self {
+			Self {
+				datagrams: Some(Arc::new(tokio::sync::Mutex::new(datagrams))),
+				..Self::default()
+			}
+		}
+
 		#[cfg(all(feature = "client", any(feature = "quinn", feature = "quiche")))]
 		pub(crate) fn with_blocked_uni(started: CancellationToken) -> Self {
 			Self {
@@ -1488,7 +1496,10 @@ pub(super) mod tests {
 			future::pending().await
 		}
 
-		fn send_datagram(&self, _data: bytes::Bytes) -> Result<(), QuicError> {
+		fn send_datagram(&self, data: bytes::Bytes) -> Result<(), QuicError> {
+			if data.as_ref() == [crate::proto::VER, CommandTag::Heartbeat as u8] {
+				self.heartbeat_sent.notify_waiters();
+			}
 			Ok(())
 		}
 
@@ -2116,8 +2127,7 @@ pub(super) mod tests {
 		let task = tokio::spawn(serve_connection(
 			DummyConn {
 				traffic: Some(traffic.clone()),
-				datagrams: Some(Arc::new(tokio::sync::Mutex::new(datagrams))),
-				..Default::default()
+				..DummyConn::with_datagrams(datagrams)
 			},
 			"127.0.0.1:12345".parse().unwrap(),
 			Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),

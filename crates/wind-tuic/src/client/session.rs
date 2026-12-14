@@ -10,7 +10,7 @@ use wind_core::{AppContext, types::TargetAddr};
 use wind_quic::QuicConnection;
 
 use super::ClientTaskExt;
-use crate::proto::{ClientProtoExt, UdpStream as TuicUdpStream};
+use crate::proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream};
 
 mod policy;
 pub(crate) use policy::SessionTransition;
@@ -261,7 +261,7 @@ async fn poll_session<C: QuicConnection>(
 			}
 			Some(buf) = datagram_rx.recv() => {
 				info!(target: "tuic_out", "Received datagram: {} bytes", buf.len());
-				dispatch_incoming_udp(udp_session, buf).await;
+				dispatch_incoming_udp(udp_session, buf, UdpRelayMode::Native).await;
 			}
 			Some(mut recv) = uni_rx.recv() => {
 				// QUIC relay mode delivers UDP responses on uni streams; read
@@ -276,7 +276,7 @@ async fn poll_session<C: QuicConnection>(
 						tokio::select! {
 							_ = read_cancel.cancelled() => {}
 							result = limited.read_to_end(&mut data) => match result {
-								Ok(_) => dispatch_incoming_udp(&udp_session, bytes::Bytes::from(data)).await,
+								Ok(_) => dispatch_incoming_udp(&udp_session, bytes::Bytes::from(data), UdpRelayMode::Quic).await,
 								Err(e) => warn!(target: "tuic_out", "Failed to read UDP stream: {e}"),
 							}
 						}
@@ -293,6 +293,7 @@ async fn poll_session<C: QuicConnection>(
 pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 	udp_session: &Cache<u16, Arc<TuicUdpStream<C>>>,
 	mut buf: bytes::Bytes,
+	transport: UdpRelayMode,
 ) {
 	let header = match crate::proto::decode_header(&mut buf, "datagram") {
 		Ok(h) => h,
@@ -350,9 +351,14 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 			})
 		};
 
-		if let Some(packet) = complete_packet
-			&& let Err(e) = tuic_udp_stream.receive_packet(packet).await
-		{
+		let Some(packet) = complete_packet else { return };
+		// DATAGRAMs run on the session loop. Only a dedicated uni-stream
+		// reader can wait for this association without stalling all others.
+		let result = match transport {
+			UdpRelayMode::Native => tuic_udp_stream.try_receive_datagram(packet),
+			UdpRelayMode::Quic => tuic_udp_stream.receive_packet(packet).await,
+		};
+		if let Err(e) = result {
 			warn!(target: "tuic_out", "Failed to send packet to UDP session {assoc_id:#06x}: {e}");
 		}
 	} else {
@@ -363,6 +369,91 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[cfg(feature = "server")]
+	use crate::server::tests::DummyConn;
+
+	#[cfg(feature = "server")]
+	fn frame(assoc_id: u16, pkt_id: u16, frag_total: u8, frag_id: u8, value: u8) -> bytes::Bytes {
+		crate::proto::packet_datagram(
+			crate::wire::Packet {
+				assoc_id,
+				pkt_id,
+				frag_total,
+				frag_id,
+				size: 1,
+			},
+			(frag_id == 0).then_some(&TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, 53)),
+			&[value],
+		)
+		.unwrap()
+	}
+
+	#[cfg(feature = "server")]
+	#[tokio::test]
+	async fn uni_stream_waits_for_association_capacity() {
+		let sessions = Cache::new(1);
+		let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+		sessions
+			.insert(1, Arc::new(TuicUdpStream::new(DummyConn::default(), 1, tx)))
+			.await;
+		dispatch_incoming_udp(&sessions, frame(1, 0, 1, 0, 0), UdpRelayMode::Native).await;
+		let mut pending = std::pin::pin!(dispatch_incoming_udp(&sessions, frame(1, 1, 1, 0, 1), UdpRelayMode::Quic));
+		assert!(futures_util::poll!(&mut pending).is_pending());
+		assert_eq!(rx.try_recv().unwrap().payload.as_ref(), &[0]);
+		pending.await;
+		assert_eq!(rx.try_recv().unwrap().payload.as_ref(), &[1]);
+	}
+
+	#[cfg(feature = "server")]
+	#[tokio::test(start_paused = true)]
+	async fn full_association_does_not_block_datagrams_heartbeats_or_shutdown() {
+		use tokio::sync::mpsc;
+
+		let app = wind_core::AppHandle::new();
+		let ctx = app.context();
+		let shutdown = CancellationToken::new();
+		let (input, datagrams) = mpsc::unbounded_channel();
+		let conn = DummyConn::with_datagrams(datagrams);
+		let sessions = Cache::new(2);
+		let (slow_tx, mut slow) = mpsc::channel(1);
+		let (fast_tx, mut fast) = mpsc::channel(1);
+		// A client using uni streams can still receive DATAGRAM replies.
+		let stream = TuicUdpStream::new(conn.clone(), 1, slow_tx).with_relay_mode(UdpRelayMode::Quic);
+		sessions.insert(1, Arc::new(stream)).await;
+		sessions
+			.insert(2, Arc::new(TuicUdpStream::new(conn.clone(), 2, fast_tx)))
+			.await;
+		let send = |assoc_id, pkt_id, frag_total, frag_id, value| {
+			input.send(frame(assoc_id, pkt_id, frag_total, frag_id, value)).unwrap();
+		};
+		let peer = SocketAddr::from(([127, 0, 0, 1], 443));
+		let heartbeat = Some(Duration::from_millis(50));
+		let session = run_session(&ctx, &conn, &sessions, heartbeat, &shutdown, true, peer);
+		let drive = async {
+			send(1, 0, 1, 0, 0);
+			send(1, 1, 1, 0, 1);
+			send(1, 2, 2, 0, 2);
+			send(1, 2, 2, 1, 3);
+			// The loop sees both overflow cases before this packet.
+			send(2, 0, 1, 0, 4);
+			assert_eq!(fast.recv().await.unwrap().payload.as_ref(), &[4]);
+			conn.heartbeat_sent.notified().await;
+			assert_eq!(slow.try_recv().unwrap().payload.as_ref(), &[0]);
+
+			send(1, 3, 2, 0, 5);
+			send(1, 3, 2, 1, 6);
+			send(1, 4, 1, 0, 7);
+			send(2, 1, 1, 0, 8);
+			assert_eq!(fast.recv().await.unwrap().payload.as_ref(), &[8]);
+			shutdown.cancel();
+		};
+		let (transition, ()) = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(session, drive) })
+			.await
+			.expect("a full UDP association stalled the session");
+		assert_eq!(transition, SessionTransition::Shutdown);
+		assert_eq!(slow.try_recv().unwrap().payload.as_ref(), &[5, 6]);
+		tokio::time::timeout(Duration::from_secs(1), app.wait()).await.unwrap();
+	}
 
 	#[tokio::test(start_paused = true)]
 	async fn redial_is_immediate_then_backs_off_and_reuses_the_resolved_peer() {

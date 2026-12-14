@@ -1044,7 +1044,7 @@ mod tests {
 	async fn frag_id_255_does_not_overflow_the_log_path() {
 		let sessions: Cache<u16, Arc<TuicUdpStream<QuinnConnection>>> = Cache::new(u64::from(u16::MAX));
 		for address in [Some((Ipv4Addr::LOCALHOST, 8080)), None] {
-			dispatch_incoming_udp(&sessions, packet_frame(0xFF, 2, address)).await;
+			dispatch_incoming_udp(&sessions, packet_frame(0xFF, 2, address), UdpRelayMode::Native).await;
 		}
 	}
 }
