@@ -259,10 +259,58 @@ impl StreamIo {
 	}
 }
 
-/// A pending local stream open awaiting the worker.
-enum PendingOpen {
-	Bi(oneshot::Sender<(QuicheSend, QuicheRecv)>),
-	Uni(oneshot::Sender<QuicheSend>),
+/// Each direction has independent MAX_STREAMS credit and a FIFO of openers.
+struct LocalStreams<T> {
+	next_id: u64,
+	pending: VecDeque<oneshot::Sender<T>>,
+}
+
+impl<T> LocalStreams<T> {
+	fn new(first_id: u64) -> Self {
+		Self {
+			next_id: first_id,
+			pending: VecDeque::new(),
+		}
+	}
+
+	fn enqueue(&mut self, reply: oneshot::Sender<T>) {
+		// Credit may stay at zero indefinitely. Reclaim cancelled waiters
+		// behind a live head before growing the queue.
+		if self.pending.len() == self.pending.capacity() {
+			self.pending.retain(|sender| !sender.is_closed());
+		}
+		self.pending.push_back(reply);
+	}
+
+	fn process(
+		&mut self,
+		qconn: &mut QuicheConnection,
+		mut deliver: impl FnMut(u64, oneshot::Sender<T>) -> bool,
+	) -> QuicResult<()> {
+		while let Some(reply) = self.pending.pop_front() {
+			if reply.is_closed() {
+				continue;
+			}
+			// Reserve credit in quiche before exposing the handle. An empty
+			// non-FIN write creates the stream without sending a STREAM frame,
+			// so an idle writer still counts against the peer's limit.
+			match qconn.stream_send(self.next_id, b"", false) {
+				Ok(_) => {
+					// If cancellation raced the reservation, the next opener
+					// can reuse this untouched stream.
+					if deliver(self.next_id, reply) {
+						self.next_id += 4;
+					}
+				}
+				Err(quiche::Error::StreamLimit) => {
+					self.pending.push_front(reply);
+					break;
+				}
+				Err(err) => return Err(err.into()),
+			}
+		}
+		Ok(())
+	}
 }
 
 /// Future that resolves when a stream's outbound back-channel yields a chunk
@@ -310,8 +358,8 @@ pub(crate) struct BridgeDriver {
 
 	streams: HashMap<u64, StreamIo>,
 	waiters: FuturesUnordered<WaitOut>,
-	next_bi: u64,
-	next_uni: u64,
+	local_bi: LocalStreams<(QuicheSend, QuicheRecv)>,
+	local_uni: LocalStreams<QuicheSend>,
 
 	cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
 	cmd_tx_handles: CmdTx,
@@ -325,7 +373,6 @@ pub(crate) struct BridgeDriver {
 	dgram_drop_warned: bool,
 	/// Same, for inbound datagrams dropped by the receive-queue cap.
 	dgram_in_drop_warned: bool,
-	pending_opens: VecDeque<PendingOpen>,
 	pending_exports: VecDeque<ExportReq>,
 	pending_sessions: VecDeque<oneshot::Sender<Option<Vec<u8>>>>,
 	pending_shutdowns: VecDeque<(u64, Shutdown, u64)>,
@@ -367,8 +414,9 @@ impl BridgeDriver {
 			buffer: vec![0u8; READ_BUF_SIZE],
 			streams: HashMap::new(),
 			waiters: FuturesUnordered::new(),
-			next_bi: 0,
-			next_uni: 0,
+			// Bit 0 identifies the initiator, bit 1 the direction.
+			local_bi: LocalStreams::new(u64::from(is_server)),
+			local_uni: LocalStreams::new(u64::from(is_server) | 2),
 			cmd_rx,
 			cmd_tx_handles: cmd_tx,
 			accept_bi_tx,
@@ -377,7 +425,6 @@ impl BridgeDriver {
 			out_datagrams: VecDeque::new(),
 			dgram_drop_warned: false,
 			dgram_in_drop_warned: false,
-			pending_opens: VecDeque::new(),
 			pending_exports: VecDeque::new(),
 			pending_sessions: VecDeque::new(),
 			pending_shutdowns: VecDeque::new(),
@@ -385,27 +432,6 @@ impl BridgeDriver {
 			shared,
 		};
 		(driver, est_rx)
-	}
-
-	/// Allocate the next locally-initiated stream id of the given
-	/// directionality.
-	///
-	/// QUIC stream ids encode the initiator in bit 0 (0 = client, 1 = server)
-	/// and directionality in bit 1 (0 = bidi, 1 = uni); the sequence number
-	/// occupies the upper bits.
-	fn alloc_id(&mut self, uni: bool) -> u64 {
-		let init = if self.is_server { 1 } else { 0 };
-		let dir = if uni { 2 } else { 0 };
-		let seq = if uni {
-			let s = self.next_uni;
-			self.next_uni += 1;
-			s
-		} else {
-			let s = self.next_bi;
-			self.next_bi += 1;
-			s
-		};
-		(seq << 2) | dir | init
 	}
 
 	fn is_peer_initiated(&self, sid: u64) -> bool {
@@ -444,25 +470,29 @@ impl BridgeDriver {
 		}
 	}
 
-	fn open_local_bi(&mut self) -> (QuicheSend, QuicheRecv) {
-		let sid = self.alloc_id(false);
-		let (in_tx, in_rx) = mpsc::channel(STREAM_CHAN_CAP);
-		let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-		self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::Open));
-		self.waiters.push(WaitOut::new(sid, out_rx));
-		(
-			QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx),
-			QuicheRecv::new(sid, self.cmd_tx_handles.clone(), in_rx),
-		)
-	}
-
-	fn open_local_uni(&mut self) -> QuicheSend {
-		let sid = self.alloc_id(true);
-		let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
-		// Send-only: no inbound channel.
-		self.streams.insert(sid, StreamIo::new(None, SendPhase::Open));
-		self.waiters.push(WaitOut::new(sid, out_rx));
-		QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx)
+	fn open_local_streams(&mut self, qconn: &mut QuicheConnection) -> QuicResult<()> {
+		self.local_bi.process(qconn, |sid, reply| {
+			let (in_tx, in_rx) = mpsc::channel(STREAM_CHAN_CAP);
+			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
+			let send = QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx);
+			let recv = QuicheRecv::new(sid, self.cmd_tx_handles.clone(), in_rx);
+			if reply.send((send, recv)).is_err() {
+				return false;
+			}
+			self.streams.insert(sid, StreamIo::new(Some(in_tx), SendPhase::Open));
+			self.waiters.push(WaitOut::new(sid, out_rx));
+			true
+		})?;
+		self.local_uni.process(qconn, |sid, reply| {
+			let (out_tx, out_rx) = mpsc::channel(STREAM_CHAN_CAP);
+			let send = QuicheSend::new(sid, self.cmd_tx_handles.clone(), out_tx);
+			if reply.send(send).is_err() {
+				return false;
+			}
+			self.streams.insert(sid, StreamIo::new(None, SendPhase::Open));
+			self.waiters.push(WaitOut::new(sid, out_rx));
+			true
+		})
 	}
 
 	/// Register a newly-observed peer-initiated stream and surface it to the
@@ -636,8 +666,8 @@ impl BridgeDriver {
 
 	fn handle_cmd(&mut self, qconn: &mut QuicheConnection, cmd: DriverCommand) {
 		match cmd {
-			DriverCommand::OpenBi(reply) => self.pending_opens.push_back(PendingOpen::Bi(reply)),
-			DriverCommand::OpenUni(reply) => self.pending_opens.push_back(PendingOpen::Uni(reply)),
+			DriverCommand::OpenBi(reply) => self.local_bi.enqueue(reply),
+			DriverCommand::OpenUni(reply) => self.local_uni.enqueue(reply),
 			DriverCommand::SendDatagram(b) => {
 				self.out_datagrams.push_back(b);
 				// Bound queued datagrams: drop the oldest past the cap
@@ -875,18 +905,7 @@ impl ApplicationOverQuic for BridgeDriver {
 		self.shared.sent_bytes.store(stats.sent_bytes, Ordering::Relaxed);
 		self.shared.recv_bytes.store(stats.recv_bytes, Ordering::Relaxed);
 
-		while let Some(op) = self.pending_opens.pop_front() {
-			match op {
-				PendingOpen::Bi(reply) => {
-					let pair = self.open_local_bi();
-					let _ = reply.send(pair);
-				}
-				PendingOpen::Uni(reply) => {
-					let send = self.open_local_uni();
-					let _ = reply.send(send);
-				}
-			}
-		}
+		self.open_local_streams(qconn)?;
 
 		while let Some((sid, dir, code)) = self.pending_shutdowns.pop_front() {
 			let reset_send = matches!(dir, Shutdown::Write);
@@ -962,6 +981,21 @@ impl ApplicationOverQuic for BridgeDriver {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn cancelled_opens_behind_a_blocked_waiter_do_not_grow_the_queue() {
+		let mut streams = LocalStreams::<()>::new(2);
+		let (first, _waiting) = oneshot::channel();
+		streams.enqueue(first);
+		let capacity = streams.pending.capacity();
+		for _ in 0..capacity * 2 {
+			let (sender, receiver) = oneshot::channel();
+			streams.enqueue(sender);
+			drop(receiver);
+		}
+		assert_eq!(streams.pending.capacity(), capacity);
+		assert!(!streams.pending.front().unwrap().is_closed());
+	}
 
 	#[tokio::test]
 	async fn draining_buffered_data_resumes_quiche_without_another_packet() {

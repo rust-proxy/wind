@@ -220,6 +220,82 @@ async fn quinn_loopback() {
 
 #[cfg(feature = "quiche")]
 #[tokio::test]
+async fn quiche_waits_for_peer_stream_credit() {
+	use wind_quic::quiche;
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, mut transport) = configs(&cert, &key);
+	transport.max_concurrent_uni_streams = 1;
+	transport.max_concurrent_bidi_streams = 1;
+	let addr = ([127, 0, 0, 1], 0).into();
+	let mut acceptor = quiche::bind_server(addr, &server_tls, &transport, None).await.unwrap();
+	let local = acceptor.local_addr();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let client_transport = TransportConfig::default();
+		let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(local, &client_tls, &client_transport));
+		let (server, client) = (server.unwrap(), client.unwrap());
+		let mut uni = client.open_uni().await.unwrap();
+		uni.write_all(b"A").await.unwrap();
+		let mut uni_in = server.accept_uni().await.unwrap();
+		assert_eq!(uni_in.read_u8().await.unwrap(), b'A');
+
+		// A later command on the same driver is a barrier. Cancel this waiter
+		// while credit is exhausted, without relying on a timer.
+		tokio::select! {
+			biased;
+			_ = client.open_uni() => panic!("opened a second uni stream before the first finished"),
+			_ = client.session() => {}
+		}
+		let mut next_uni = std::pin::pin!(client.open_uni());
+		let (mut bi, mut bi_reply) = tokio::select! {
+			biased;
+			_ = &mut next_uni => panic!("uni credit is still exhausted"),
+			pair = client.open_bi() => pair.unwrap(),
+		};
+		// Even a stream with no writes yet owns its slot.
+		let mut next_bi = std::pin::pin!(client.open_bi());
+		tokio::select! {
+			biased;
+			_ = &mut next_bi => panic!("opened a second bi stream before the first write"),
+			_ = client.session() => {}
+		}
+		uni.finish().unwrap();
+		assert_eq!(uni_in.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+		let mut second = next_uni.await.unwrap();
+		assert_eq!(second.id(), uni.id() + 4, "cancelled open consumed a stream ID");
+		second.write_all(b"B").await.unwrap();
+		second.finish().unwrap();
+		let mut data = Vec::new();
+		server.accept_uni().await.unwrap().read_to_end(&mut data).await.unwrap();
+		assert_eq!(data, b"B");
+
+		bi.write_all(b"C").await.unwrap();
+		let (mut reply, mut bi_in) = server.accept_bi().await.unwrap();
+		assert_eq!(bi_in.read_u8().await.unwrap(), b'C');
+		tokio::select! {
+			biased;
+			_ = &mut next_bi => panic!("bi credit is still exhausted"),
+			_ = client.session() => {}
+		}
+		bi.finish().unwrap();
+		assert_eq!(bi_in.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+		reply.finish().unwrap();
+		assert_eq!(bi_reply.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+		let (mut second, _recv) = next_bi.await.unwrap();
+		assert_eq!(second.id(), bi.id() + 4);
+		second.write_all(b"D").await.unwrap();
+		second.finish().unwrap();
+		data.clear();
+		server.accept_bi().await.unwrap().1.read_to_end(&mut data).await.unwrap();
+		assert_eq!(data, b"D");
+		client.close(0, b"done");
+	})
+	.await
+	.expect("stream opens must resume when the peer grants credit");
+}
+
+#[cfg(feature = "quiche")]
+#[tokio::test]
 async fn quiche_warns_on_nonzero_close_codes() {
 	use std::io::{Read, Seek};
 

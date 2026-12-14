@@ -58,13 +58,13 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 	/// [`accept_bi`](Self::accept_bi) / [`accept_uni`](Self::accept_uni).
 	type RecvStream: QuicRecvStream;
 
-	/// Open a new outbound bidirectional stream.
+	/// Wait for peer credit and open a bidirectional stream.
 	fn open_bi(&self) -> impl QuicFuture<(Self::SendStream, Self::RecvStream)>;
 
 	/// Accept the next inbound bidirectional stream.
 	fn accept_bi(&self) -> impl QuicFuture<(Self::SendStream, Self::RecvStream)>;
 
-	/// Open a new outbound unidirectional (send-only) stream.
+	/// Wait for peer credit and open a unidirectional (send-only) stream.
 	fn open_uni(&self) -> impl QuicFuture<Self::SendStream>;
 
 	/// Accept the next inbound unidirectional (recv-only) stream.
