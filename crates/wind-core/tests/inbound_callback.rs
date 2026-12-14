@@ -8,7 +8,7 @@ use tokio::{
 };
 use wind_core::{
 	AbstractInbound, App, AppContext, BoxTcpStream, Dispatcher, FlowContext, InboundStart, Outbound, Plugin, Protocol,
-	RouteDecision, RouteRequest, RoutedFlow, Router,
+	RouteDecision, RouteRequest, RoutedFlow, Router, Startup,
 	rule::NetworkType,
 	types::TargetAddr,
 	udp::{UdpPacket, UdpStream},
@@ -87,10 +87,10 @@ impl AbstractInbound for Idle {
 struct Listeners(Arc<Notify>);
 
 impl Plugin for Listeners {
-	async fn build(self, app: App) -> eyre::Result<App> {
-		Ok(app
-			.add_inbound_with_outbound("echo", |_, ctx| Idle(ctx))
-			.add_inbound_with(move |_, ctx| Probe { ctx, ready: self.0 }))
+	async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+		app.add_inbound_with_outbound("echo", |_, ctx| Idle(ctx));
+		app.add_inbound_with(move |_, ctx| Probe { ctx, ready: self.0 });
+		Ok(())
 	}
 }
 
@@ -131,7 +131,6 @@ async fn heterogeneous_listeners_submit_tcp_and_udp_from_cloned_callbacks() -> e
 	let ready = Arc::new(Notify::new());
 	let app = App::new()
 		.add_plugin(Listeners(ready.clone()))
-		.await?
 		.set_router(Policy)
 		.add_outbound("echo", Arc::new(Echo));
 	let ctx = app.context().clone();

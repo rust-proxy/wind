@@ -2,7 +2,7 @@
 //!
 //! Assembles the configured outbounds (socks / tuic / hysteria2 / naive /
 //! load-balance), the default router, and SOCKS5 / tunnel inbounds into a
-//! single composable [`App`] via [`wind_core::App`], matching how tuic-server /
+//! single composable [`wind_core::App`], matching how tuic-server /
 //! tuic-client wire their runtimes.
 
 use std::{collections::HashMap, sync::Arc};
@@ -14,8 +14,8 @@ use wind_base::{
 	tunnel::{TunnelTcpInbound, TunnelUdpInbound},
 };
 use wind_core::{
-	AbstractInbound, App, AppContext, Dispatcher, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest,
-	Router,
+	AbstractInbound, AppContext, Dispatcher, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest, Router,
+	Startup,
 };
 use wind_naive::NaiveOutbound;
 use wind_socks::{action::SocksOutbound, inbound::SocksInbound};
@@ -54,9 +54,9 @@ impl WindPlugin {
 }
 
 impl Plugin for WindPlugin {
-	async fn build(self, mut app: App) -> eyre::Result<App> {
+	async fn build(self, app: &mut Startup) -> eyre::Result<()> {
 		let ctx = app.context().clone();
-		app = app.set_tls_sniffer(self.cfg.sniffer.clone());
+		app.set_tls_sniffer(self.cfg.sniffer.clone());
 
 		let mut handlers: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
 		let (socks, other): (Vec<_>, Vec<_>) = self
@@ -81,7 +81,7 @@ impl Plugin for WindPlugin {
 				let router = DefaultRouter { default: name.clone() };
 				let mut dispatcher = Dispatcher::new(router, scope).with_tls_sniffer(self.cfg.sniffer.clone());
 				dispatcher.add_handler(name.clone(), outbound.clone());
-				app = app.own_running_inbound(dispatcher.with_outbound(name.clone())?.start_inbound(inbound));
+				app.own_running_inbound(dispatcher.with_outbound(name.clone())?.start_inbound(inbound));
 				continue;
 			}
 			inbounds.push(ib);
@@ -147,11 +147,11 @@ impl Plugin for WindPlugin {
 			}
 		}
 
-		let mut app = app.set_router(DefaultRouter {
+		app.set_router(DefaultRouter {
 			default: self.cfg.default_tag,
 		});
 		for (name, handler) in handlers {
-			app = app.add_outbound(name, handler);
+			app.add_outbound(name, handler);
 		}
 
 		// Inbounds: materialized with the finalized hooks bundle + shared ctx.
@@ -160,7 +160,7 @@ impl Plugin for WindPlugin {
 				ResolvedInboundOpts::Tunnel(tunnel) => {
 					let inbound = bind_tunnel(&tunnel, ctx.token.child_token())?;
 					let factory = move |_: InboundHooks, _: Arc<AppContext>| inbound;
-					app = match ib.outbound {
+					match ib.outbound {
 						Some(name) => app.add_inbound_with_outbound(name, factory),
 						None => app.add_inbound_with(factory),
 					};
@@ -171,7 +171,7 @@ impl Plugin for WindPlugin {
 						opts.hooks = hooks;
 						SocksInbound::new(opts, ctx.token.child_token()).with_mode(mode)
 					};
-					app = match ib.outbound {
+					match ib.outbound {
 						Some(name) => app.add_inbound_with_outbound(name, factory),
 						None => app.add_inbound_with(factory),
 					};
@@ -179,7 +179,7 @@ impl Plugin for WindPlugin {
 			}
 		}
 
-		Ok(app)
+		Ok(())
 	}
 }
 
@@ -239,7 +239,7 @@ impl AbstractInbound for BoundTunnel {
 
 #[cfg(test)]
 mod tests {
-	use wind_core::{FlowContext, RouteAction, rule::NetworkType, types::TargetAddr};
+	use wind_core::{App, FlowContext, RouteAction, rule::NetworkType, types::TargetAddr};
 
 	use super::*;
 
@@ -303,8 +303,7 @@ mod tests {
 		let events = Arc::new(Disconnects::default());
 		let app = App::new()
 			.add_connection_hooks(events.clone())
-			.add_plugin(WindPlugin::new(cfg))
-			.await?;
+			.add_plugin(WindPlugin::new(cfg));
 		let ctx = app.context().clone();
 		let run = tokio::spawn(app.run());
 		tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -357,7 +356,7 @@ mod tests {
     listen_addr: {addr}
     outbound: upstream"#
 		))?;
-		let app = App::new().add_plugin(WindPlugin::new(cfg)).await?;
+		let app = App::new().add_plugin(WindPlugin::new(cfg));
 		let ctx = app.context().clone();
 		let run = app.run_with_ready(|| panic!("partially started app reported readiness"));
 		let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
@@ -390,7 +389,7 @@ mod tests {
 			))?;
 			let app = App::new();
 			let ctx = app.context().clone();
-			let run = async { app.add_plugin(WindPlugin::new(cfg)).await?.run().await };
+			let run = app.add_plugin(WindPlugin::new(cfg)).run();
 			let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
 				.await?
 				.unwrap_err();
@@ -419,7 +418,7 @@ mod tests {
     outbound: upstream"#
 		))?;
 		drop(first);
-		let app = App::new().add_plugin(WindPlugin::new(cfg)).await?;
+		let app = App::new().add_plugin(WindPlugin::new(cfg));
 		let ctx = app.context().clone();
 		let run = app.run_with_ready(|| {
 			assert!(std::net::TcpListener::bind(socks).is_err());
@@ -475,7 +474,7 @@ outbounds:
 		let ctx = app.context().clone();
 		drop(reservation);
 		{
-			let build = app.add_plugin(WindPlugin::new(config));
+			let build = app.add_plugin(WindPlugin::new(config)).run();
 			tokio::pin!(build);
 			let observe = async {
 				let (mut control, _) = socks.accept().await?;
@@ -506,7 +505,8 @@ outbounds:
 				result = &mut build => eyre::bail!("eager construction ended before proxy received QUIC: {:?}", result.err()),
 				result = tokio::time::timeout(Duration::from_secs(5), observe) => result??,
 			}
-			// Cancelling an in-progress build drops its early listener guard.
+			// Dropping run during construction cancels the app and its early
+			// listeners.
 		}
 		tokio::time::timeout(Duration::from_secs(3), async {
 			while !ctx.tasks.is_empty() {
@@ -514,7 +514,7 @@ outbounds:
 			}
 		})
 		.await?;
-		assert!(!ctx.token.is_cancelled());
+		assert!(ctx.token.is_cancelled());
 		let _released = std::net::UdpSocket::bind(tunnel_addr)?;
 		Ok(())
 	}

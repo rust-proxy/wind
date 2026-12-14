@@ -84,7 +84,7 @@ async fn main() -> eyre::Result<()> {
 	// Assemble the wind App: outbounds, router, and inbounds are wired by the
 	// plugin; `App::run` owns the dispatcher, task tracking, traffic flush and
 	// graceful shutdown/drain.
-	let app = App::new().add_plugin(plugin::WindPlugin::new(resolved_config)).await?;
+	let app = App::new().add_plugin(plugin::WindPlugin::new(resolved_config));
 	app.run_with_ready(|| info!(target: "wind_main", "All inbounds ready"))
 		.await?;
 

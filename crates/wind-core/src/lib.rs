@@ -14,7 +14,7 @@ pub mod signal;
 pub mod types;
 
 pub use active::ActiveConnections;
-pub use app::{App, Plugin};
+pub use app::{App, Plugin, Startup};
 pub use connector::{BoxTcpStream, ConnectMode, ConnectRequest, ConnectTarget, TcpConnector};
 pub use dispatcher::{Dispatcher, InboundCallback, RouteAction, RouteDecision, RouteRequest, Router};
 pub use flow::{FlowContext, RoutedFlow};

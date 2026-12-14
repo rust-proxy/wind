@@ -119,6 +119,8 @@ For library users, `AclEngine` checks each UDP destination while keeping the fir
 
 ## Migrating library callers
 
+[`App::add_plugin(plugin)`](crates/wind-core/src/app.rs) registers a plugin synchronously and returns `App`, so remove `.await?` at registration. Implement `async fn build(self, startup: &mut Startup) -> eyre::Result<()>` and register resources on the borrowed `Startup`. The application builds plugins in registration order and reports failures from `run`. Dropping the run future signals cancellation. To wait for task cleanup and the final traffic report, request shutdown and await the run future.
+
 Pass the listener's `Arc<AppContext>` to [`Dispatcher::new(router, ctx)`](crates/wind-core/src/dispatcher.rs). For a transport dependency that starts early, use `ctx.child()` for both the listener and dispatcher, then pass the owner returned by `dispatcher.start_inbound(inbound)` to `app.own_running_inbound`. Use `TunnelTcpInbound::bind` to reserve a port during setup or `from_socket` to supply a bound socket.
 
 Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy. For [routed TCP dials](crates/wind-core/src/connector.rs), set `ConnectRequest.destination` to `ConnectTarget::Routed(&flow)` and dial `request.target()`. Use `RoutedFlow::direct(ctx)` only when deliberately bypassing routing.
