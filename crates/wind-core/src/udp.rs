@@ -24,7 +24,7 @@ pub struct UdpStream<R = DatagramReceiver> {
 }
 
 /// The raw channels an inbound submits to
-/// [`crate::InboundCallback::handle_udpstream`].
+/// [`crate::SessionDispatch::handle_udpstream`].
 pub type UdpChannels = UdpStream<mpsc::Receiver<UdpPacket>>;
 
 impl UdpStream {

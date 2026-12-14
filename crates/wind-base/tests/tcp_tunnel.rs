@@ -86,7 +86,7 @@ async fn prebound_forward_relays_bytes_preserves_context_and_drains_active_conne
 		let mut dispatcher = Dispatcher::new(InspectRouter(context_tx), wind_core::AppHandle::new().context());
 		dispatcher.add_handler("default", Arc::new(LoopbackOutbound(active.clone())))?;
 		let inbound_task = AbortOnDropHandle::new(tokio::spawn(async move {
-			inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await
+			inbound.listen(InboundStart::standalone(dispatcher)).await
 		}));
 		let mut client = TcpStream::connect(listen).await?;
 		let peer = client.local_addr()?;

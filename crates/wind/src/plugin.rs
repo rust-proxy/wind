@@ -15,7 +15,7 @@ use wind_base::{
 };
 use wind_core::{
 	AbstractInbound, AppContext, ConnectRequest, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest,
-	RoutedFlow, Router, Startup, tcp::AbstractTcpStream, udp::UdpStream,
+	RoutedFlow, Router, SessionDispatch, Startup, tcp::AbstractTcpStream, udp::UdpStream,
 };
 use wind_hysteria2::Hysteria2Outbound;
 use wind_naive::NaiveOutbound;
@@ -99,8 +99,8 @@ impl WindPlugin {
 	}
 }
 
-impl Plugin<Node<WindOutbound>> for WindPlugin {
-	async fn build(self, app: &mut Startup<Node<WindOutbound>>) -> eyre::Result<()> {
+impl Plugin<DefaultRouter, Node<WindOutbound>> for WindPlugin {
+	async fn build(self, app: &mut Startup<DefaultRouter, Node<WindOutbound>>) -> eyre::Result<()> {
 		let ctx = app.context();
 		app.set_tls_sniffer(self.cfg.sniffer.clone());
 		app.set_router(DefaultRouter {
@@ -255,7 +255,6 @@ fn bind_tunnel_socket(
 	})
 }
 
-#[async_trait::async_trait]
 impl AbstractInbound for BoundTunnel {
 	fn tag(&self) -> &str {
 		match self {
@@ -264,7 +263,7 @@ impl AbstractInbound for BoundTunnel {
 		}
 	}
 
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		match self {
 			Self::Tcp(inbound) => inbound.listen(start).await,
 			Self::Udp(inbound) => inbound.listen(start).await,

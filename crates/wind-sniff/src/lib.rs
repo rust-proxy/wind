@@ -23,10 +23,7 @@ pub enum SniffOutcome {
 }
 
 impl TlsSniffer {
-	pub async fn inspect<S: AsyncRead + AsyncWrite + Unpin>(
-		&self,
-		stream: S,
-	) -> (SniffOutcome, impl AsyncRead + AsyncWrite + Unpin + use<S>) {
+	pub async fn inspect<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S) -> (SniffOutcome, Replay<S>) {
 		let (hello, stream) = sniff(stream, self.timeout()).await;
 		let outcome = match hello.filter(|h| self.accepts(h)) {
 			None => SniffOutcome::PassThrough,
@@ -162,10 +159,7 @@ fn parse_hello(mut body: &[u8]) -> Option<ClientHello> {
 	})
 }
 
-async fn sniff<S: AsyncRead + AsyncWrite + Unpin>(
-	mut stream: S,
-	timeout: Duration,
-) -> (Option<ClientHello>, impl AsyncRead + AsyncWrite + Unpin) {
+async fn sniff<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, timeout: Duration) -> (Option<ClientHello>, Replay<S>) {
 	let mut prefix = Vec::new();
 	let (hello, read_error) = match tokio::time::timeout(timeout, read_hello(&mut stream, &mut prefix)).await {
 		Ok(Ok(hello)) => (hello, None),
@@ -201,12 +195,23 @@ async fn read_hello(stream: &mut (impl AsyncRead + Unpin), prefix: &mut Vec<u8>)
 	Ok(None)
 }
 
-// Preserve reads across parse failure and timeout. Writes and half-closes
-// pass directly through even while there are bytes left to replay.
-struct Replay<S> {
+/// Replays bytes and errors consumed during inspection, forwarding writes and
+/// half-closes directly.
+pub struct Replay<S> {
 	prefix: Bytes,
 	read_error: Option<io::Error>,
 	stream: S,
+}
+
+impl<S> Replay<S> {
+	/// Use the same stream type without inspecting or buffering any bytes.
+	pub fn passthrough(stream: S) -> Self {
+		Self {
+			prefix: Bytes::new(),
+			read_error: None,
+			stream,
+		}
+	}
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {

@@ -6,11 +6,11 @@ use async_trait::async_trait;
 use portable_atomic::{AtomicU64, Ordering};
 use tokio::time::{Instant, sleep};
 use wind_core::{
-	AbstractInbound, App, AppContext, InboundStart, Plugin, RouteDecision, RouteRequest, Router, Startup, StatsCollector,
-	TrafficSink, UserId, UserTraffic,
+	AbstractInbound, App, AppContext, InboundStart, Plugin, RouteDecision, RouteRequest, Router, SessionDispatch, Startup,
+	StatsCollector, TrafficSink, UserId, UserTraffic,
 };
 
-type TestApp = App<Infallible>;
+type TestApp = App<Policy, Infallible>;
 
 struct Policy;
 
@@ -22,13 +22,12 @@ impl Router for Policy {
 
 struct Stalled;
 
-#[async_trait]
 impl AbstractInbound for Stalled {
 	fn tag(&self) -> &str {
 		"stalled"
 	}
 
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		pending::<()>().await;
 		drop(start);
 		Ok(())
@@ -38,8 +37,8 @@ impl AbstractInbound for Stalled {
 #[tokio::test(start_paused = true)]
 async fn invalid_periods_fail_before_plugins_and_factories() {
 	struct Unreachable;
-	impl Plugin<Infallible> for Unreachable {
-		async fn build(self, _: &mut Startup<Infallible>) -> eyre::Result<()> {
+	impl Plugin<Policy, Infallible> for Unreachable {
+		async fn build(self, _: &mut Startup<Policy, Infallible>) -> eyre::Result<()> {
 			panic!("plugin ran before validation")
 		}
 	}
@@ -64,8 +63,8 @@ async fn invalid_periods_fail_before_plugins_and_factories() {
 #[tokio::test(start_paused = true)]
 async fn dynamic_period_errors_roll_back_early_dependencies() {
 	struct InvalidPeriod;
-	impl Plugin<Infallible> for InvalidPeriod {
-		async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+	impl Plugin<Policy, Infallible> for InvalidPeriod {
+		async fn build(self, app: &mut Startup<Policy, Infallible>) -> eyre::Result<()> {
 			app.start_dependency(None, |_| Ok(Stalled))?;
 			assert_eq!(
 				app.set_flush_interval(Duration::ZERO).unwrap_err().to_string(),
@@ -86,8 +85,8 @@ async fn dynamic_period_errors_roll_back_early_dependencies() {
 #[tokio::test(start_paused = true)]
 async fn stalled_dependencies_and_plugins_have_the_same_default_deadline() {
 	struct Dependency(bool);
-	impl Plugin<Infallible> for Dependency {
-		async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+	impl Plugin<Policy, Infallible> for Dependency {
+		async fn build(self, app: &mut Startup<Policy, Infallible>) -> eyre::Result<()> {
 			app.start_dependency(None, |_| Ok(Stalled))?;
 			if self.0 {
 				pending::<()>().await;
@@ -111,8 +110,8 @@ async fn stalled_dependencies_and_plugins_have_the_same_default_deadline() {
 
 struct SlowPlugin;
 
-impl Plugin<Infallible> for SlowPlugin {
-	async fn build(self, _: &mut Startup<Infallible>) -> eyre::Result<()> {
+impl Plugin<Policy, Infallible> for SlowPlugin {
+	async fn build(self, _: &mut Startup<Policy, Infallible>) -> eyre::Result<()> {
 		sleep(Duration::from_secs(2)).await;
 		Ok(())
 	}
@@ -120,9 +119,8 @@ impl Plugin<Infallible> for SlowPlugin {
 
 struct Sampling(Arc<AppContext>, Arc<StatsCollector>);
 
-#[async_trait]
 impl AbstractInbound for Sampling {
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		sleep(Duration::from_secs(2)).await;
 		start.ready();
 		self.0.cancelled().await;

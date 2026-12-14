@@ -155,7 +155,7 @@ mod tests {
 	use bytes::Bytes;
 	use tokio::sync::mpsc;
 	use wind_core::{
-		Dispatcher, FlowContext, RouteDecision, RouteRequest, Router,
+		Dispatcher, FlowContext, RouteDecision, RouteRequest, Router, SessionDispatch,
 		hooks::Protocol,
 		rule::{InboundType, NetworkType},
 		types::TargetAddr,
@@ -241,7 +241,6 @@ mod tests {
 			.expect("pre-load the first datagram so the dispatcher can route");
 
 		let err = dispatcher
-			.into_callback()
 			.handle_udpstream(udp_ctx(), UdpChannels { tx, rx })
 			.await
 			.expect_err("the dispatcher must not turn a refused UDP session into success");

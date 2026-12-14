@@ -479,15 +479,14 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(TestManager))?;
 
-	let callback = dispatcher.into_callback();
-	let tuic_callback = callback.clone();
+	let tuic_dispatcher = dispatcher.clone();
 	ctx.spawn(async move {
-		tuic_inbound.listen(InboundStart::standalone(tuic_callback)).await?;
+		tuic_inbound.listen(InboundStart::standalone(tuic_dispatcher)).await?;
 		eyre::Ok(())
 	});
 
 	ctx.spawn(async move {
-		socks_inbound.listen(InboundStart::standalone(callback)).await?;
+		socks_inbound.listen(InboundStart::standalone(dispatcher)).await?;
 		eyre::Ok(())
 	});
 

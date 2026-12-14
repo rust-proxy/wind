@@ -6,7 +6,7 @@
 //! and drives traffic reporting and graceful shutdown.
 //!
 //! [`App::set_router`] captures the concrete [`Router`] for dispatch without
-//! exposing its type to plugins or listeners. Wrappers forward the full
+//! exposing its type to listeners. Wrappers forward the full
 //! [`RouteRequest`](crate::RouteRequest) and [`RouteDecision`](crate::RouteDecision).
 //!
 //! Inbounds are supplied as factory closures so the finalized [`InboundHooks`]
@@ -24,21 +24,20 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::{
-	AbstractInbound, AppContext, AppHandle, Dispatcher, InboundCallback, Outbound, Router, TcpAdmission,
+	AbstractInbound, AppContext, AppHandle, Dispatcher, Outbound, Router, TcpAdmission,
 	dispatcher::OutboundRegistry,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, UserTraffic},
 	inbound::RunningInbound,
 };
 
-type InboundFactory = Box<dyn FnOnce(InboundHooks, Arc<AppContext>) -> Box<dyn AbstractInbound> + Send>;
+// Only startup erases the factory. It spawns a concrete listener with the
+// application's dispatcher and returns its non-generic supervision handle.
+type InboundFactory<D> = Box<dyn FnOnce(InboundHooks, &Arc<AppContext>, D, &TcpAdmission) -> RunningInbound + Send>;
 
-struct Registry<O> {
-	outbounds: Arc<OutboundRegistry<O>>,
-	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
-	factories: Vec<(Option<String>, InboundFactory)>,
+struct PendingInbound<D> {
+	fixed: Option<String>,
+	spawn: InboundFactory<D>,
 }
-
-type BindInbound<O> = Box<dyn Fn(&Registry<O>, Arc<AppContext>, Option<&str>) -> eyre::Result<InboundCallback> + Send>;
 
 /// How long [`App::run`] waits for in-flight tasks after cancelling the context
 /// token, unless overridden with [`App::set_shutdown_timeout`].
@@ -47,14 +46,14 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A startup step registered with [`App::add_plugin`]. The application keeps
 /// ownership of resources while this future performs asynchronous setup.
-pub trait Plugin<O: Outbound>: Send + 'static {
-	fn build(self, startup: &mut Startup<O>) -> impl Future<Output = eyre::Result<()>> + Send;
+pub trait Plugin<R: Router, O: Outbound>: Send + 'static {
+	fn build(self, startup: &mut Startup<R, O>) -> impl Future<Output = eyre::Result<()>> + Send;
 }
 
 type BuildFuture<'a> = Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>>;
-type Configure<O> = Box<dyn FnOnce(&mut Startup<O>) -> eyre::Result<()> + Send>;
+type Configure<R, O> = Box<dyn FnOnce(&mut Startup<R, O>) -> eyre::Result<()> + Send>;
 
-type Build<O> = Box<dyn for<'a> FnOnce(&'a mut Startup<O>) -> BuildFuture<'a> + Send>;
+type Build<R, O> = Box<dyn for<'a> FnOnce(&'a mut Startup<R, O>) -> BuildFuture<'a> + Send>;
 
 #[derive(Clone, Copy)]
 enum Interval {
@@ -75,27 +74,27 @@ impl Interval {
 	}
 }
 
-enum Step<O> {
-	Configure(Configure<O>),
+enum Step<R, O> {
+	Configure(Configure<R, O>),
 	Interval(Interval, Duration),
-	Plugin { name: &'static str, build: Build<O> },
+	Plugin { name: &'static str, build: Build<R, O> },
 }
 
 /// An ordered plan. Registration does not start listeners or poll plugins.
-pub struct App<O> {
+pub struct App<R, O> {
 	handle: AppHandle,
 	_cancel: tokio_util::sync::DropGuard,
-	steps: Vec<Step<O>>,
+	steps: Vec<Step<R, O>>,
 	startup_timeout: Duration,
 	tcp_admission: TcpAdmission,
 }
 
 /// Registration state borrowed by plugins while starting the application.
 /// The runtime retains the latest settings even if a plugin fails.
-pub struct Startup<O> {
+pub struct Startup<R, O> {
 	ctx: Arc<AppContext>,
 	tcp_admission: TcpAdmission,
-	bind_inbound: Option<BindInbound<O>>,
+	router: Option<Arc<R>>,
 	conn_hooks: Vec<Arc<dyn ConnectionHooks>>,
 	traffic_sink: Option<Arc<dyn TrafficSink>>,
 	/// Externally-owned collector shared with e.g. a REST API. When set, the
@@ -105,17 +104,19 @@ pub struct Startup<O> {
 	flush_interval: Duration,
 	sample_interval: Duration,
 	shutdown_timeout: Duration,
-	registry: Registry<O>,
+	outbounds: Arc<OutboundRegistry<O>>,
+	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
+	factories: Vec<PendingInbound<Dispatcher<R, O>>>,
 	early: mpsc::UnboundedSender<RunningInbound>,
 }
 
-impl<O: Outbound> Default for App<O> {
+impl<R: Router, O: Outbound> Default for App<R, O> {
 	fn default() -> Self {
 		Self::new()
 	}
 }
 
-impl<O: Outbound> App<O> {
+impl<R: Router, O: Outbound> App<R, O> {
 	pub fn new() -> Self {
 		let handle = AppHandle::new();
 		Self {
@@ -134,7 +135,7 @@ impl<O: Outbound> App<O> {
 
 	/// Register an asynchronous startup step. Its errors surface from
 	/// [`Self::run`].
-	pub fn add_plugin<P: Plugin<O>>(mut self, plugin: P) -> Self {
+	pub fn add_plugin<P: Plugin<R, O>>(mut self, plugin: P) -> Self {
 		self.steps.push(Step::Plugin {
 			name: std::any::type_name::<P>(),
 			build: Box::new(move |startup| Box::pin(plugin.build(startup))),
@@ -142,14 +143,14 @@ impl<O: Outbound> App<O> {
 		self
 	}
 
-	fn configure(self, configure: impl FnOnce(&mut Startup<O>) + Send + 'static) -> Self {
+	fn configure(self, configure: impl FnOnce(&mut Startup<R, O>) + Send + 'static) -> Self {
 		self.try_configure(move |startup| {
 			configure(startup);
 			Ok(())
 		})
 	}
 
-	fn try_configure(mut self, configure: impl FnOnce(&mut Startup<O>) -> eyre::Result<()> + Send + 'static) -> Self {
+	fn try_configure(mut self, configure: impl FnOnce(&mut Startup<R, O>) -> eyre::Result<()> + Send + 'static) -> Self {
 		self.steps.push(Step::Configure(Box::new(configure)));
 		self
 	}
@@ -168,7 +169,7 @@ impl<O: Outbound> App<O> {
 	}
 
 	/// Register [`Startup::set_router`] in declaration order.
-	pub fn set_router(self, router: impl Router) -> Self {
+	pub fn set_router(self, router: R) -> Self {
 		self.configure(move |startup| startup.set_router(router))
 	}
 
@@ -352,23 +353,21 @@ impl<O: Outbound> App<O> {
 	}
 }
 
-impl<O: Outbound> Startup<O> {
+impl<R: Router, O: Outbound> Startup<R, O> {
 	fn new(ctx: Arc<AppContext>, early: mpsc::UnboundedSender<RunningInbound>, tcp_admission: TcpAdmission) -> Self {
 		Self {
 			ctx,
 			tcp_admission,
-			bind_inbound: None,
+			router: None,
 			conn_hooks: Vec::new(),
 			traffic_sink: None,
 			stats_collector: None,
 			flush_interval: Duration::from_secs(60),
 			sample_interval: InboundHooks::default().sample_interval,
 			shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
-			registry: Registry {
-				outbounds: Arc::default(),
-				sniffer: None,
-				factories: Vec::new(),
-			},
+			outbounds: Arc::default(),
+			sniffer: None,
+			factories: Vec::new(),
 			early,
 		}
 	}
@@ -382,30 +381,22 @@ impl<O: Outbound> Startup<O> {
 	/// [`crate::RouteAction::Default`]. A duplicate returns an error without
 	/// replacing the original handler.
 	pub fn add_outbound(&mut self, name: impl Into<String>, handler: Arc<O>) -> eyre::Result<()> {
-		Arc::make_mut(&mut self.registry.outbounds).insert(name.into(), handler)
+		Arc::make_mut(&mut self.outbounds).insert(name.into(), handler)
 	}
 
 	/// A previously registered outbound, for resolving plugin dependencies.
 	pub fn outbound(&self, name: &str) -> Option<&Arc<O>> {
-		self.registry.outbounds.get(name)
+		self.outbounds.get(name)
 	}
 
 	pub fn set_tls_sniffer(&mut self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) {
-		self.registry.sniffer = sniffer;
+		self.sniffer = sniffer;
 	}
 
 	/// Bind the final set of outbounds and listeners at startup, independent
 	/// of the order in which plugins register them.
-	pub fn set_router(&mut self, router: impl Router) {
-		let router = Arc::new(router);
-		self.bind_inbound = Some(Box::new(move |registry, ctx, fixed| {
-			let dispatcher =
-				Dispatcher::from_registry(router.clone(), registry.outbounds.clone(), registry.sniffer.clone(), ctx);
-			Ok(match fixed {
-				Some(name) => dispatcher.with_outbound(name)?.into_callback(),
-				None => dispatcher.into_callback(),
-			})
-		}));
+	pub fn set_router(&mut self, router: R) {
+		self.router = Some(Arc::new(router));
 	}
 
 	pub fn add_connection_hooks(&mut self, hooks: Arc<dyn ConnectionHooks>) {
@@ -465,9 +456,7 @@ impl<O: Outbound> Startup<O> {
 		I: AbstractInbound,
 		F: FnOnce(InboundHooks, Arc<AppContext>) -> I + Send + 'static,
 	{
-		self.registry
-			.factories
-			.push((None, Box::new(move |hooks, ctx| Box::new(factory(hooks, ctx)))));
+		self.register_inbound(None, factory)
 	}
 
 	/// Bind this inbound to an exact outbound, without consulting the router.
@@ -476,10 +465,21 @@ impl<O: Outbound> Startup<O> {
 		I: AbstractInbound,
 		F: FnOnce(InboundHooks, Arc<AppContext>) -> I + Send + 'static,
 	{
-		self.registry.factories.push((
-			Some(outbound.into()),
-			Box::new(move |hooks, ctx| Box::new(factory(hooks, ctx))),
-		));
+		self.register_inbound(Some(outbound.into()), factory)
+	}
+
+	fn register_inbound<I: AbstractInbound>(
+		&mut self,
+		fixed: Option<String>,
+		factory: impl FnOnce(InboundHooks, Arc<AppContext>) -> I + Send + 'static,
+	) {
+		self.factories.push(PendingInbound {
+			fixed,
+			spawn: Box::new(move |hooks, ctx, dispatcher, admission| {
+				let inbound = factory(hooks, ctx.clone());
+				RunningInbound::spawn(ctx, inbound, dispatcher, admission, None)
+			}),
+		});
 	}
 
 	/// Start an eager transport dependency with the router, outbounds and
@@ -491,14 +491,18 @@ impl<O: Outbound> Startup<O> {
 		fixed: Option<&str>,
 		factory: impl FnOnce(Arc<AppContext>) -> eyre::Result<I>,
 	) -> eyre::Result<()> {
-		let bind = self
-			.bind_inbound
+		let router = self
+			.router
 			.as_ref()
 			.ok_or_else(|| eyre::eyre!("start_dependency: no router set"))?;
 		let (scope, guard) = self.ctx.child_scope();
-		let callback = bind(&self.registry, scope.clone(), fixed)?;
+		let mut dispatcher =
+			Dispatcher::from_registry(router.clone(), self.outbounds.clone(), self.sniffer.clone(), scope.clone());
+		if let Some(name) = fixed {
+			dispatcher = dispatcher.with_outbound(name)?;
+		}
 		let inbound = factory(scope.clone())?;
-		let listener = RunningInbound::spawn(&scope, Box::new(inbound), callback, &self.tcp_admission, Some(guard));
+		let listener = RunningInbound::spawn(&scope, inbound, dispatcher, &self.tcp_admission, Some(guard));
 		self.early
 			.send(listener)
 			.map_err(|_| eyre::eyre!("startup supervisor stopped"))
@@ -566,14 +570,16 @@ impl<O: Outbound> Startup<O> {
 		let Self {
 			ctx,
 			tcp_admission,
-			bind_inbound,
+			router,
 			conn_hooks,
 			stats_collector,
 			sample_interval,
-			mut registry,
+			outbounds,
+			sniffer,
+			factories,
 			..
 		} = self;
-		let bind = bind_inbound.ok_or_else(|| eyre::eyre!("App::run: no router set"))?;
+		let router = router.ok_or_else(|| eyre::eyre!("App::run: no router set"))?;
 
 		// Finalize the hooks bundle from the registered pieces.
 		let connection = match conn_hooks.len() {
@@ -588,20 +594,19 @@ impl<O: Outbound> Startup<O> {
 		};
 
 		// Validate all fixed bindings before invoking any listener factory.
-		// Keep the routed callback alive for apps with only eager dependencies.
-		let routed = bind(&registry, ctx.clone(), None)?;
-		let mut factories = Vec::with_capacity(registry.factories.len());
-		for (fixed, factory) in std::mem::take(&mut registry.factories) {
-			let callback = match fixed {
-				Some(name) => bind(&registry, ctx.clone(), Some(&name))?,
+		// Keep the final registry alive even with only eager dependencies.
+		let routed = Dispatcher::from_registry(router, outbounds, sniffer, ctx.clone());
+		let mut listeners = Vec::with_capacity(factories.len());
+		for PendingInbound { fixed, spawn } in factories {
+			let dispatcher = match fixed {
+				Some(name) => routed.with_outbound(name)?,
 				None => routed.clone(),
 			};
-			factories.push((callback, factory));
+			listeners.push((dispatcher, spawn));
 		}
 		RunningInbound::wait_for_startup(running, deadline).await?;
-		for (callback, factory) in factories {
-			let inbound = factory(hooks.clone(), ctx.clone());
-			running.push(RunningInbound::spawn(&ctx, inbound, callback, &tcp_admission, None));
+		for (dispatcher, spawn) in listeners {
+			running.push(spawn(hooks.clone(), &ctx, dispatcher, &tcp_admission));
 			RunningInbound::wait_for_startup(running, deadline).await?;
 		}
 
@@ -788,9 +793,9 @@ mod tests {
 	use tokio::sync::Notify;
 
 	use super::*;
-	use crate::{InboundStart, RouteDecision, RouteRequest, UserId, UserTraffic};
+	use crate::{InboundStart, RouteDecision, RouteRequest, SessionDispatch, UserId, UserTraffic};
 
-	type TestApp = App<Infallible>;
+	type TestApp = App<StubRouter, Infallible>;
 
 	/// Minimal router for unit tests — rejects everything.
 	struct StubRouter;
@@ -888,9 +893,8 @@ mod tests {
 		release: Arc<Notify>,
 	}
 
-	#[async_trait]
 	impl AbstractInbound for SamplingInbound {
-		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+		async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 			start.ready();
 			self.ctx.cancelled().await;
 			self.release.notified().await;
@@ -962,13 +966,12 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn shutdown_flush_preserves_startup_and_listener_errors() {
 		struct FailingInbound(Option<tokio_util::sync::CancellationToken>);
-		#[async_trait]
 		impl AbstractInbound for FailingInbound {
 			fn tag(&self) -> &str {
 				"failing"
 			}
 
-			async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+			async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 				if let Some(trigger) = &self.0 {
 					start.ready();
 					trigger.cancelled().await;
@@ -1017,8 +1020,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn plugin_rollback_flushes_after_early_writers_exit() {
 		struct BrokenPlugin(Arc<StatsCollector>, Option<Arc<FlakySink>>);
-		impl Plugin<Infallible> for BrokenPlugin {
-			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+		impl Plugin<StubRouter, Infallible> for BrokenPlugin {
+			async fn build(self, app: &mut Startup<StubRouter, Infallible>) -> eyre::Result<()> {
 				if let Some(sink) = self.1 {
 					app.set_traffic_sink(sink);
 					app.set_stats_collector(self.0.clone());
@@ -1049,8 +1052,8 @@ mod tests {
 
 	struct PendingPlugin(Arc<Notify>);
 
-	impl Plugin<Infallible> for PendingPlugin {
-		async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+	impl Plugin<StubRouter, Infallible> for PendingPlugin {
+		async fn build(self, app: &mut Startup<StubRouter, Infallible>) -> eyre::Result<()> {
 			let token = app.context().child_token();
 			app.context().spawn(async move {
 				self.0.notify_one();
@@ -1113,8 +1116,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn early_failure_interrupts_a_pending_plugin() {
 		struct Early;
-		impl Plugin<Infallible> for Early {
-			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+		impl Plugin<StubRouter, Infallible> for Early {
+			async fn build(self, app: &mut Startup<StubRouter, Infallible>) -> eyre::Result<()> {
 				let trigger = tokio_util::sync::CancellationToken::new();
 				trigger.cancel();
 				app.set_router(StubRouter);
@@ -1141,19 +1144,18 @@ mod tests {
 	#[tokio::test]
 	async fn failed_dependency_cancels_its_scope_without_masking_the_error() {
 		struct Failed;
-		#[async_trait]
 		impl AbstractInbound for Failed {
 			fn tag(&self) -> &str {
 				"early"
 			}
 
-			async fn listen(&self, _start: InboundStart) -> eyre::Result<()> {
+			async fn listen<D: SessionDispatch>(&self, _start: InboundStart<D>) -> eyre::Result<()> {
 				eyre::bail!("synthetic bind failure")
 			}
 		}
 		struct Early;
-		impl Plugin<Infallible> for Early {
-			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+		impl Plugin<StubRouter, Infallible> for Early {
+			async fn build(self, app: &mut Startup<StubRouter, Infallible>) -> eyre::Result<()> {
 				app.start_dependency(None, |_| Ok(Failed))
 			}
 		}
@@ -1166,8 +1168,8 @@ mod tests {
 	#[tokio::test]
 	async fn failed_dependency_factory_releases_its_private_workers() {
 		struct Factory;
-		impl Plugin<Infallible> for Factory {
-			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+		impl Plugin<StubRouter, Infallible> for Factory {
+			async fn build(self, app: &mut Startup<StubRouter, Infallible>) -> eyre::Result<()> {
 				let (done, stopped) = tokio::sync::oneshot::channel();
 				let err = app
 					.start_dependency(None, |scope| -> eyre::Result<CaptureInbound> {
@@ -1324,9 +1326,8 @@ mod tests {
 	/// Hold the captured hooks until normal cancellation.
 	struct CaptureInbound(tokio_util::sync::CancellationToken);
 
-	#[async_trait]
 	impl AbstractInbound for CaptureInbound {
-		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+		async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 			start.ready();
 			self.0.cancelled().await;
 			Ok(())
@@ -1338,13 +1339,12 @@ mod tests {
 		fail: bool,
 	}
 
-	#[async_trait]
 	impl AbstractInbound for ExitingInbound {
 		fn tag(&self) -> &str {
 			"test-listener"
 		}
 
-		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+		async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 			start.ready();
 			self.exit.cancelled().await;
 			if self.fail {
@@ -1383,9 +1383,8 @@ mod tests {
 			ctx: Arc<AppContext>,
 		}
 
-		#[async_trait]
 		impl AbstractInbound for StartingInbound {
-			async fn listen(&self, _start: InboundStart) -> eyre::Result<()> {
+			async fn listen<D: SessionDispatch>(&self, _start: InboundStart<D>) -> eyre::Result<()> {
 				self.trigger.cancel();
 				self.ctx.cancelled().await;
 				Ok(())
@@ -1393,8 +1392,8 @@ mod tests {
 		}
 
 		struct Early(tokio_util::sync::CancellationToken);
-		impl Plugin<Infallible> for Early {
-			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
+		impl Plugin<StubRouter, Infallible> for Early {
+			async fn build(self, app: &mut Startup<StubRouter, Infallible>) -> eyre::Result<()> {
 				app.start_dependency(None, |_| {
 					Ok(ExitingInbound {
 						exit: self.0,
@@ -1516,7 +1515,7 @@ mod tests {
 
 	#[test]
 	fn default_intervals_and_timeout() {
-		let app = Startup::<Infallible>::new(
+		let app = Startup::<StubRouter, Infallible>::new(
 			AppHandle::new().context(),
 			mpsc::unbounded_channel().0,
 			TcpAdmission::default(),

@@ -8,11 +8,10 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info};
-use wind_core::{AbstractInbound, InboundHooks, InboundStart};
+use wind_core::{AbstractInbound, InboundHooks, InboundStart, SessionDispatch};
 use wind_quic::{
 	QuicConnection as _, ServerTlsConfig,
 	quiche::{CertStore, bind_server_with_socket},
@@ -139,13 +138,12 @@ impl TuicheInbound {
 	}
 }
 
-#[async_trait]
 impl AbstractInbound for TuicheInbound {
 	fn tag(&self) -> &str {
 		&self.inbound_tag
 	}
 
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		info!("Starting wind-tuic (quiche) inbound on {}", self.listen_addr);
 
 		let tls = ServerTlsConfig::from_pem_paths(self.cert_path.clone(), self.private_key_path.clone());

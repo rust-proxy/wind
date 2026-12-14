@@ -5,7 +5,7 @@ use support::LoggingRouter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use wind_acl::AclEngine;
 use wind_core::{
-	Dispatcher, FlowContext, Outbound, Protocol, RoutedFlow, rule::NetworkType, sniff::TlsSnifferConfig,
+	Dispatcher, FlowContext, Outbound, Protocol, RoutedFlow, SessionDispatch, rule::NetworkType, sniff::TlsSnifferConfig,
 	tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
 };
 
@@ -88,10 +88,6 @@ async fn domain_rule_selects_outbound_and_only_explicit_override_changes_target(
 		let (mut peer, stream) = duplex(wire.len() + 1);
 		peer.write_all(&wire).await.unwrap();
 		peer.shutdown().await.unwrap();
-		dispatcher
-			.into_callback()
-			.handle_tcpstream(flow(ip_target()), stream)
-			.await
-			.unwrap();
+		dispatcher.handle_tcpstream(flow(ip_target()), stream).await.unwrap();
 	}
 }

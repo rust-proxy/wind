@@ -14,14 +14,13 @@ use std::{
 	},
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, warn};
 use wind_core::{
-	AbstractInbound, FlowContext, InboundCallback, InboundStart, Protocol as WProtocol,
+	AbstractInbound, FlowContext, InboundStart, Protocol as WProtocol, SessionDispatch,
 	rule::NetworkType,
 	types::TargetAddr,
 	udp::{UdpChannels, UdpPacket},
@@ -61,7 +60,7 @@ const MAX_UDP_TUNNEL_SESSIONS: usize = 4096;
 /// TCP port forwarder as a wind-core inbound.
 ///
 /// Each accepted connection is handed to the dispatcher via
-/// [`InboundCallback::handle_tcpstream`] with the configured remote target.
+/// [`SessionDispatch::handle_tcpstream`] with the configured remote target.
 pub struct TunnelTcpInbound {
 	admission: Option<wind_core::TcpAdmission>,
 	remote: TargetAddr,
@@ -104,13 +103,12 @@ impl TunnelTcpInbound {
 	}
 }
 
-#[async_trait]
 impl AbstractInbound for TunnelTcpInbound {
 	fn tag(&self) -> &str {
 		&self.tag
 	}
 
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		let listen_addr = self.local_addr()?;
 		let admission = self.admission.as_ref().unwrap_or_else(|| start.tcp_admission()).clone();
 		let cb = start.ready();
@@ -187,7 +185,7 @@ struct UdpTunnelSession {
 ///
 /// Packets from different source addresses get separate UDP relay sessions.
 /// Each session is routed through the dispatcher via
-/// [`InboundCallback::handle_udpstream`].
+/// [`SessionDispatch::handle_udpstream`].
 ///
 /// At most [`MAX_UDP_TUNNEL_SESSIONS`] sources are tracked at once; packets
 /// from further new sources are dropped until the idle GC frees a slot, so a
@@ -260,7 +258,7 @@ impl TunnelUdpInbound {
 		self
 	}
 
-	async fn listen_peer(&self, cb: InboundCallback, peer: SocketAddr, local_port: u16) -> eyre::Result<()> {
+	async fn listen_peer(&self, cb: impl SessionDispatch, peer: SocketAddr, local_port: u16) -> eyre::Result<()> {
 		let (to_out, from_local) = tokio::sync::mpsc::channel(64);
 		let (to_local, mut from_out) = tokio::sync::mpsc::channel::<UdpPacket>(64);
 		let ctx = FlowContext {
@@ -303,13 +301,12 @@ impl TunnelUdpInbound {
 	}
 }
 
-#[async_trait]
 impl AbstractInbound for TunnelUdpInbound {
 	fn tag(&self) -> &str {
 		&self.tag
 	}
 
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		let listen_addr = self.local_addr()?;
 		let cb = start.ready();
 		if let Some(peer) = self.peer {
@@ -571,10 +568,10 @@ mod tests {
 	}
 
 	/// Build a dispatcher wired to the given test handler.
-	fn standalone(handler: TestHandler) -> InboundStart {
+	fn standalone(handler: TestHandler) -> InboundStart<impl SessionDispatch> {
 		let mut d = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 		d.add_handler("default", Arc::new(handler)).unwrap();
-		InboundStart::standalone(d.into_callback())
+		InboundStart::standalone(d)
 	}
 
 	// ── TCP tunnel tests ──────────────────────────────────────────────────

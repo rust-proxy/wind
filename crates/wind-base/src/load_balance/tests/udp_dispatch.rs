@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use wind_core::{
-	Dispatcher, InboundCallback, RouteAction, RouteDecision, RouteRequest, Router,
+	Dispatcher, RouteAction, RouteDecision, RouteRequest, Router, SessionDispatch,
 	udp::{UdpChannels, UdpPacket},
 };
 
@@ -59,7 +59,7 @@ impl Outbound for Child {
 }
 
 struct Fixture {
-	callback: InboundCallback,
+	callback: Dispatcher<TestRouter, Node<Child>>,
 	group: Arc<LoadBalanceOutbound<Child>>,
 	sessions: mpsc::UnboundedReceiver<Session>,
 }
@@ -79,7 +79,7 @@ impl Fixture {
 		let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
 		dispatcher.add_handler("group", Arc::new(Node::Group(group.clone()))).unwrap();
 		Self {
-			callback: dispatcher.into_callback(),
+			callback: dispatcher,
 			group,
 			sessions,
 		}
@@ -146,7 +146,7 @@ async fn nested_groups_share_state_and_use_only_the_first_routed_target() {
 	));
 	let mut dispatcher = Dispatcher::new(TestRouter, wind_core::AppHandle::new().context());
 	dispatcher.add_handler("group", Arc::new(Node::Group(outer.clone()))).unwrap();
-	f.callback = dispatcher.into_callback();
+	f.callback = dispatcher;
 
 	let other = TargetAddr::IPv4([192, 0, 2, 3].into(), 443);
 	for alias in ["one.invalid", "two.invalid"] {
@@ -183,7 +183,7 @@ async fn consistent_hash_uses_the_routed_first_target() {
 	dispatcher
 		.add_handler("group", Arc::new(Node::Group(f.group.clone())))
 		.unwrap();
-	f.callback = dispatcher.with_outbound("group").unwrap().into_callback();
+	f.callback = dispatcher.with_outbound("group").unwrap();
 	let fixed = f.dispatch(&[original.clone(), BLOCKED]).await;
 	assert_ne!(fixed.child, expected);
 	assert_eq!(fixed.original, original);

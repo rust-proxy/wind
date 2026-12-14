@@ -1,6 +1,6 @@
 //! Generic dispatcher: sits between inbound and outbound.
 //!
-//! The dispatcher receives flows through an [`InboundCallback`], evaluates
+//! The dispatcher receives flows through [`SessionDispatch`], evaluates
 //! routing rules via a user-supplied [`Router`], and hands the connection off
 //! to the matching [`Outbound`] handler.
 //!
@@ -11,8 +11,8 @@
 //!   `tuic-server`) where ACL rules and outbound configs are known.
 //! * [`Outbound`] – a statically dispatched handler. A host can use an enum for
 //!   a heterogeneous set of named protocols.
-//! * [`Dispatcher`] – wraps a router and a map of named handlers, and supplies
-//!   a cloneable [`InboundCallback`] to listeners.
+//! * [`Dispatcher`] – wraps a router and a map of named handlers, and
+//!   implements [`SessionDispatch`] for listeners.
 
 use std::{
 	borrow::Cow,
@@ -21,14 +21,13 @@ use std::{
 	sync::Arc,
 };
 
-use async_trait::async_trait;
 use futures_util::stream::{self, Stream};
 use tokio::sync::mpsc;
 use tracing::Instrument;
-use wind_sniff::Destination;
+use wind_sniff::{Destination, Replay};
 
 use crate::{
-	AppContext, BoxTcpStream,
+	AppContext,
 	flow::{FlowContext, InspectedFlow, RoutedFlow},
 	outbound::Outbound,
 	tcp::AbstractTcpStream,
@@ -186,20 +185,20 @@ impl<O> OutboundRegistry<O> {
 /// ```
 /// # use std::sync::Arc;
 /// # use wind_core::{AbstractInbound, AppContext, Outbound, Router};
-/// # async fn serve(inbound: &dyn AbstractInbound, ctx: Arc<AppContext>,
+/// # async fn serve(inbound: &impl AbstractInbound, ctx: Arc<AppContext>,
 /// #     router: impl Router, outbound: Arc<impl Outbound>) -> eyre::Result<()> {
 /// use wind_core::{Dispatcher, InboundStart};
 ///
 /// let mut dispatcher = Dispatcher::new(router, ctx);
 /// dispatcher.add_handler("direct", outbound)?;
-/// let start = InboundStart::standalone(dispatcher.into_callback());
+/// let start = InboundStart::standalone(dispatcher);
 /// inbound.listen(start).await
 /// # }
 /// ```
-pub struct Dispatcher<R: Router, O: Outbound> {
+pub struct Dispatcher<R, O> {
 	router: Arc<R>,
 	handlers: Arc<OutboundRegistry<O>>,
-	fixed_outbound: Option<String>,
+	fixed_outbound: Option<Arc<str>>,
 	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 	context: Arc<AppContext>,
 }
@@ -231,16 +230,11 @@ impl<R: Router, O: Outbound> Dispatcher<R, O> {
 		self
 	}
 
-	/// Register an outbound before [`Self::into_callback`]. The first handler
+	/// Register an outbound before starting a listener. The first handler
 	/// serves [`RouteAction::Default`]. Duplicate names leave the original
 	/// intact.
 	pub fn add_handler(&mut self, name: impl Into<String>, handler: Arc<O>) -> eyre::Result<()> {
 		Arc::make_mut(&mut self.handlers).insert(name.into(), handler)
-	}
-
-	/// Finish configuration and share only the flow submission interface.
-	pub fn into_callback(self) -> InboundCallback {
-		InboundCallback(Arc::new(self))
 	}
 
 	/// Derive an inbound-specific dispatcher that bypasses the router.
@@ -251,14 +245,14 @@ impl<R: Router, O: Outbound> Dispatcher<R, O> {
 			return Err(eyre::eyre!("unknown fixed outbound '{name}'"));
 		}
 		let mut dispatcher = self.clone();
-		dispatcher.fixed_outbound = Some(name);
+		dispatcher.fixed_outbound = Some(name.into());
 		Ok(dispatcher)
 	}
 
 	async fn route(&self, request: InspectedFlow) -> eyre::Result<(Arc<O>, RoutedFlow)> {
 		let ctx = &request.context;
 		let RouteDecision { action, checked_target } = if let Some(name) = &self.fixed_outbound {
-			RouteDecision::forward(name.as_str())
+			RouteDecision::forward(name.as_ref())
 		} else {
 			let input = match request.match_domain() {
 				Some(domain) => RouteRequest::Sniffed { context: ctx, domain },
@@ -301,68 +295,58 @@ impl<R: Router, O: Outbound> Clone for Dispatcher<R, O> {
 	}
 }
 
-/// Obtain this handle from [`Dispatcher::into_callback`] or the listener
-/// entry point and clone it into connection tasks. Each call submits one TCP
-/// stream or a whole UDP association, including all its subsequent
-/// destinations.
-#[derive(Clone)]
-pub struct InboundCallback(Arc<dyn Dispatch>);
-
-// Erase the router only at the session boundary. Inspect the concrete TCP
-// stream before boxing so even a replay stream has a single I/O trait object.
-#[async_trait]
-trait Dispatch: Send + Sync {
-	fn inspection(&self) -> Option<(&crate::sniff::TlsSniffer, &AppContext)>;
-	async fn dispatch_tcp(&self, request: InspectedFlow, stream: BoxTcpStream) -> eyre::Result<()>;
-	async fn dispatch_udp(&self, inbound: FlowContext, udp_stream: UdpChannels) -> eyre::Result<()>;
-}
-
-impl InboundCallback {
+/// Clone the dispatcher into each connection task. Listeners only need this
+/// interface and never name the application's router or outbound types.
+pub trait SessionDispatch: Clone + Send + Sync + 'static {
 	/// Submit the accepted stream with the destination requested by the client.
-	pub async fn handle_tcpstream(&self, ctx: FlowContext, stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
-		let span = tracing::debug_span!("dispatch_tcp", target = %ctx.target);
-		self.dispatch_tcp(ctx, stream).instrument(span).await
-	}
+	fn handle_tcpstream<S: AbstractTcpStream + 'static>(
+		&self,
+		ctx: FlowContext,
+		stream: S,
+	) -> impl Future<Output = eyre::Result<()>> + Send;
 
 	/// Submit both directions of one association. The first packet provides
 	/// the destination for routing, so the initial context may use a
 	/// placeholder.
-	pub async fn handle_udpstream(&self, ctx: FlowContext, udp_stream: UdpChannels) -> eyre::Result<()> {
-		self.0
-			.dispatch_udp(ctx, udp_stream)
-			.instrument(tracing::debug_span!("dispatch_udp"))
-			.await
+	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl Future<Output = eyre::Result<()>> + Send;
+}
+
+impl<R: Router, O: Outbound> SessionDispatch for Dispatcher<R, O> {
+	fn handle_tcpstream<S: AbstractTcpStream + 'static>(
+		&self,
+		ctx: FlowContext,
+		stream: S,
+	) -> impl Future<Output = eyre::Result<()>> + Send {
+		let span = tracing::debug_span!("dispatch_tcp", target = %ctx.target);
+		self.dispatch_tcp(ctx, stream).instrument(span)
 	}
 
+	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl Future<Output = eyre::Result<()>> + Send {
+		self.dispatch_udp(ctx, stream)
+			.instrument(tracing::debug_span!("dispatch_udp"))
+	}
+}
+
+impl<R: Router, O: Outbound> Dispatcher<R, O> {
 	async fn dispatch_tcp(&self, ctx: FlowContext, stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
 		let (destination, port) = match &ctx.target {
 			TargetAddr::IPv4(ip, port) => (Destination::Ip((*ip).into()), *port),
 			TargetAddr::IPv6(ip, port) => (Destination::Ip((*ip).into()), *port),
 			TargetAddr::Domain(name, port) => (Destination::Domain(name), *port),
 		};
-		let (request, stream): (_, BoxTcpStream) = if let Some((sniffer, context)) = self.0.inspection()
+		// Keep a single outbound instantiation per incoming stream type.
+		let (request, stream) = if let Some(sniffer) = &self.sniffer
+			&& (self.fixed_outbound.is_none() || sniffer.overrides_destination())
 			&& sniffer.should_inspect(&ctx.inbound_tag, ctx.source.map(|s| s.ip()), destination, port)
 		{
 			let (outcome, stream) = tokio::select! {
-				_ = context.cancelled() => return Ok(()),
+				_ = self.context.cancelled() => return Ok(()),
 				result = sniffer.inspect(stream) => result,
 			};
-			(InspectedFlow::inspected(ctx, outcome, port), Box::new(stream))
+			(InspectedFlow::inspected(ctx, outcome, port), stream)
 		} else {
-			(InspectedFlow::new(ctx), Box::new(stream))
+			(InspectedFlow::new(ctx), Replay::passthrough(stream))
 		};
-		self.0.dispatch_tcp(request, stream).await
-	}
-}
-
-#[async_trait]
-impl<R: Router, O: Outbound> Dispatch for Dispatcher<R, O> {
-	fn inspection(&self) -> Option<(&crate::sniff::TlsSniffer, &AppContext)> {
-		let sniffer = self.sniffer.as_deref()?;
-		(self.fixed_outbound.is_none() || sniffer.overrides_destination()).then_some((sniffer, &self.context))
-	}
-
-	async fn dispatch_tcp(&self, request: InspectedFlow, stream: BoxTcpStream) -> eyre::Result<()> {
 		let (handler, flow) = self.route(request).await?;
 		handler.handle_tcp(flow, stream).await
 	}
@@ -526,7 +510,7 @@ mod tests {
 		dispatcher.add_handler("default", fallback.clone())?;
 		dispatcher.add_handler("selected", selected.clone())?;
 		assert!(dispatcher.with_outbound("missing").is_err());
-		let fixed = dispatcher.with_outbound("selected")?.into_callback();
+		let fixed = dispatcher.with_outbound("selected")?;
 		let target = TargetAddr::Domain("remote.invalid".into(), 443);
 		let (stream, _peer) = tokio::io::duplex(8);
 		fixed.handle_tcpstream(fc(&target, true), stream).await?;
@@ -544,7 +528,7 @@ mod tests {
 		assert!(!fallback.tcp_called.load(Ordering::Relaxed));
 		assert!(!fallback.udp_called.load(Ordering::Relaxed));
 		let (stream, _peer) = tokio::io::duplex(8);
-		assert!(dispatcher.into_callback().handle_tcpstream(fc_udp(), stream).await.is_err());
+		assert!(dispatcher.handle_tcpstream(fc_udp(), stream).await.is_err());
 		Ok(())
 	}
 
@@ -563,7 +547,7 @@ mod tests {
 		let (client, _server) = tokio::io::duplex(1024);
 
 		let target = TargetAddr::Domain("app.proxy.me".into(), 443);
-		dispatcher.into_callback().handle_tcpstream(fc(&target, true), client).await?;
+		dispatcher.handle_tcpstream(fc(&target, true), client).await?;
 
 		assert!(proxy_handler.tcp_called.load(Ordering::Relaxed));
 		assert!(!default_handler.tcp_called.load(Ordering::Relaxed));
@@ -596,7 +580,7 @@ mod tests {
 		.unwrap();
 		drop(tx2);
 
-		dispatcher.into_callback().handle_udpstream(fc_udp(), stream).await.unwrap();
+		dispatcher.handle_udpstream(fc_udp(), stream).await.unwrap();
 		assert!(handler.udp_called.load(Ordering::Relaxed));
 	}
 
@@ -611,7 +595,7 @@ mod tests {
 		let (client, _server) = tokio::io::duplex(1024);
 		let target = TargetAddr::Domain("blocked.com".into(), 80);
 
-		let result = dispatcher.into_callback().handle_tcpstream(fc(&target, true), client).await;
+		let result = dispatcher.handle_tcpstream(fc(&target, true), client).await;
 		assert!(result.is_err());
 		assert!(result.unwrap_err().to_string().contains("rejected"));
 	}
@@ -626,7 +610,7 @@ mod tests {
 			dispatcher.add_handler("default", named.clone())?;
 			let (client, _server) = tokio::io::duplex(8);
 			let target = TargetAddr::Domain("example.com".into(), 80);
-			dispatcher.into_callback().handle_tcpstream(fc(&target, true), client).await?;
+			dispatcher.handle_tcpstream(fc(&target, true), client).await?;
 			assert_eq!(first.tcp_called.load(Ordering::Relaxed), use_first);
 			assert_eq!(named.tcp_called.load(Ordering::Relaxed), !use_first);
 		}
@@ -642,7 +626,7 @@ mod tests {
 		assert_eq!(error.to_string(), "duplicate outbound 'primary'");
 		let (client, _server) = tokio::io::duplex(8);
 		let target = TargetAddr::Domain("example.com".into(), 80);
-		dispatcher.into_callback().handle_tcpstream(fc(&target, true), client).await?;
+		dispatcher.handle_tcpstream(fc(&target, true), client).await?;
 		assert!(original.tcp_called.load(Ordering::Relaxed));
 		Ok(())
 	}
@@ -656,7 +640,6 @@ mod tests {
 			let dispatcher = Dispatcher::<_, MockHandler>::new(StubRouter::new(action), crate::AppHandle::new().context());
 			let (client, _server) = tokio::io::duplex(8);
 			let result = dispatcher
-				.into_callback()
 				.handle_tcpstream(fc(&TargetAddr::Domain("example.com".into(), 80), true), client)
 				.await;
 			assert_eq!(result.unwrap_err().to_string(), error);
@@ -695,11 +678,7 @@ mod tests {
 		let (tx, _replies) = mpsc::channel(1);
 		let (input, rx) = mpsc::channel(1);
 		input.try_send(packet("first")).unwrap();
-		dispatcher
-			.into_callback()
-			.handle_udpstream(fc_udp(), UdpChannels { tx, rx })
-			.await
-			.unwrap();
+		dispatcher.handle_udpstream(fc_udp(), UdpChannels { tx, rx }).await.unwrap();
 		(input, worker.try_recv().unwrap().rx)
 	}
 
@@ -774,7 +753,7 @@ mod tests {
 				lookups: lookups.clone(),
 				release: Arc::new(Notify::new()),
 			};
-			let callback = Dispatcher::<_, MockHandler>::new(router, ctx.context()).into_callback();
+			let callback = Dispatcher::<_, MockHandler>::new(router, ctx.context());
 			let (tx, _replies) = mpsc::channel(1);
 			let (input, rx) = mpsc::channel(1);
 			if queued {

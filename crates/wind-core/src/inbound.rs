@@ -7,7 +7,6 @@ use std::{
 	task::{Context, Poll},
 };
 
-use async_trait::async_trait;
 use tokio::{
 	sync::oneshot,
 	task::JoinHandle,
@@ -15,21 +14,21 @@ use tokio::{
 };
 use tokio_util::sync::DropGuard;
 
-use crate::InboundCallback;
+use crate::SessionDispatch;
 
-/// A listener gets its flow callback once its endpoint is ready.
+/// A listener gets its flow dispatcher once its endpoint is ready.
 #[must_use = "call ready() after binding, or return the startup error"]
-pub struct InboundStart {
-	callback: InboundCallback,
+pub struct InboundStart<D> {
+	dispatcher: D,
 	tcp_admission: TcpAdmission,
 	ready: Option<oneshot::Sender<()>>,
 }
 
-impl InboundStart {
+impl<D: SessionDispatch> InboundStart<D> {
 	/// Start an independent listener without an application readiness observer.
-	pub fn standalone(callback: InboundCallback) -> Self {
+	pub fn standalone(dispatcher: D) -> Self {
 		Self {
-			callback,
+			dispatcher,
 			tcp_admission: TcpAdmission::default(),
 			ready: None,
 		}
@@ -41,12 +40,12 @@ impl InboundStart {
 		&self.tcp_admission
 	}
 
-	/// Notify the supervisor once and take the cloneable flow callback.
-	pub fn ready(self) -> InboundCallback {
+	/// Notify the supervisor once and take the cloneable flow dispatcher.
+	pub fn ready(self) -> D {
 		if let Some(tx) = self.ready {
 			let _ = tx.send(());
 		}
-		self.callback
+		self.dispatcher
 	}
 }
 
@@ -64,10 +63,10 @@ pub(crate) struct RunningInbound {
 }
 
 impl RunningInbound {
-	pub(crate) fn spawn(
+	pub(crate) fn spawn<D: SessionDispatch>(
 		ctx: &Arc<crate::AppContext>,
-		inbound: Box<dyn AbstractInbound>,
-		callback: InboundCallback,
+		inbound: impl AbstractInbound,
+		dispatcher: D,
 		tcp_admission: &TcpAdmission,
 		scope: Option<DropGuard>,
 	) -> Self {
@@ -75,7 +74,7 @@ impl RunningInbound {
 		let (tx, rx) = oneshot::channel();
 		let context = ctx.clone();
 		let start = InboundStart {
-			callback,
+			dispatcher,
 			tcp_admission: tcp_admission.clone(),
 			ready: Some(tx),
 		};
@@ -198,12 +197,11 @@ impl Drop for RunningInbound {
 	}
 }
 
-/// An inbound listener that hands every connection to the provided callback.
+/// An inbound listener that hands every connection to the provided dispatcher.
 ///
 /// Implementations own the accept loop and must not return until the listener
 /// is shut down. Return setup errors directly. Once the endpoint is usable,
-/// call [`InboundStart::ready`] and clone the callback into connection tasks.
-#[async_trait]
+/// call [`InboundStart::ready`] and clone the dispatcher into connection tasks.
 pub trait AbstractInbound: Send + Sync + 'static {
 	/// Identifier used in startup and unexpected-exit errors.
 	fn tag(&self) -> &str {
@@ -211,7 +209,7 @@ pub trait AbstractInbound: Send + Sync + 'static {
 	}
 
 	/// Serve until cancelled.
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()>;
+	fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> impl Future<Output = eyre::Result<()>> + Send;
 }
 
 /// Shared non-blocking admission for TCP listeners. Clone the same limit

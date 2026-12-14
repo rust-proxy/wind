@@ -362,7 +362,7 @@ async fn measure_nat() {
 		worker.await.unwrap();
 		host.cancel();
 	};
-	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(dispatcher.into_callback())), exercise);
+	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(dispatcher)), exercise);
 	result.unwrap();
 	host.wait().await;
 }

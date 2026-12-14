@@ -5,6 +5,7 @@ use std::{
 	time::Duration,
 };
 
+#[cfg(test)]
 use async_trait::async_trait;
 use eyre::WrapErr;
 use tokio::{
@@ -16,8 +17,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, error, info, warn};
 use wind_core::{
-	AbstractInbound, ConnInfo, ConnectionHooks, ConnectionPermit, FlowContext, InboundCallback, InboundHooks, InboundStart,
-	Protocol, StatsCollector, UserId,
+	AbstractInbound, ConnInfo, ConnectionHooks, ConnectionPermit, FlowContext, InboundHooks, InboundStart, Protocol,
+	SessionDispatch, StatsCollector, UserId,
 	hooks::{CountingStream, next_conn_id},
 	rule::{InboundType, NetworkType},
 	tcp::AbstractTcpStream,
@@ -116,13 +117,12 @@ pub struct SocksInbound {
 	cancel: CancellationToken,
 }
 
-#[async_trait]
 impl AbstractInbound for SocksInbound {
 	fn tag(&self) -> &str {
 		&self.opts.inbound_tag
 	}
 
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		if !(1..=65535).contains(&self.max_packet_size) {
 			return Err(eyre::eyre!("SOCKS max_packet_size must be between 1 and 65535"));
 		}
@@ -298,7 +298,7 @@ impl SocksInbound {
 }
 
 pub(crate) async fn dispatch_tcp(
-	cb: InboundCallback,
+	cb: impl SessionDispatch,
 	ctx: FlowContext,
 	stream: impl AbstractTcpStream + 'static,
 	stats: Option<Arc<StatsCollector>>,
@@ -371,7 +371,7 @@ async fn handle_session(
 	opts: &SocksInboundOpt,
 	mut stream: TcpStream,
 	client_addr: SocketAddr,
-	cb: InboundCallback,
+	cb: impl SessionDispatch,
 	protocol: SessionProtocol,
 	admission: &mut SessionAdmission<'_>,
 	max_packet_size: usize,

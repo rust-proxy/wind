@@ -16,7 +16,7 @@ use tracing::{Instrument as _, warn};
 #[cfg(test)]
 use wind_core::AppHandle;
 #[cfg(test)]
-use wind_core::{Dispatcher, FlowContext, InboundCallback, RouteDecision, RouteRequest, Router};
+use wind_core::{Dispatcher, FlowContext, RouteDecision, RouteRequest, Router, SessionDispatch};
 use wind_core::{
 	Outbound, RoutedFlow,
 	tcp::AbstractTcpStream,
@@ -160,10 +160,10 @@ impl Router for DirectRouter {
 
 /// Build a dispatcher wired to a [`DirectCallback`] outbound.
 #[cfg(test)]
-fn direct_callback(ctx: Arc<wind_core::AppContext>) -> InboundCallback {
+fn direct_callback(ctx: Arc<wind_core::AppContext>) -> impl SessionDispatch {
 	let mut d = Dispatcher::new(DirectRouter, ctx);
 	d.add_handler("default", Arc::new(DirectCallback)).unwrap();
-	d.into_callback()
+	d
 }
 
 /// Generate a self-signed TLS certificate suitable for TUIC testing.

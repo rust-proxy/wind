@@ -188,7 +188,7 @@ async fn spawn_inbound(
 	let inbound = SocksInbound::new(opts, cancel.clone())
 		.with_mode(mode)
 		.with_handshake_timeout(Duration::from_secs(1));
-	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
+	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher)).await });
 
 	timeout(Duration::from_secs(5), addr.changed()).await.unwrap().unwrap();
 	(addr.borrow().unwrap(), cancel, log, handle)

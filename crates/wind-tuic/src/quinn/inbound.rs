@@ -9,7 +9,6 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use eyre::Context;
 use quinn::{Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TokioRuntime, TransportConfig, VarInt};
 use rustls::{
@@ -20,7 +19,7 @@ use socket2::{Domain, Socket, Type};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
-use wind_core::{AbstractInbound, AppContext, InboundCallback, InboundHooks, InboundStart};
+use wind_core::{AbstractInbound, AppContext, InboundHooks, InboundStart, SessionDispatch};
 use wind_quic::quinn::{QuinnConnection, wrap_server_socket};
 
 use crate::{StaticTuicAuth, TuicAuthenticator, quinn::CongestionControl};
@@ -383,13 +382,12 @@ impl TuicInbound {
 	}
 }
 
-#[async_trait]
 impl AbstractInbound for TuicInbound {
 	fn tag(&self) -> &str {
 		&self.opts.inbound_tag
 	}
 
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		self.fragment_gc.validate()?;
 		let config = self.create_server_config()?;
 
@@ -517,7 +515,7 @@ async fn handle_connection(
 	zero_rtt: bool,
 	early_auth: bool,
 	masquerade: Option<crate::server::MasqueradeConfig>,
-	callback: InboundCallback,
+	callback: impl SessionDispatch,
 	cancel: CancellationToken,
 	hooks: InboundHooks,
 	active: Option<crate::active::ActiveConnections>,
@@ -584,7 +582,7 @@ async fn handle_connection(
 
 #[cfg(test)]
 mod tests {
-	use wind_core::{Dispatcher, RouteDecision, RouteRequest, Router, flow::FlowContext};
+	use wind_core::{Dispatcher, RouteDecision, RouteRequest, Router};
 
 	use super::*;
 
@@ -698,7 +696,7 @@ mod tests {
 		};
 		let inbound = TuicInbound::new(ctx.clone(), opts);
 		let dispatcher = Dispatcher::<_, std::convert::Infallible>::new(TestRouter, ctx.clone());
-		let listener = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
+		let listener = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher)).await });
 
 
 		let reported = tokio::time::timeout(Duration::from_secs(5), async {

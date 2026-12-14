@@ -8,7 +8,7 @@ use tokio::{
 };
 use wind_core::{
 	AbstractInbound, App, AppContext, ConnInfo, ConnectionHooks, ConnectionPermit, FlowContext, InboundStart, Outbound, Plugin,
-	Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, Startup,
+	Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, SessionDispatch, Startup,
 	rule::NetworkType,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
@@ -47,10 +47,9 @@ struct Probe {
 	done: Arc<Notify>,
 }
 
-#[async_trait]
 impl AbstractInbound for Probe {
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
-		let callback = start.ready();
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
+		let dispatcher = start.ready();
 		self.ready.notified().await;
 		let info = ConnInfo {
 			remote_addr: (Ipv4Addr::LOCALHOST, 5555).into(),
@@ -58,7 +57,7 @@ impl AbstractInbound for Probe {
 			conn_id: wind_core::hooks::next_conn_id(),
 		};
 		let _permit = self.hooks.on_connect(&info).await.unwrap();
-		let tcp = callback.clone();
+		let tcp = dispatcher.clone();
 		let (mut client, stream) = duplex(8);
 		let (input, rx) = mpsc::channel(1);
 		let (tx, mut replies) = mpsc::channel(1);
@@ -66,7 +65,7 @@ impl AbstractInbound for Probe {
 			.ctx
 			.spawn(async move { tcp.handle_tcpstream(flow(NetworkType::Tcp, 80), stream).await });
 		let udp_task = self.ctx.spawn(async move {
-			callback
+			dispatcher
 				.handle_udpstream(flow(NetworkType::Udp, 0), UdpChannels { tx, rx })
 				.await
 		});
@@ -96,9 +95,8 @@ impl AbstractInbound for Probe {
 
 struct Idle(Arc<AppContext>);
 
-#[async_trait]
 impl AbstractInbound for Idle {
-	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 		start.ready();
 		self.0.cancelled().await;
 		Ok(())
@@ -107,8 +105,8 @@ impl AbstractInbound for Idle {
 
 struct Listeners(Arc<Notify>, Arc<Notify>);
 
-impl Plugin<Echo> for Listeners {
-	async fn build(self, app: &mut Startup<Echo>) -> eyre::Result<()> {
+impl Plugin<Policy, Echo> for Listeners {
+	async fn build(self, app: &mut Startup<Policy, Echo>) -> eyre::Result<()> {
 		app.add_inbound_with_outbound("echo", |_, ctx| Idle(ctx));
 		app.add_inbound_with(move |hooks, ctx| Probe {
 			hooks: hooks.connection.unwrap(),
@@ -156,7 +154,7 @@ impl Outbound for Echo {
 }
 
 #[tokio::test]
-async fn heterogeneous_listeners_submit_tcp_and_udp_from_cloned_callbacks() -> eyre::Result<()> {
+async fn heterogeneous_listeners_submit_tcp_and_udp_from_cloned_dispatchers() -> eyre::Result<()> {
 	let ready = Arc::new(Notify::new());
 	let done = Arc::new(Notify::new());
 	let app = App::new()
@@ -179,19 +177,18 @@ async fn heterogeneous_listeners_submit_tcp_and_udp_from_cloned_callbacks() -> e
 async fn dropping_start_without_reporting_readiness_rolls_back_the_group() {
 	struct MissingReady;
 
-	#[async_trait]
 	impl AbstractInbound for MissingReady {
 		fn tag(&self) -> &str {
 			"missing-ready"
 		}
 
-		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+		async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
 			drop(start);
 			std::future::pending().await
 		}
 	}
 
-	let app = App::<Echo>::new()
+	let app = App::<Policy, Echo>::new()
 		.set_router(Policy)
 		.add_inbound_with(|_, ctx| Idle(ctx))
 		.add_inbound_with(|_, _| MissingReady)
@@ -209,7 +206,7 @@ async fn dropping_start_without_reporting_readiness_rolls_back_the_group() {
 
 #[tokio::test]
 async fn invalid_binding_fails_before_any_factory_runs() {
-	let app = App::<Echo>::new()
+	let app = App::<Policy, Echo>::new()
 		.set_router(Policy)
 		.add_inbound_with(|_, _| -> Idle { panic!("factory ran before validation") })
 		.add_inbound_with_outbound("missing", |_, ctx| Idle(ctx));
@@ -221,8 +218,8 @@ async fn invalid_binding_fails_before_any_factory_runs() {
 async fn duplicate_outbounds_fail_startup_in_registration_order() -> eyre::Result<()> {
 	struct RegisterEcho;
 
-	impl Plugin<Echo> for RegisterEcho {
-		async fn build(self, startup: &mut Startup<Echo>) -> eyre::Result<()> {
+	impl Plugin<Policy, Echo> for RegisterEcho {
+		async fn build(self, startup: &mut Startup<Policy, Echo>) -> eyre::Result<()> {
 			let original = startup.outbound("echo").cloned();
 			let result = startup.add_outbound("echo", Arc::new(Echo));
 			if let Some(original) = original {
@@ -253,12 +250,68 @@ async fn duplicate_outbounds_fail_startup_in_registration_order() -> eyre::Resul
 }
 
 #[tokio::test]
+async fn early_listener_keeps_its_router_and_outbound_snapshot() -> eyre::Result<()> {
+	struct Select(&'static str);
+
+	impl Router for Select {
+		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+			Ok(RouteDecision::forward(self.0))
+		}
+	}
+
+	struct Early {
+		ready: Arc<Notify>,
+		done: Arc<Notify>,
+	}
+
+	impl AbstractInbound for Early {
+		async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
+			let dispatcher = start.ready();
+			self.ready.notified().await;
+			// The final router selects "other", and the final registry includes
+			// "late". Seeing either after startup would change the error.
+			let (stream, peer) = duplex(8);
+			drop(peer);
+			let error = dispatcher
+				.handle_tcpstream(flow(NetworkType::Tcp, 80), stream)
+				.await
+				.unwrap_err();
+			assert_eq!(error.to_string(), "unknown outbound 'late'");
+			self.done.notify_one();
+			std::future::pending().await
+		}
+	}
+
+	impl Plugin<Select, Echo> for Early {
+		async fn build(self, app: &mut Startup<Select, Echo>) -> eyre::Result<()> {
+			app.start_dependency(None, |_| Ok(self))
+		}
+	}
+
+	let ready = Arc::new(Notify::new());
+	let done = Arc::new(Notify::new());
+	let app = App::new()
+		.set_router(Select("late"))
+		.add_plugin(Early {
+			ready: ready.clone(),
+			done: done.clone(),
+		})
+		.add_outbound("late", Arc::new(Echo))
+		.set_router(Select("other"));
+	timeout(
+		Duration::from_secs(3),
+		app.run_until_with_ready(done.notified(), || ready.notify_one()),
+	)
+	.await?
+}
+
+#[tokio::test]
 async fn early_listener_only_keeps_registered_outbounds_until_shutdown() -> eyre::Result<()> {
 	let handler = Arc::new(Echo);
 	let weak = Arc::downgrade(&handler);
 	struct Early;
-	impl Plugin<Echo> for Early {
-		async fn build(self, app: &mut Startup<Echo>) -> eyre::Result<()> {
+	impl Plugin<Policy, Echo> for Early {
+		async fn build(self, app: &mut Startup<Policy, Echo>) -> eyre::Result<()> {
 			app.start_dependency(None, |scope| Ok(Idle(scope)))
 		}
 	}

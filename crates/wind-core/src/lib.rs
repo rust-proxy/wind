@@ -16,9 +16,9 @@ pub mod types;
 
 pub use active::ActiveConnections;
 pub use app::{App, Plugin, Startup};
-pub use connector::{BoxTcpStream, ConnectMode, ConnectRequest, ConnectTarget, TcpConnector};
+pub use connector::{ConnectMode, ConnectRequest, ConnectTarget, TcpConnector};
 pub use context::{AppContext, AppHandle};
-pub use dispatcher::{Dispatcher, InboundCallback, RouteAction, RouteDecision, RouteRequest, Router};
+pub use dispatcher::{Dispatcher, RouteAction, RouteDecision, RouteRequest, Router, SessionDispatch};
 pub use flow::{FlowContext, RoutedFlow};
 pub use hooks::{
 	ConnInfo, ConnectionHooks, ConnectionPermit, InboundHooks, Protocol, StatsCollector, TrafficSink, UserId, UserTraffic,

@@ -11,7 +11,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{net::TcpStream, task::JoinSet};
-use wind_core::{FlowContext, InboundCallback, types::TargetAddr};
+use wind_core::{FlowContext, SessionDispatch, types::TargetAddr};
 
 use crate::inbound::{SessionAdmission, SocksInboundOpt, dispatch_tcp};
 
@@ -94,7 +94,7 @@ enum HttpPhase {
 
 pub(super) async fn serve(
 	stream: TcpStream,
-	cb: InboundCallback,
+	cb: impl SessionDispatch,
 	ctx: FlowContext,
 	opts: &SocksInboundOpt,
 	admission: &mut SessionAdmission<'_>,

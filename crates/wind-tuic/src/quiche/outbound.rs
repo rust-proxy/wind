@@ -858,7 +858,7 @@ mod tests {
 			let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
 			dispatcher.add_handler("default", Arc::new(EchoOutbound))?;
 			tokio::spawn(async move {
-				let _ = inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await;
+				let _ = inbound.listen(InboundStart::standalone(dispatcher)).await;
 			});
 
 			let addr = addr_rx

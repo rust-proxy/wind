@@ -17,7 +17,7 @@ use tokio::{
 	sync::mpsc,
 };
 use wind_core::{
-	AppHandle, Dispatcher, FlowContext, InboundCallback, Outbound, Protocol, RouteDecision, RouteRequest, RoutedFlow, Router,
+	AppHandle, Dispatcher, FlowContext, Outbound, Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, SessionDispatch,
 	rule::NetworkType,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
@@ -95,14 +95,14 @@ async fn measure<F: Future<Output = eyre::Result<()>>>(dispatch: impl FnOnce() -
 	Ok((ALLOCATIONS.load(Relaxed), BYTES.load(Relaxed), size_of::<F>()))
 }
 
-async fn sample(callback: &InboundCallback, report: bool) -> eyre::Result<()> {
+async fn sample(dispatcher: &impl SessionDispatch, report: bool) -> eyre::Result<()> {
 	let (mut client, mut stream) = duplex(8);
 	// Reserve both duplex buffers before the measurement.
 	stream.write_u8(0).await?;
 	client.read_u8().await?;
 	client.write_u8(42).await?;
 	let ctx = flow(NetworkType::Tcp);
-	let (allocs, bytes, future) = measure(|| callback.handle_tcpstream(ctx, stream)).await?;
+	let (allocs, bytes, future) = measure(|| dispatcher.handle_tcpstream(ctx, stream)).await?;
 	assert_eq!(client.read_u8().await?, 42);
 	if report {
 		println!("tcp allocations={allocs} allocated_bytes={bytes} future_bytes={future}");
@@ -122,7 +122,7 @@ async fn sample(callback: &InboundCallback, report: bool) -> eyre::Result<()> {
 		}
 		drop(send);
 		let ctx = flow(NetworkType::Udp);
-		let (allocs, bytes, future) = measure(|| callback.handle_udpstream(ctx, UdpChannels { tx, rx })).await?;
+		let (allocs, bytes, future) = measure(|| dispatcher.handle_udpstream(ctx, UdpChannels { tx, rx })).await?;
 		for port in ports {
 			let reply = replies.try_recv()?;
 			let expected = if port == 443 {
@@ -145,9 +145,8 @@ async fn main() -> eyre::Result<()> {
 	let handle = AppHandle::new();
 	let mut dispatcher = Dispatcher::new(Echo, handle.context());
 	dispatcher.add_handler("echo", Arc::new(Echo))?;
-	let callback = dispatcher.into_callback();
-	sample(&callback, false).await?; // Warm up tracing and the runtime.
-	sample(&callback, true).await?;
+	sample(&dispatcher, false).await?; // Warm up tracing and the runtime.
+	sample(&dispatcher, true).await?;
 	handle.cancel();
 	handle.wait().await;
 	Ok(())

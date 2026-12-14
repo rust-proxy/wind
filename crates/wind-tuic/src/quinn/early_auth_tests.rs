@@ -1,7 +1,8 @@
 // Real QUIC, including the production TUIC dialer, decoder and admission hooks.
+use async_trait::async_trait;
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 use uuid::Uuid;
-use wind_core::{ConnInfo, ConnectionPermit, ConnectMode, ConnectRequest, ConnectionHooks, TcpConnector, UserId};
+use wind_core::{ConnInfo, ConnectionPermit, ConnectMode, ConnectRequest, ConnectionHooks, FlowContext, TcpConnector, UserId};
 
 use super::*;
 use crate::{
@@ -148,7 +149,6 @@ async fn run(with_initial: bool) {
 	let dest = target_tcp.local_addr().unwrap();
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(latency::Forwarder(dest))).unwrap();
-	let callback = dispatcher.into_callback();
 	let exercise = async {
 		address.changed().await.unwrap();
 		let server = address.borrow().unwrap();
@@ -308,7 +308,7 @@ async fn run(with_initial: bool) {
 					true,
 					true,
 					None,
-					callback.clone(),
+					dispatcher.clone(),
 					ctx.child_token(),
 					inbound.opts.hooks.clone(),
 					None,
@@ -355,7 +355,7 @@ async fn run(with_initial: bool) {
 		assert!(replaced.read_u8().await.is_err());
 		host.cancel();
 	};
-	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(callback.clone())), exercise);
+	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(dispatcher.clone())), exercise);
 	result.unwrap();
 	host.wait().await;
 }
@@ -452,7 +452,6 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 	let target = wind_core::types::TargetAddr::from(dest);
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(latency::Forwarder(dest))).unwrap();
-	let callback = dispatcher.into_callback();
 	let exercise = async {
 		address.changed().await.unwrap();
 		let server = address.borrow().unwrap();
@@ -550,7 +549,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 		host.cancel();
 	};
 	timeout(Duration::from_secs(12), async {
-		let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(callback)), exercise);
+		let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(dispatcher)), exercise);
 		result.unwrap();
 		host.wait().await;
 	})

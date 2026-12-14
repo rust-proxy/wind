@@ -6,8 +6,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr};
 
-pub type BoxTcpStream = Box<dyn AbstractTcpStream + 'static>;
-
 /// Controls when a connector may hand a stream to the caller.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ConnectMode {
