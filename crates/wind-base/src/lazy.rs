@@ -1,16 +1,16 @@
 //! Lazy outbound wrapper — defers initialisation until first connection.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{pin::Pin, sync::Arc};
 
 use tokio::sync::Mutex;
 use wind_core::{
-	Outbound, RoutedFlow,
+	Outbound, RoutedFlow, SendFuture,
 	tcp::AbstractTcpStream,
 	udp::{DatagramReceiver, UdpStream},
 };
 
 /// Boxed future that produces the initialised [`Outbound`] handler.
-type OutboundFactory<O> = Pin<Box<dyn Future<Output = eyre::Result<Arc<O>>> + Send>>;
+type OutboundFactory<O> = Pin<Box<dyn SendFuture<eyre::Result<Arc<O>>>>>;
 
 /// Wraps a future that produces an [`Outbound`] and only executes it
 /// once, on the first call to [`Outbound::handle_tcp`] or

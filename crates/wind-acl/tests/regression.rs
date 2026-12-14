@@ -703,7 +703,7 @@ fn mixed_buckets_preserve_sides_domains_and_existing_set_ids() {
 		DEFAULT_OUTBOUND,
 	);
 	original.sets.push(NamedSet {
-		data: SetData::Ports(vec![80..=80]),
+		data: SetData::Ports(std::iter::once(80..=80).collect()),
 	});
 	original.chains[0].rules.insert(
 		0,

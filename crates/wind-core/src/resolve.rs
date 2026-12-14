@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use crate::{types::TargetAddr, utils::StackPrefer};
+use crate::{SendFuture, types::TargetAddr, utils::StackPrefer};
 
 /// Trait for asynchronous DNS resolution.
 ///
@@ -10,7 +10,7 @@ pub trait Resolver: Send + Sync + 'static {
 	/// Resolve `host` to a single [`IpAddr`].
 	///
 	/// Literal IP addresses bypass the resolver and are returned directly.
-	fn resolve(&self, host: &str) -> impl Future<Output = eyre::Result<IpAddr>> + Send;
+	fn resolve(&self, host: &str) -> impl SendFuture<eyre::Result<IpAddr>>;
 
 	/// Resolve `host` to every available [`IpAddr`].
 	///
@@ -20,7 +20,7 @@ pub trait Resolver: Send + Sync + 'static {
 	/// matching the resolver's stack preference, is reported as an error so
 	/// that callers cannot mistake "nothing to connect to" for a successful
 	/// lookup.
-	fn resolve_all(&self, host: &str) -> impl Future<Output = eyre::Result<Vec<IpAddr>>> + Send;
+	fn resolve_all(&self, host: &str) -> impl SendFuture<eyre::Result<Vec<IpAddr>>>;
 }
 
 /// System DNS resolver backed by [`tokio::net::lookup_host`].

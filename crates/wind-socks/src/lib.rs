@@ -1,3 +1,5 @@
+#![feature(default_field_values)]
+
 //! SOCKS and HTTP proxy listeners and SOCKS5 outbound support.
 //!
 //! Set [`SocksInboundOpt::authenticator`](inbound::SocksInboundOpt::authenticator)

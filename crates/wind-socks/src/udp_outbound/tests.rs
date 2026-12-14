@@ -4,6 +4,16 @@ use super::*;
 
 const LIMIT: Duration = Duration::from_secs(3);
 
+#[test]
+fn udp_defaults_keep_reconnect_opt_in() {
+	let opts = SocksUdpOptions::default();
+	assert!(!opts.reconnect);
+	assert_eq!(opts.timeout, Duration::from_secs(8));
+	assert_eq!(opts.buffer_size, 2048);
+	assert_eq!(opts.initial_backoff, Duration::from_millis(500));
+	assert_eq!(opts.max_backoff, Duration::from_secs(30));
+}
+
 fn opts(addr: SocketAddr) -> SocksOutboundOpts {
 	SocksOutboundOpts {
 		addr: addr.to_string(),

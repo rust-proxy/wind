@@ -150,7 +150,7 @@ async fn process_datagram(
 async fn malformed_first_packet_pins_the_observed_ip() -> eyre::Result<()> {
 	let (socket, stream, mut received, _replies) = relay_parts();
 	let queue = socket.try_clone()?;
-	let mut relay = Box::pin(serve_udp_with_client(socket, stream, None));
+	let mut relay = std::pin::pin!(serve_udp_with_client(socket, stream, None));
 	let owner = UdpSocket::bind("127.0.0.1:0").await?;
 	let other = UdpSocket::bind("127.0.0.2:0").await?;
 	let target = SocketAddr::from(([8, 8, 8, 8], 53));
@@ -207,18 +207,9 @@ async fn reply_header_origin_is_remote_not_client() {
 	let frame = &buf[..n];
 	assert_eq!(&frame[0..2], &[0, 0], "RSV must be 00 00");
 	assert_eq!(frame[2], 0, "FRAG must be 0");
-	let atyp = frame[3];
-	let origin_ip;
-	let origin_port;
-	let payload_start;
-	match atyp {
-		0x01 => {
-			origin_ip = IpAddr::V4(Ipv4Addr::new(frame[4], frame[5], frame[6], frame[7]));
-			origin_port = u16::from_be_bytes([frame[8], frame[9]]);
-			payload_start = 10;
-		}
-		other => panic!("unexpected ATYP {other} in reply header"),
-	}
+	assert_eq!(frame[3], 0x01, "expected IPv4 ATYP in reply header");
+	let origin_ip = IpAddr::V4(Ipv4Addr::new(frame[4], frame[5], frame[6], frame[7]));
+	let origin_port = u16::from_be_bytes([frame[8], frame[9]]);
 
 	// The whole point: origin must be the REMOTE 9.9.9.9:4242, not the client's
 	// own address `client_addr`.
@@ -228,7 +219,7 @@ async fn reply_header_origin_is_remote_not_client() {
 		"reply origin IP must be the remote host, not the client (was {client_addr})"
 	);
 	assert_eq!(origin_port, remote_origin.port(), "reply origin port must match remote");
-	assert_eq!(&frame[payload_start..], b"reply");
+	assert_eq!(&frame[10..], b"reply");
 }
 
 #[tokio::test]

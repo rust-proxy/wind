@@ -5,9 +5,9 @@ use std::{
 
 use snafu::ResultExt;
 use socket2::{Domain, Socket, Type};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncReadExt, AsyncWrite};
 use tracing::warn;
-use wind_core::types::TargetAddr;
+use wind_core::{tcp::DuplexStream, types::TargetAddr};
 
 use crate::{Error, IoSnafu, wire};
 
@@ -69,7 +69,7 @@ pub async fn run_udp_proxy<T, F, R>(
 	transfer: F,
 ) -> Result<T, Error>
 where
-	T: AsyncRead + AsyncWrite + Unpin,
+	T: DuplexStream,
 	F: FnOnce(Socket) -> R,
 	R: Future<Output = Result<(), Error>>,
 {
@@ -85,7 +85,7 @@ pub async fn run_udp_proxy_with_mode<T, F, R>(
 	dual_stack: Option<bool>,
 ) -> Result<T, Error>
 where
-	T: AsyncRead + AsyncWrite + Unpin,
+	T: DuplexStream,
 	F: FnOnce(Socket) -> R,
 	R: Future<Output = Result<(), Error>>,
 {

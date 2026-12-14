@@ -10,8 +10,8 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{self, error::SendTimeoutError};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
-use wind_core::AppContext;
-use wind_quic::QuicConnection;
+use wind_core::{AppContext, SendFuture};
+use wind_quic::{QuicConnection, QuicFuture};
 
 use crate::Error;
 
@@ -46,7 +46,7 @@ where
 	C: QuicConnection,
 	T: Send + Unpin + 'static,
 	F: Fn(C) -> Fut + Send + 'static,
-	Fut: std::future::Future<Output = Result<T, wind_quic::QuicError>> + Send,
+	Fut: QuicFuture<T>,
 {
 	let (tx, rx) = mpsc::channel(SPSC_BUFFER_SIZE);
 
@@ -97,7 +97,7 @@ pub trait ClientTaskExt: QuicConnection {
 		&self,
 		ctx: Arc<AppContext>,
 		cancel_token: CancellationToken,
-	) -> impl std::future::Future<Output = Result<IncomingRx<Self>, Error>> + Send;
+	) -> impl SendFuture<Result<IncomingRx<Self>, Error>>;
 }
 
 impl<C: QuicConnection> ClientTaskExt for C {

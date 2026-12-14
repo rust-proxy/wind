@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use tokio::sync::mpsc;
 
-use crate::{AppContext, types::TargetAddr};
+use crate::{AppContext, SendFuture, types::TargetAddr};
 
 #[derive(Debug, Clone)]
 pub struct UdpPacket {
@@ -40,7 +40,7 @@ pub trait DatagramReceiver: Send + 'static {
 	/// `select!` leaves the current lookup in place for the next call.
 	/// Shutdown wakes a pending read. An idle dispatched receiver releases
 	/// its input on the next read, [`Self::close`] or drop.
-	fn recv(&mut self) -> impl Future<Output = Option<UdpPacket>> + Send;
+	fn recv(&mut self) -> impl SendFuture<Option<UdpPacket>>;
 
 	/// Discard pending packets and release the input immediately.
 	fn close(&mut self);

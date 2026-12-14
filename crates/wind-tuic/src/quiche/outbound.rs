@@ -53,29 +53,19 @@ const SESSION_TICKET_POLLS: usize = 20;
 ///
 /// Backend-local mirror of the quinn outbound's config; the two are kept
 /// separate so the quiche module does not depend on the quinn feature.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ReconnectConfig {
 	/// When `false`, a dropped connection is not re-established — the
 	/// supervisor closes it and exits. When `true`, it retries with
 	/// exponential backoff until it succeeds or the client shuts down.
-	pub enabled: bool,
+	pub enabled: bool = true,
 	/// Delay before the first reconnect attempt; doubled after each failure.
 	/// Must be positive: a zero delay never grows and would turn the reconnect
 	/// supervisor into a busy loop.
-	pub initial_backoff: Duration,
+	pub initial_backoff: Duration = Duration::from_millis(500),
 	/// Upper bound on the backoff delay. Must be positive, otherwise every
 	/// delay is clamped to zero.
-	pub max_backoff: Duration,
-}
-
-impl Default for ReconnectConfig {
-	fn default() -> Self {
-		Self {
-			enabled: true,
-			initial_backoff: Duration::from_millis(500),
-			max_backoff: Duration::from_secs(30),
-		}
-	}
+	pub max_backoff: Duration = Duration::from_secs(30),
 }
 
 /// Static configuration for a [`TuicheOutbound`].
@@ -618,6 +608,8 @@ mod tests {
 	fn reconnect_config_default_is_enabled_with_sane_bounds() {
 		let cfg = ReconnectConfig::default();
 		assert!(cfg.enabled);
+		assert_eq!(cfg.initial_backoff, Duration::from_millis(500));
+		assert_eq!(cfg.max_backoff, Duration::from_secs(30));
 		assert!(cfg.initial_backoff <= cfg.max_backoff);
 	}
 

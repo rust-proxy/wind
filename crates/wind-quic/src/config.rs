@@ -133,55 +133,55 @@ pub struct CongestionTuning {
 #[derive(Clone, Debug)]
 pub struct TransportConfig {
 	/// Maximum number of concurrent peer-initiated bidirectional streams.
-	pub max_concurrent_bidi_streams: u64,
+	pub max_concurrent_bidi_streams: u64 = 100,
 	/// Maximum number of concurrent peer-initiated unidirectional streams.
-	pub max_concurrent_uni_streams: u64,
+	pub max_concurrent_uni_streams: u64 = 100,
 	/// Connection-level send window, in bytes.
-	pub send_window: u64,
+	pub send_window: u64 = 8 * 1024 * 1024,
 	/// Connection / per-stream receive window, in bytes. Legacy single knob;
 	/// the per-direction overrides below take precedence when set. The quinn
 	/// backend has no auto-tuning and uses it for the per-stream window only:
 	/// its connection-level window comes from
 	/// [`max_conn_receive_window`](Self::max_conn_receive_window) alone.
-	pub receive_window: u64,
+	pub receive_window: u64 = 8 * 1024 * 1024,
 	/// Per-stream initial receive window (quiche `initial_max_stream_data_*`).
 	/// `None` falls back to [`receive_window`](Self::receive_window). The quinn
 	/// backend has no separate "initial" window and ignores this.
-	pub init_stream_receive_window: Option<u64>,
+	pub init_stream_receive_window: Option<u64> = None,
 	/// Per-stream maximum receive window — quiche's flow-control auto-tuning
 	/// ceiling (`max_stream_window`); quinn's fixed `stream_receive_window`.
 	/// `None` leaves the backend default (quiche) / falls back to
 	/// [`receive_window`](Self::receive_window) (quinn).
-	pub max_stream_receive_window: Option<u64>,
+	pub max_stream_receive_window: Option<u64> = None,
 	/// Connection initial receive window (quiche `initial_max_data`). `None`
 	/// falls back to [`receive_window`](Self::receive_window). The quinn
 	/// backend has no separate "initial" window and ignores this.
-	pub init_conn_receive_window: Option<u64>,
+	pub init_conn_receive_window: Option<u64> = None,
 	/// Connection maximum receive window — quiche's flow-control auto-tuning
 	/// ceiling (`max_connection_window`); quinn's fixed connection
 	/// `receive_window`. `None` leaves the backend default.
-	pub max_conn_receive_window: Option<u64>,
+	pub max_conn_receive_window: Option<u64> = None,
 	/// Idle timeout. `None` disables it.
-	pub max_idle_timeout: Option<Duration>,
+	pub max_idle_timeout: Option<Duration> = Some(Duration::from_secs(30)),
 	/// Initial MTU guess.
-	pub initial_mtu: u16,
+	pub initial_mtu: u16 = 1200,
 	/// Lower bound on the MTU.
-	pub min_mtu: u16,
+	pub min_mtu: u16 = 1200,
 	/// Enable generic segmentation offload (quinn only; ignored by quiche).
-	pub gso: bool,
+	pub gso: bool = false,
 	/// Congestion-control algorithm.
 	pub congestion: QuicCongestionControl,
 	/// Initial congestion window in bytes. `None` uses the backend default.
 	/// (quinn; the quiche backend uses
 	/// [`CongestionTuning::initial_cwnd_packets`]).
-	pub initial_window: Option<u64>,
+	pub initial_window: Option<u64> = None,
 	/// Per-algorithm congestion-control tuning. Each backend applies the subset
 	/// it supports.
 	pub cc: CongestionTuning,
 	/// Advertise QUIC DATAGRAM (RFC 9221) support.
-	pub enable_datagram: bool,
+	pub enable_datagram: bool = true,
 	/// Allow 0-RTT early data (resumption).
-	pub enable_0rtt: bool,
+	pub enable_0rtt: bool = false,
 	/// ALPN protocols to advertise, most-preferred first.
 	pub alpn: Vec<Vec<u8>>,
 }
@@ -189,26 +189,27 @@ pub struct TransportConfig {
 impl Default for TransportConfig {
 	fn default() -> Self {
 		Self {
-			max_concurrent_bidi_streams: 100,
-			max_concurrent_uni_streams: 100,
-			send_window: 8 * 1024 * 1024,
-			receive_window: 8 * 1024 * 1024,
-			init_stream_receive_window: None,
-			max_stream_receive_window: None,
-			init_conn_receive_window: None,
-			max_conn_receive_window: None,
-			max_idle_timeout: Some(Duration::from_secs(30)),
-			initial_mtu: 1200,
-			min_mtu: 1200,
-			gso: false,
 			congestion: QuicCongestionControl::default(),
-			initial_window: None,
 			cc: CongestionTuning::default(),
-			enable_datagram: true,
-			enable_0rtt: false,
 			alpn: vec![b"h3".to_vec()],
+			..
 		}
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn transport_defaults_preserve_flow_control_and_datagrams() {
+	let config = TransportConfig::default();
+	assert_eq!(config.max_concurrent_bidi_streams, 100);
+	assert_eq!(config.max_concurrent_uni_streams, 100);
+	assert_eq!(config.send_window, 8 * 1024 * 1024);
+	assert_eq!(config.receive_window, 8 * 1024 * 1024);
+	assert_eq!(config.max_idle_timeout, Some(Duration::from_secs(30)));
+	assert_eq!((config.initial_mtu, config.min_mtu), (1200, 1200));
+	assert!(config.enable_datagram);
+	assert!(!config.enable_0rtt);
+	assert_eq!(config.alpn, [b"h3"]);
 }
 
 /// Where a server's certificate + private key come from.

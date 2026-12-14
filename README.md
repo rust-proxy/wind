@@ -34,7 +34,9 @@ Normal builds resolve external dependencies from crates.io without Python or sub
 
 ## Quick start (CLI)
 
-Generate a starter configuration in YAML (default) or TOML and run `wind`:
+Use [rustup](https://rustup.rs/) to run Cargo from this checkout. It selects the nightly compiler pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
+
+Generate a starter configuration in YAML (default) or TOML and run `wind`.
 
 ```sh
 cargo run -p wind -- init --format toml
@@ -295,10 +297,12 @@ Wind documents its runtime state transitions and formally verifies core protocol
 
 ## Development
 
-Building the full workspace, including `wind-acme`, requires Rust 1.99.1 or later (Edition 2024). Code formatting uses nightly `rustfmt` with hard tabs (see [`rustfmt.toml`](rustfmt.toml)).
+Wind uses Rust 2024. The workspace pins nightly with Clippy and rustfmt. Formatting uses hard tabs as configured in [`rustfmt.toml`](rustfmt.toml).
+
+Projects that depend on `wind-core` or `wind-quic`, even transitively, need nightly for `trait_alias` and `default_field_values`. Select the same toolchain in your own project or run `cargo +nightly-2026-11-30 build`. Normal builds need no `RUSTC_BOOTSTRAP` override.
 
 ```sh
-cargo +nightly fmt --all --check
+cargo fmt --all --check
 cargo clippy --workspace --all-targets
 cargo test --workspace
 ```

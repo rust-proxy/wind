@@ -17,7 +17,6 @@
 use std::{
 	borrow::Cow,
 	collections::{HashMap, hash_map::Entry},
-	future::Future,
 	sync::Arc,
 };
 
@@ -30,7 +29,7 @@ use tracing::Instrument;
 use wind_sniff::{Destination, Replay};
 
 use crate::{
-	AppContext,
+	AppContext, SendFuture,
 	flow::{FlowContext, InspectedFlow, RoutedFlow},
 	outbound::Outbound,
 	tcp::AbstractTcpStream,
@@ -136,7 +135,7 @@ impl<'a> RouteDecision<'a> {
 /// }
 /// ```
 pub trait Router: Send + Sync + 'static {
-	fn route(&self, request: RouteRequest<'_>) -> impl Future<Output = eyre::Result<RouteDecision<'_>>> + Send;
+	fn route(&self, request: RouteRequest<'_>) -> impl SendFuture<eyre::Result<RouteDecision<'_>>>;
 }
 
 /// Keep the first registration and the name table in the same snapshot
@@ -306,12 +305,12 @@ pub trait SessionDispatch: Clone + Send + Sync + 'static {
 		&self,
 		ctx: FlowContext,
 		stream: S,
-	) -> impl Future<Output = eyre::Result<()>> + Send;
+	) -> impl SendFuture<eyre::Result<()>>;
 
 	/// Submit both directions of one association. The first packet provides
 	/// the destination for routing, so the initial context may use a
 	/// placeholder.
-	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl Future<Output = eyre::Result<()>> + Send;
+	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl SendFuture<eyre::Result<()>>;
 }
 
 impl<R: Router, O: Outbound> SessionDispatch for Dispatcher<R, O> {
@@ -319,12 +318,12 @@ impl<R: Router, O: Outbound> SessionDispatch for Dispatcher<R, O> {
 		&self,
 		ctx: FlowContext,
 		stream: S,
-	) -> impl Future<Output = eyre::Result<()>> + Send {
+	) -> impl SendFuture<eyre::Result<()>> {
 		let span = tracing::debug_span!("dispatch_tcp", target = %ctx.target);
 		self.dispatch_tcp(ctx, stream).instrument(span)
 	}
 
-	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl Future<Output = eyre::Result<()>> + Send {
+	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl SendFuture<eyre::Result<()>> {
 		self.dispatch_udp(ctx, stream)
 			.instrument(tracing::debug_span!("dispatch_udp"))
 	}

@@ -12,6 +12,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::error::QuicError;
 
+/// A fallible QUIC operation that can move between executor threads.
+pub trait QuicFuture<T> = Future<Output = crate::Result<T>> + Send;
+
 /// The send half of a QUIC stream.
 ///
 /// `AsyncWrite` carries the payload; [`finish`](QuicSendStream::finish) marks a
@@ -56,22 +59,22 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 	type RecvStream: QuicRecvStream;
 
 	/// Open a new outbound bidirectional stream.
-	fn open_bi(&self) -> impl Future<Output = Result<(Self::SendStream, Self::RecvStream), QuicError>> + Send;
+	fn open_bi(&self) -> impl QuicFuture<(Self::SendStream, Self::RecvStream)>;
 
 	/// Accept the next inbound bidirectional stream.
-	fn accept_bi(&self) -> impl Future<Output = Result<(Self::SendStream, Self::RecvStream), QuicError>> + Send;
+	fn accept_bi(&self) -> impl QuicFuture<(Self::SendStream, Self::RecvStream)>;
 
 	/// Open a new outbound unidirectional (send-only) stream.
-	fn open_uni(&self) -> impl Future<Output = Result<Self::SendStream, QuicError>> + Send;
+	fn open_uni(&self) -> impl QuicFuture<Self::SendStream>;
 
 	/// Accept the next inbound unidirectional (recv-only) stream.
-	fn accept_uni(&self) -> impl Future<Output = Result<Self::RecvStream, QuicError>> + Send;
+	fn accept_uni(&self) -> impl QuicFuture<Self::RecvStream>;
 
 	/// Send an unreliable datagram (RFC 9221).
 	fn send_datagram(&self, data: Bytes) -> Result<(), QuicError>;
 
 	/// Receive the next unreliable datagram.
-	fn read_datagram(&self) -> impl Future<Output = Result<Bytes, QuicError>> + Send;
+	fn read_datagram(&self) -> impl QuicFuture<Bytes>;
 
 	/// The maximum datagram payload the peer will currently accept, or `None`
 	/// if datagrams are not available.
@@ -89,12 +92,7 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 	/// Async to accommodate the quiche backend, where the export is routed
 	/// through the connection's driver task; the quinn backend resolves
 	/// immediately.
-	fn export_keying_material<'a>(
-		&'a self,
-		out: &'a mut [u8],
-		label: &'a [u8],
-		context: &'a [u8],
-	) -> impl Future<Output = Result<(), QuicError>> + Send + 'a;
+	fn export_keying_material<'a>(&'a self, out: &'a mut [u8], label: &'a [u8], context: &'a [u8]) -> impl QuicFuture<()> + 'a;
 
 	/// Close the connection with application error `code` and `reason`.
 	fn close(&self, code: u32, reason: &[u8]);
@@ -111,7 +109,7 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 	///
 	/// Backends that yield connections only after the handshake (or that do not
 	/// support 0-RTT) may keep the default, which resolves immediately.
-	fn authenticated(&self) -> impl Future<Output = Result<(), QuicError>> + Send {
+	fn authenticated(&self) -> impl QuicFuture<()> {
 		async { Ok(()) }
 	}
 

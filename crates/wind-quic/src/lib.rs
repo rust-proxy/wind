@@ -1,3 +1,5 @@
+#![feature(default_field_values, trait_alias)]
+
 //! Backend-agnostic QUIC abstraction unifying [quinn] and [quiche] (via
 //! [tokio-quiche]) behind a single handle-based async trait family.
 //!
@@ -46,7 +48,7 @@ pub use config::{
 pub use congestion::{QuicCongestionControl, parse_congestion_control};
 pub use error::{QuicError, Result};
 pub use prefixed::PrefixedRecv;
-pub use traits::{QuicConnection, QuicRecvStream, QuicSendStream};
+pub use traits::{QuicConnection, QuicFuture, QuicRecvStream, QuicSendStream};
 
 /// HTTP/3 `h3::quic` adapter over [`QuicConnection`] (masquerade support).
 #[cfg(feature = "h3")]

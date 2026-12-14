@@ -89,28 +89,28 @@ pub enum UdpRelayMode {
 #[derive(Debug, Clone)]
 pub struct ConnectionOpts {
 	/// Maximum idle timeout.
-	pub max_idle_timeout: Duration,
+	pub max_idle_timeout: Duration = Duration::from_secs(30),
 	/// Maximum concurrent bidirectional streams.
-	pub max_concurrent_bi_streams: u64,
+	pub max_concurrent_bi_streams: u64 = 100,
 	/// Maximum concurrent unidirectional streams.
-	pub max_concurrent_uni_streams: u64,
+	pub max_concurrent_uni_streams: u64 = 100,
 	/// Send window size.
-	pub send_window: u64,
+	pub send_window: u64 = 8 * 1024 * 1024,
 	/// Receive window size. Legacy single knob; the per-direction overrides
 	/// below take precedence when set.
-	pub receive_window: u64,
+	pub receive_window: u64 = 8 * 1024 * 1024,
 	/// Per-stream initial receive window (bytes). `None` falls back to
 	/// [`receive_window`](Self::receive_window).
-	pub init_stream_receive_window: Option<u64>,
+	pub init_stream_receive_window: Option<u64> = None,
 	/// Per-stream maximum receive window — flow-control auto-tuning ceiling
 	/// (bytes). `None` leaves quiche's default.
-	pub max_stream_receive_window: Option<u64>,
+	pub max_stream_receive_window: Option<u64> = None,
 	/// Connection initial receive window (bytes). `None` falls back to
 	/// [`receive_window`](Self::receive_window).
-	pub init_conn_receive_window: Option<u64>,
+	pub init_conn_receive_window: Option<u64> = None,
 	/// Connection maximum receive window — flow-control auto-tuning ceiling
 	/// (bytes). `None` leaves quiche's default.
-	pub max_conn_receive_window: Option<u64>,
+	pub max_conn_receive_window: Option<u64> = None,
 	/// Congestion control algorithm.
 	pub congestion_control: CongestionControl,
 	/// Per-algorithm congestion-control tuning (initial window, pacing,
@@ -119,7 +119,7 @@ pub struct ConnectionOpts {
 	/// UDP relay mode.
 	pub udp_relay_mode: UdpRelayMode,
 	/// Enable 0-RTT.
-	pub enable_0rtt: bool,
+	pub enable_0rtt: bool = true,
 	/// ALPN protocols advertised to the peer. For a server this is the list it
 	/// offers during the TLS handshake — without an entry here the connection
 	/// fails; for a client it is a fallback that
@@ -131,20 +131,11 @@ pub struct ConnectionOpts {
 impl Default for ConnectionOpts {
 	fn default() -> Self {
 		Self {
-			max_idle_timeout: Duration::from_secs(30),
-			max_concurrent_bi_streams: 100,
-			max_concurrent_uni_streams: 100,
-			send_window: 8 * 1024 * 1024,    // 8 MB
-			receive_window: 8 * 1024 * 1024, // 8 MB
-			init_stream_receive_window: None,
-			max_stream_receive_window: None,
-			init_conn_receive_window: None,
-			max_conn_receive_window: None,
 			congestion_control: CongestionControl::default(),
 			cc: CongestionTuning::default(),
 			udp_relay_mode: UdpRelayMode::default(),
-			enable_0rtt: true,
 			alpn: vec![b"h3".to_vec()],
+			..
 		}
 	}
 }

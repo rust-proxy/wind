@@ -12,7 +12,6 @@
 //! driver.
 
 use std::{
-	future::Future,
 	net::SocketAddr,
 	sync::{Arc, Mutex, OnceLock},
 	time::Duration,
@@ -28,7 +27,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument as _, error, info, warn};
 use uuid::Uuid;
 use wind_core::{
-	ConnInfo, ConnectionPermit, FlowContext, InboundHooks, Protocol, SessionDispatch, StatsCollector, UserId,
+	ConnInfo, ConnectionPermit, FlowContext, InboundHooks, Protocol, SendFuture, SessionDispatch, StatsCollector, UserId,
 	rule::NetworkType,
 	udp::{UdpChannels, UdpPacket},
 };
@@ -60,19 +59,12 @@ pub struct MasqueradeConfig {
 }
 
 /// Server fragment reassembly lifetime and collection interval.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct FragmentGc {
-	pub interval: Duration,
-	pub lifetime: Duration,
+	pub interval: Duration = UDP_FRAGMENT_GC_INTERVAL,
+	pub lifetime: Duration = crate::udp::DEFAULT_FRAGMENT_TIMEOUT,
 }
-impl Default for FragmentGc {
-	fn default() -> Self {
-		Self {
-			interval: UDP_FRAGMENT_GC_INTERVAL,
-			lifetime: crate::udp::DEFAULT_FRAGMENT_TIMEOUT,
-		}
-	}
-}
+
 impl FragmentGc {
 	pub fn validate(self) -> eyre::Result<()> {
 		if self.interval.is_zero() || self.lifetime.is_zero() {
@@ -90,7 +82,7 @@ async fn spawn_logged(label: &str, fut: impl std::future::Future<Output = eyre::
 
 fn spawn_connection_child<F>(tasks: &TaskTracker, cancel: CancellationToken, fut: F) -> tokio::task::JoinHandle<()>
 where
-	F: Future<Output = ()> + Send + 'static,
+	F: SendFuture<()> + 'static,
 {
 	tasks.spawn(
 		async move {

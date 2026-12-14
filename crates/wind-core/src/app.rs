@@ -24,7 +24,7 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::{
-	AbstractInbound, AppContext, AppHandle, Dispatcher, Outbound, Router, TcpAdmission,
+	AbstractInbound, AppContext, AppHandle, Dispatcher, Outbound, Router, SendFuture, TcpAdmission,
 	dispatcher::OutboundRegistry,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, UserTraffic},
 	inbound::RunningInbound,
@@ -47,10 +47,10 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// A startup step registered with [`App::add_plugin`]. The application keeps
 /// ownership of resources while this future performs asynchronous setup.
 pub trait Plugin<R: Router, O: Outbound>: Send + 'static {
-	fn build(self, startup: &mut Startup<R, O>) -> impl Future<Output = eyre::Result<()>> + Send;
+	fn build(self, startup: &mut Startup<R, O>) -> impl SendFuture<eyre::Result<()>>;
 }
 
-type BuildFuture<'a> = Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>>;
+type BuildFuture<'a> = Pin<Box<dyn SendFuture<eyre::Result<()>> + 'a>>;
 type Configure<R, O> = Box<dyn FnOnce(&mut Startup<R, O>) -> eyre::Result<()> + Send>;
 
 type Build<R, O> = Box<dyn for<'a> FnOnce(&'a mut Startup<R, O>) -> BuildFuture<'a> + Send>;
@@ -257,14 +257,14 @@ impl<R: Router, O: Outbound> App<R, O> {
 
 	/// Shut down when the host future resolves or the handle is cancelled.
 	/// The same future is polled throughout plugin startup and serving.
-	pub async fn run_until(self, shutdown: impl Future<Output = ()> + Send) -> eyre::Result<()> {
+	pub async fn run_until(self, shutdown: impl SendFuture<()>) -> eyre::Result<()> {
 		self.run_until_with_ready(shutdown, || {}).await
 	}
 
 	/// Like [`Self::run_until`], with a callback once all listeners are ready.
 	pub async fn run_until_with_ready(
 		self,
-		shutdown_signal: impl Future<Output = ()> + Send,
+		shutdown_signal: impl SendFuture<()>,
 		on_ready: impl FnOnce() + Send,
 	) -> eyre::Result<()> {
 		let Self {
@@ -512,7 +512,7 @@ impl<R: Router, O: Outbound> Startup<R, O> {
 		mut self,
 		handle: AppHandle,
 		mut running: Vec<RunningInbound>,
-		signal: impl Future<Output = ()> + Send,
+		signal: impl SendFuture<()>,
 		deadline: Instant,
 		on_ready: impl FnOnce() + Send,
 	) -> eyre::Result<()> {

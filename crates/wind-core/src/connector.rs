@@ -4,7 +4,7 @@ use std::fmt;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::{RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr};
+use crate::{RoutedFlow, SendFuture, tcp::AbstractTcpStream, types::TargetAddr};
 
 /// Controls when a connector may hand a stream to the caller.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -77,7 +77,7 @@ impl<'a> ConnectRequest<'a> {
 pub trait TcpConnector: Send + Sync + 'static {
 	type Stream: AbstractTcpStream + 'static;
 
-	fn connect_tcp(&self, request: &ConnectRequest<'_>) -> impl Future<Output = eyre::Result<Self::Stream>> + Send;
+	fn connect_tcp(&self, request: &ConnectRequest<'_>) -> impl SendFuture<eyre::Result<Self::Stream>>;
 }
 
 /// Dial, flush the request's initial data and read the first response bytes.

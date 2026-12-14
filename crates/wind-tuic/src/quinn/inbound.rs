@@ -85,64 +85,64 @@ pub struct TuicInboundOpts {
 	/// map.
 	pub authenticator: Arc<dyn TuicAuthenticator>,
 
-	pub auth_timeout: Duration,
+	pub auth_timeout: Duration = Duration::from_secs(3),
 
-	pub max_idle_time: Duration,
+	pub max_idle_time: Duration = Duration::from_secs(15),
 
-	pub max_concurrent_bi_streams: u32,
+	pub max_concurrent_bi_streams: u32 = 32,
 
-	pub max_concurrent_uni_streams: u32,
+	pub max_concurrent_uni_streams: u32 = 32,
 
-	pub send_window: u64,
+	pub send_window: u64 = 8 * 1024 * 1024,
 
 	/// Legacy single receive window; `max_stream_receive_window` /
 	/// `max_conn_receive_window` take precedence when set.
-	pub receive_window: u32,
+	pub receive_window: u32 = 8 * 1024 * 1024,
 
 	/// Per-stream receive window (bytes) → quinn's fixed
 	/// `stream_receive_window`. `None` falls back to `receive_window`. (quinn
 	/// has no separate "initial" flow-control window, so init overrides do not
 	/// apply here.)
-	pub max_stream_receive_window: Option<u64>,
+	pub max_stream_receive_window: Option<u64> = None,
 
 	/// Connection receive window (bytes) → quinn's fixed connection
 	/// `receive_window`. `None` leaves quinn's default.
-	pub max_conn_receive_window: Option<u64>,
+	pub max_conn_receive_window: Option<u64> = None,
 
-	pub zero_rtt: bool,
+	pub zero_rtt: bool = false,
 	/// Allow replayable TCP/UDP relay before Finished after early token
 	/// validation.
-	pub early_auth: bool,
+	pub early_auth: bool = false,
 	/// None inherits the Quinn's default.
-	pub handshake_buffer: Option<bool>,
-	pub fast_handshake_recovery: Option<bool>,
+	pub handshake_buffer: Option<bool> = None,
+	pub fast_handshake_recovery: Option<bool> = None,
 	/// None allows the legacy environment override. Explicit false disables it.
-	pub handshake_copy: Option<bool>,
-	pub handshake_copy_delay: Duration,
+	pub handshake_copy: Option<bool> = None,
+	pub handshake_copy_delay: Duration = Duration::from_millis(10),
 
-	pub initial_mtu: u16,
+	pub initial_mtu: u16 = 1200,
 
-	pub min_mtu: u16,
+	pub min_mtu: u16 = 1200,
 
-	pub gso: bool,
+	pub gso: bool = true,
 
 	/// Congestion control algorithm for the QUIC transport.
-	pub congestion_control: CongestionControl,
+	pub congestion_control: CongestionControl = CongestionControl::Bbr,
 
 	/// Initial congestion window, in bytes. A larger value lets short-lived
 	/// connections (e.g. one TCP-over-QUIC stream per browser request) ramp out
 	/// of slow-start faster instead of trickling the first few round trips.
 	/// Vivace derives its own initial window from the path MTU.
-	pub initial_window: u64,
+	pub initial_window: u64 = 1024 * 1024,
 
 	/// NewReno loss-reduction factor (β). Only applies to the `newreno`
 	/// controller; `None` keeps quinn's default. Other controllers ignore it.
-	pub newreno_loss_reduction_factor: Option<f32>,
+	pub newreno_loss_reduction_factor: Option<f32> = None,
 
 	/// HTTP/3 masquerade. When `Some`, connections that aren't TUIC (their
 	/// first stream byte isn't `0x05`) are served as a reverse-proxy HTTP/3
 	/// web server instead of being dropped.
-	pub masquerade: Option<crate::server::MasqueradeConfig>,
+	pub masquerade: Option<crate::server::MasqueradeConfig> = None,
 
 	/// Shared connection hooks and traffic accounting.
 	pub hooks: InboundHooks,
@@ -154,12 +154,12 @@ pub struct TuicInboundOpts {
 	/// Live-connection registry for per-user connection limits + active kick.
 	/// Defaults to `None` (no registration). When set, each authenticated
 	/// connection registers itself and `kick_user` can drop it.
-	pub active: Option<crate::active::ActiveConnections>,
+	pub active: Option<crate::active::ActiveConnections> = None,
 
 	/// Optional channel for reporting the actually-bound address back to the
 	/// caller (e.g. a test that binds to `0.0.0.0:0` and needs the OS-assigned
 	/// port). `None` disables reporting.
-	pub bound_addr: Option<watch::Sender<Option<SocketAddr>>>,
+	pub bound_addr: Option<watch::Sender<Option<SocketAddr>>> = None,
 }
 
 impl Default for TuicInboundOpts {
@@ -169,31 +169,9 @@ impl Default for TuicInboundOpts {
 			tls: TlsProvider::default(),
 			alpn: vec!["h3".to_string()],
 			authenticator: Arc::new(StaticTuicAuth::default()),
-			auth_timeout: Duration::from_secs(3),
-			max_idle_time: Duration::from_secs(15),
-			max_concurrent_bi_streams: 32,
-			max_concurrent_uni_streams: 32,
-			send_window: 8 * 1024 * 1024,
-			receive_window: 8 * 1024 * 1024,
-			max_stream_receive_window: None,
-			max_conn_receive_window: None,
-			zero_rtt: false,
-			early_auth: false,
-			handshake_buffer: None,
-			fast_handshake_recovery: None,
-			handshake_copy: None,
-			handshake_copy_delay: Duration::from_millis(10),
-			initial_mtu: 1200,
-			min_mtu: 1200,
-			gso: true,
-			congestion_control: CongestionControl::Bbr,
-			initial_window: 1024 * 1024,
-			newreno_loss_reduction_factor: None,
-			masquerade: None,
 			hooks: InboundHooks::default(),
 			inbound_tag: Arc::from("tuic"),
-			active: None,
-			bound_addr: None,
+			..
 		}
 	}
 }
@@ -587,6 +565,18 @@ mod tests {
 	use super::*;
 
 	struct TestRouter;
+
+	#[test]
+	fn inbound_defaults_keep_early_data_opt_in() {
+		let opts = TuicInboundOpts::default();
+		assert!(!opts.zero_rtt);
+		assert!(!opts.early_auth);
+		assert_eq!(opts.auth_timeout, Duration::from_secs(3));
+		assert_eq!(opts.max_idle_time, Duration::from_secs(15));
+		assert_eq!(opts.handshake_copy_delay, Duration::from_millis(10));
+		assert_eq!(opts.alpn, ["h3"]);
+		assert_eq!(opts.inbound_tag.as_ref(), "tuic");
+	}
 
 	#[cfg(feature = "client")]
 	mod early_auth {

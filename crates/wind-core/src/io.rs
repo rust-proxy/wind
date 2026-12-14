@@ -11,6 +11,8 @@ use tokio::{
 	time::{Instant, Sleep},
 };
 
+use crate::tcp::DuplexStream;
+
 /// Per-direction copy buffer size. 64 KiB keeps enough bytes in flight over
 /// high bandwidth-delay-product links (a QUIC tunnel to a distant peer).
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -64,8 +66,8 @@ impl<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite + Unpin + ?Sized> Endpoints fo
 /// direction and wrap modulo `usize::MAX + 1`.
 pub async fn copy_io<A, B>(a: &mut A, b: &mut B) -> (usize, usize, Option<std::io::Error>)
 where
-	A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-	B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+	A: DuplexStream + ?Sized,
+	B: DuplexStream + ?Sized,
 {
 	copy_bidirectional(a, b, Duration::ZERO).await
 }
@@ -101,8 +103,8 @@ pub async fn copy_bidirectional<A, B>(
 	half_close_timeout: Duration,
 ) -> (usize, usize, Option<std::io::Error>)
 where
-	A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-	B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+	A: DuplexStream + ?Sized,
+	B: DuplexStream + ?Sized,
 {
 	let mut a2b = CopyDirection::new(vec![0; BUFFER_SIZE]);
 	let mut b2a = CopyDirection::new(vec![0; BUFFER_SIZE]);
@@ -166,6 +168,22 @@ mod tests {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	use super::*;
+
+	#[tokio::test]
+	async fn relay_accepts_tcp_trait_objects() {
+		let (mut client, mut a) = tokio::io::duplex(8);
+		let (mut b, mut server) = tokio::io::duplex(8);
+		client.write_all(b"ping").await.unwrap();
+		client.shutdown().await.unwrap();
+		server.shutdown().await.unwrap();
+		let a: &mut dyn crate::tcp::AbstractTcpStream = &mut a;
+		let (sent, received, error) = copy_io(a, &mut b).await;
+		assert!(error.is_none());
+		assert_eq!((sent, received), (4, 0));
+		let mut buf = [0; 4];
+		server.read_exact(&mut buf).await.unwrap();
+		assert_eq!(&buf, b"ping");
+	}
 
 	async fn relay_with_early_reply(reverse: bool) {
 		let (client, mut a) = tokio::io::duplex(64);

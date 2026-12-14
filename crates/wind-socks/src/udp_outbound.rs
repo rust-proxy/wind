@@ -20,25 +20,13 @@ const BUFFER_SIZE: usize = 65536;
 const MAX_TARGETS: usize = 4096;
 
 /// UDP-specific options. Existing TCP construction does not need these fields.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SocksUdpOptions {
-	pub timeout: Duration,
-	pub buffer_size: usize,
-	pub reconnect: bool,
-	pub initial_backoff: Duration,
-	pub max_backoff: Duration,
-}
-
-impl Default for SocksUdpOptions {
-	fn default() -> Self {
-		Self {
-			timeout: Duration::from_secs(8),
-			buffer_size: 2048,
-			reconnect: false,
-			initial_backoff: Duration::from_millis(500),
-			max_backoff: Duration::from_secs(30),
-		}
-	}
+	pub timeout: Duration = Duration::from_secs(8),
+	pub buffer_size: usize = 2048,
+	pub reconnect: bool = false,
+	pub initial_backoff: Duration = Duration::from_millis(500),
+	pub max_backoff: Duration = Duration::from_secs(30),
 }
 
 impl SocksUdpOptions {

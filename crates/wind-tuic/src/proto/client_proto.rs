@@ -1,11 +1,9 @@
 //! TUIC command writes over a QUIC connection.
 
-use std::future::Future;
-
 use bytes::Bytes;
 use eyre::{Result, eyre};
 use tokio::io::AsyncWriteExt as _;
-use wind_core::types::TargetAddr;
+use wind_core::{SendFuture, types::TargetAddr};
 use wind_quic::{QuicConnection, QuicSendStream as _};
 
 use crate::wire::{self, Address, AddressBody, AddressTag, FrameBody, Packet, PacketPrefix};
@@ -111,8 +109,8 @@ pub(crate) fn encode_auth<'a>(uuid: &uuid::Uuid, token: &[u8; 32], scratch: &'a 
 }
 
 pub trait ClientProtoExt: QuicConnection {
-	fn send_auth(&self, uuid: &uuid::Uuid, secret: &[u8]) -> impl Future<Output = Result<()>> + Send;
-	fn send_heartbeat(&self) -> impl Future<Output = Result<()>> + Send;
+	fn send_auth(&self, uuid: &uuid::Uuid, secret: &[u8]) -> impl SendFuture<Result<()>>;
+	fn send_heartbeat(&self) -> impl SendFuture<Result<()>>;
 	fn send_udp(
 		&self,
 		assoc_id: u16,
@@ -120,8 +118,8 @@ pub trait ClientProtoExt: QuicConnection {
 		addr: &TargetAddr,
 		packet: Bytes,
 		datagram: bool,
-	) -> impl Future<Output = Result<()>> + Send;
-	fn drop_udp(&self, assoc_id: u16) -> impl Future<Output = Result<()>> + Send;
+	) -> impl SendFuture<Result<()>>;
+	fn drop_udp(&self, assoc_id: u16) -> impl SendFuture<Result<()>>;
 }
 
 impl<C: QuicConnection> ClientProtoExt for C {

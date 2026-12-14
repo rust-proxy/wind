@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use uuid::Uuid;
 use wind_core::{
-	AppContext, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector,
+	AppContext, ConnectMode, ConnectRequest, Outbound, RoutedFlow, SendFuture, TcpConnector, connector,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{DatagramReceiver, UdpStream},
@@ -68,8 +68,7 @@ pub type SocketWrapper =
 pub type CryptoWrapper =
 	Arc<dyn Fn(Arc<dyn quinn::crypto::ClientConfig>) -> Arc<dyn quinn::crypto::ClientConfig> + Send + Sync + 'static>;
 
-pub type PeerResolver =
-	Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<SocketAddr, String>> + Send>> + Send + Sync + 'static>;
+pub type PeerResolver = Arc<dyn Fn() -> Pin<Box<dyn SendFuture<Result<SocketAddr, String>>>> + Send + Sync + 'static>;
 
 #[derive(Clone)]
 pub struct TuicOutboundOpts {
@@ -173,30 +172,20 @@ impl QuinnTransportOptions {
 
 /// Controls how the outbound supervisor re-establishes the QUIC connection
 /// after it drops.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ReconnectConfig {
 	/// When `false`, a dropped connection is not re-established — the
 	/// supervisor closes it and exits (the pre-reconnect behaviour). When
 	/// `true`, it retries with exponential backoff until it succeeds or the
 	/// client shuts down.
-	pub enabled: bool,
+	pub enabled: bool = true,
 	/// Delay before the first reconnect attempt; doubled after each failure.
 	/// Must be positive: a zero delay never grows and would turn the reconnect
 	/// supervisor into a busy loop.
-	pub initial_backoff: Duration,
+	pub initial_backoff: Duration = Duration::from_millis(500),
 	/// Upper bound on the backoff delay. Must be positive, otherwise every
 	/// delay is clamped to zero.
-	pub max_backoff: Duration,
-}
-
-impl Default for ReconnectConfig {
-	fn default() -> Self {
-		Self {
-			enabled: true,
-			initial_backoff: Duration::from_millis(500),
-			max_backoff: Duration::from_secs(30),
-		}
-	}
+	pub max_backoff: Duration = Duration::from_secs(30),
 }
 
 pub struct TuicOutbound {
@@ -572,7 +561,7 @@ impl Resumption {
 	async fn open<'a>(
 		&self,
 		request: &ConnectRequest<'_>,
-		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a,
+		ready: impl SendFuture<eyre::Result<Arc<QuinnConnection>>> + 'a,
 	) -> eyre::Result<Opening<'a>> {
 		let target = request.target();
 		if self.offer.is_none() {
@@ -604,7 +593,7 @@ impl Resumption {
 	pub(super) async fn connect<'a>(
 		&self,
 		request: &ConnectRequest<'_>,
-		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a,
+		ready: impl SendFuture<eyre::Result<Arc<QuinnConnection>>> + 'a,
 	) -> eyre::Result<ConnectorStream<'a>> {
 		Ok(self.open(request, ready).await?.into_stream())
 	}

@@ -1,3 +1,4 @@
+#![feature(default_field_values)]
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 //! Naive outbound using `libcronet` (Cronet-based CONNECT proxy).
@@ -14,11 +15,11 @@ use libcronet::{
 	AsyncNaiveConn,
 	naive_client::{NaiveClient, NaiveClientConfig, QuicCongestionControl as CronetCongestionControl},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::info;
 use wind_core::{
 	Outbound, RoutedFlow,
-	tcp::AbstractTcpStream,
+	tcp::{AbstractTcpStream, DuplexStream},
 	udp::{DatagramReceiver, UdpPacket, UdpStream},
 };
 use wind_quic::QuicCongestionControl;
@@ -40,7 +41,7 @@ fn to_cronet(cc: QuicCongestionControl) -> CronetCongestionControl {
 }
 
 /// Configuration for the Naive outbound.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NaiveOutboundOpts {
 	/// NaiveProxy server address (host:port).
 	pub server_address: String,
@@ -56,7 +57,7 @@ pub struct NaiveOutboundOpts {
 
 	/// Number of concurrent connections to the Cronet engine.
 	/// 1 = single connection (default).
-	pub concurrency: u32,
+	pub concurrency: u32 = 1,
 
 	/// Enable QUIC.
 	pub quic_enabled: bool,
@@ -90,25 +91,6 @@ pub struct NaiveOutboundOpts {
 	/// `MAP proxy.example.com 203.0.113.7`. Pins the dial address while
 	/// `server_name` keeps driving SNI and certificate verification.
 	pub host_resolver_rules: Option<String>,
-}
-
-impl Default for NaiveOutboundOpts {
-	fn default() -> Self {
-		Self {
-			server_address: String::new(),
-			server_name: None,
-			username: None,
-			password: None,
-			concurrency: 1,
-			quic_enabled: false,
-			quic_congestion_control: QuicCongestionControl::Default,
-			trusted_root_certificates: None,
-			ech_enabled: false,
-			extra_headers: std::collections::HashMap::new(),
-			cronet_lib_path: None,
-			host_resolver_rules: None,
-		}
-	}
 }
 
 /// An outbound that tunnels traffic through a NaiveProxy server via Cronet.
@@ -299,10 +281,7 @@ async fn write_to_tunnel(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) ->
 	.await?
 }
 
-async fn relay_tcp(
-	local: &mut (impl AsyncRead + AsyncWrite + Unpin),
-	tunnel: &mut (impl AsyncRead + AsyncWrite + Unpin),
-) -> io::Result<()> {
+async fn relay_tcp(local: &mut impl DuplexStream, tunnel: &mut impl DuplexStream) -> io::Result<()> {
 	let (mut local_read, mut local_write) = tokio::io::split(local);
 	let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
 	let upload = async {
@@ -330,11 +309,7 @@ async fn relay_tcp(
 	Ok(())
 }
 
-async fn relay_uot(
-	tunnel: impl AsyncRead + AsyncWrite + Unpin,
-	first: UdpPacket,
-	stream: UdpStream<impl DatagramReceiver>,
-) -> io::Result<()> {
+async fn relay_uot(tunnel: impl DuplexStream, first: UdpPacket, stream: UdpStream<impl DatagramReceiver>) -> io::Result<()> {
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
 	let UdpStream { tx, mut rx } = stream;
@@ -511,6 +486,7 @@ mod tests {
 		assert!(opts.password.is_none());
 		assert_eq!(opts.concurrency, 1);
 		assert!(!opts.quic_enabled);
+		assert_eq!(opts.quic_congestion_control, QuicCongestionControl::Default);
 		assert!(opts.trusted_root_certificates.is_none());
 		assert!(!opts.ech_enabled);
 		assert!(opts.extra_headers.is_empty());

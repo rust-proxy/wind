@@ -156,6 +156,8 @@ UdpStream ◀─ decode datagram ─── async CONNECT read half
 
 ## Building
 
+Wind requires nightly Rust. In this checkout rustup selects the workspace toolchain. Downstream projects can use `cargo +nightly-2026-11-30 build`.
+
 ```bash
 # Default (dynamic loading; needs a system/installed libcronet)
 cargo build

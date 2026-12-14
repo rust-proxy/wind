@@ -1,3 +1,10 @@
+#![cfg_attr(
+	all(
+		not(verus_only),
+		any(feature = "server", feature = "quiche", all(feature = "client", feature = "quinn"))
+	),
+	feature(default_field_values)
+)]
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 //! TUIC (TCP/UDP over QUIC) — a single crate supporting both the quinn and

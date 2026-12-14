@@ -2,6 +2,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
+/// A bidirectional stream that can be polled without pinning its owner.
+pub trait DuplexStream = AsyncRead + AsyncWrite + Unpin;
+
 /// A duplex byte stream relayed by the proxy.
 ///
 /// `Sync` is intentionally **not** required: relay streams are always owned and
@@ -9,32 +12,22 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// would exclude perfectly valid streams whose halves are joined from channel
 /// senders/receivers — e.g. the quiche QUIC backend's `tokio_util::PollSender`,
 /// which is `Send` but not `Sync`.
-pub trait AbstractTcpStream: AsyncRead + AsyncWrite + Send + Unpin {}
+pub trait AbstractTcpStream: DuplexStream + Send {}
 
-impl<T> AbstractTcpStream for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T> AbstractTcpStream for T where T: DuplexStream + Send {}
 
 /// TCP keepalive parameters for outbound connections.
 ///
 /// When set on a `DirectOutboundOpts` or `SocksOutboundOpts`, `SO_KEEPALIVE` is
 /// enabled and (on Linux) the keepalive timers are tuned accordingly.  `None`
 /// means leave the socket at the OS default (typically keepalive off).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TcpKeepalive {
 	/// Idle time before the first keepalive probe (`TCP_KEEPIDLE` on Linux).
-	pub idle: Duration,
+	pub idle: Duration = Duration::from_secs(300),
 	/// Interval between successive keepalive probes (`TCP_KEEPINTVL` on Linux).
-	pub interval: Duration,
+	pub interval: Duration = Duration::from_secs(75),
 	/// Maximum number of unacknowledged probes before the connection is
 	/// declared dead (`TCP_KEEPCNT` on Linux).
-	pub retries: u32,
-}
-
-impl Default for TcpKeepalive {
-	fn default() -> Self {
-		Self {
-			idle: Duration::from_secs(300),
-			interval: Duration::from_secs(75),
-			retries: 3,
-		}
-	}
+	pub retries: u32 = 3,
 }

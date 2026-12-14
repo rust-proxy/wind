@@ -3,7 +3,6 @@
 //! reads.
 
 use std::{
-	future::Future,
 	io,
 	pin::Pin,
 	sync::Arc,
@@ -13,7 +12,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join, ReadBuf, join};
 use tokio_util::either::Either;
-use wind_core::types::TargetAddr;
+use wind_core::{SendFuture, types::TargetAddr};
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
 
 use crate::proto::{encode_connect, open_connect_stream};
@@ -22,7 +21,7 @@ pub(super) const EARLY_LIMIT: usize = 16 * 1024;
 type Stream = Join<QuinnRecv, QuinnSend>;
 pub type ConnectorStream<'a> = Either<Stream, EarlyTcpStream<'a>>;
 type Raw = (quinn::SendStream, quinn::RecvStream);
-type Confirmation<'a> = Pin<Box<dyn Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a>>;
+type Confirmation<'a> = Pin<Box<dyn SendFuture<eyre::Result<Arc<QuinnConnection>>> + 'a>>;
 
 /// Poll once. A server-first protocol must get its CONNECT even when the
 /// downstream has nothing to send yet. None records an observed FIN, while
@@ -191,7 +190,7 @@ async fn reopen(conn: Arc<QuinnConnection>, target: &TargetAddr, replay: Bytes) 
 
 enum State<'a> {
 	Early(Pending<'a>),
-	Replaying(Pin<Box<dyn Future<Output = eyre::Result<Stream>> + Send>>),
+	Replaying(Pin<Box<dyn SendFuture<eyre::Result<Stream>>>>),
 	Established(Stream),
 	Failed(io::ErrorKind),
 }

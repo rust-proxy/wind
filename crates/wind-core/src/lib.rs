@@ -1,3 +1,8 @@
+#![feature(default_field_values, trait_alias)]
+
+/// A future that can move between executor threads.
+pub trait SendFuture<T> = Future<Output = T> + Send;
+
 pub mod active;
 pub mod app;
 pub mod connector;

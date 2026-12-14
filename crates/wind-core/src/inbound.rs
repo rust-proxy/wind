@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_util::sync::DropGuard;
 
-use crate::SessionDispatch;
+use crate::{SendFuture, SessionDispatch};
 
 /// A listener gets its flow dispatcher once its endpoint is ready.
 #[must_use = "call ready() after binding, or return the startup error"]
@@ -209,7 +209,7 @@ pub trait AbstractInbound: Send + Sync + 'static {
 	}
 
 	/// Serve until cancelled.
-	fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> impl Future<Output = eyre::Result<()>> + Send;
+	fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> impl SendFuture<eyre::Result<()>>;
 }
 
 /// Shared non-blocking admission for TCP listeners. Clone the same limit

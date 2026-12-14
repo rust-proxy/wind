@@ -58,8 +58,9 @@ application wiring in `crates/wind`.
 
 ## Rust and architecture conventions
 
-- Use edition 2024 idioms and the repository's `rustfmt.toml`: hard tabs,
-  grouped imports, and a 128-column limit. Formatting requires nightly rustfmt.
+- Use the nightly toolchain in `rust-toolchain.toml` for building and formatting.
+  Follow edition 2024 idioms and `rustfmt.toml` with hard tabs, grouped imports,
+  and a 128-column limit. Verus uses the separate toolchain in its workflow.
 - Prefer explicit error propagation with useful context. Avoid new panics in
   runtime paths; reserve `unwrap`/`expect` for tests or states whose invariant is
   locally proven.
@@ -104,7 +105,7 @@ cargo clippy -p <package> --all-targets
 The normal repository-level validation is:
 
 ```sh
-cargo +nightly fmt --all --check
+cargo fmt --all --check
 cargo clippy --workspace --all-targets
 cargo test --workspace
 ```
