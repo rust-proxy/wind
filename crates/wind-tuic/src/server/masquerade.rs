@@ -211,9 +211,8 @@ fn build_client_with(timeout: Duration, user_agent: Option<&str>) -> Result<Clie
 fn client() -> eyre::Result<Client> {
 	static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 	#[cfg(test)]
-	if test_rejects_user_agent() {
-		return build_client_with(REQUEST_TIMEOUT, Some(REJECTED_USER_AGENT))
-			.map_err(|e| eyre::Report::msg(client_build_error(&e)));
+	if let Ok(result) = TEST_USER_AGENT.try_with(|agent| build_client_with(REQUEST_TIMEOUT, Some(agent))) {
+		return result.map_err(|e| eyre::Report::msg(client_build_error(&e)));
 	}
 	CLIENT
 		.get_or_init(|| build_client().map_err(|e| client_build_error(&e)))
@@ -232,12 +231,11 @@ fn client_build_error(err: &reqwest::Error) -> String {
 #[cfg(test)]
 const REJECTED_USER_AGENT: &str = "\n";
 
-/// Whether the test-only injection is armed: `reqwest` reports a build error
-/// for [`REJECTED_USER_AGENT`].
+// Limit injection to the client failure tests so other tasks can reach h3
+// setup.
 #[cfg(test)]
-fn test_rejects_user_agent() -> bool {
-	static ARMED: OnceLock<bool> = OnceLock::new();
-	*ARMED.get_or_init(|| build_client_with(REQUEST_TIMEOUT, Some(REJECTED_USER_AGENT)).is_err())
+tokio::task_local! {
+	static TEST_USER_AGENT: &'static str;
 }
 
 /// Run the HTTP/3 masquerade server over `conn`. The per-stream router in
@@ -256,12 +254,6 @@ pub(super) async fn run_masquerade<C: QuicConnection>(
 ) -> eyre::Result<()> {
 	tokio::select! {
 		_ = cancel.cancelled() => return Ok(()),
-		// Bind the parked task to the connection's lifetime. A pure-TUIC peer
-		// never activates the router, and the per-connection teardown only cancels the
-		// acceptor/UDP child tokens — not this `cancel` — so on a normal peer
-		// disconnect this task (holding a clone of the connection handle) would
-		// otherwise stay parked until global shutdown, leaking one task and one
-		// connection handle per closed connection when masquerade is enabled.
 		_ = conn.closed() => return Ok(()),
 		result = activation.wait_for(|phase| *phase == H3Phase::Active) => {
 			if result.is_err() { return Ok(()); }
@@ -285,9 +277,13 @@ pub(super) async fn run_masquerade<C: QuicConnection>(
 
 	let closed_conn = conn.clone();
 	let adapter = h3_adapter::server_connection(conn, recv_rx, bidi_rx);
-	let mut h3conn = h3::server::Connection::new(adapter)
-		.await
-		.map_err(|e| eyre::eyre!("h3 server setup failed: {e}"))?;
+	// Opening the control streams can block on the peer's stream limit.
+	// After setup, cancellation must reach the JoinSet shutdown below.
+	let mut h3conn = tokio::select! {
+		_ = cancel.cancelled() => return Ok(()),
+		_ = closed_conn.closed() => return Ok(()),
+		result = h3::server::Connection::new(adapter) => result.map_err(|e| eyre::eyre!("h3 server setup failed: {e}"))?,
+	};
 	let request_budget = RequestBudget::new();
 	let connection_body_bytes = Arc::new(AtomicUsize::new(0));
 	let process_body_bytes = process_request_body_bytes().clone();
@@ -633,7 +629,7 @@ mod tests {
 	/// leaving the connection neither served nor closed.
 	#[test]
 	fn a_client_build_failure_is_reported_as_an_error() {
-		assert!(test_rejects_user_agent(), "the injection must make reqwest reject the build");
+		let client = || TEST_USER_AGENT.sync_scope(REJECTED_USER_AGENT, client);
 		let rejected =
 			build_client_with(REQUEST_TIMEOUT, Some(REJECTED_USER_AGENT)).expect_err("an unusable option must fail the build");
 
@@ -653,27 +649,44 @@ mod tests {
 		);
 	}
 
+	async fn run_active(conn: DummyConn, cancel: CancellationToken) -> eyre::Result<()> {
+		let (_uni_tx, uni_rx) = mpsc::unbounded_channel();
+		let (_bidi_tx, bidi_rx) = mpsc::unbounded_channel();
+		let (_phase, activation) = watch::channel(H3Phase::Active);
+		run_masquerade(
+			conn,
+			uni_rx,
+			bidi_rx,
+			activation,
+			MasqueradeConfig {
+				upstream: "https://example.com".to_owned(),
+			},
+			cancel,
+		)
+		.await
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn cancellation_interrupts_blocked_h3_setup() {
+		let opened = CancellationToken::new();
+		let cancel = CancellationToken::new();
+		let task = tokio::spawn(run_active(DummyConn::with_blocked_uni(opened.clone()), cancel.clone()));
+		let limit = Duration::from_secs(1);
+		tokio::time::timeout(limit, opened.cancelled()).await.unwrap();
+		cancel.cancel();
+		tokio::time::timeout(limit, task).await.unwrap().unwrap().unwrap();
+	}
+
 	/// A client that cannot be built is not a per-request 502: the masquerade
 	/// task fails, which is what closes the connection instead of stranding
 	/// it.
 	#[tokio::test]
 	async fn a_client_build_failure_fails_the_task_rather_than_stranding_the_connection() {
-		let (_uni_tx, uni_rx) = mpsc::unbounded_channel();
-		let (_bidi_tx, bidi_rx) = mpsc::unbounded_channel();
-		let (_phase, activation) = watch::channel(H3Phase::Active);
-		let cancel = CancellationToken::new();
-
 		let result = tokio::time::timeout(
 			Duration::from_secs(5),
-			run_masquerade(
-				DummyConn::default(),
-				uni_rx,
-				bidi_rx,
-				activation,
-				MasqueradeConfig {
-					upstream: "https://example.com".to_owned(),
-				},
-				cancel,
+			TEST_USER_AGENT.scope(
+				REJECTED_USER_AGENT,
+				run_active(DummyConn::default(), CancellationToken::new()),
 			),
 		)
 		.await

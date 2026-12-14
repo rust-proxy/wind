@@ -160,6 +160,9 @@ struct RequestContext<C: QuicConnection, D> {
 }
 
 struct InboundCtx<C: QuicConnection> {
+	/// Track the acceptors and every descendant that may start more work
+	/// while cancellation is propagating.
+	tasks: TaskTracker,
 	fragment_budget: Arc<tokio::sync::Semaphore>,
 	fragment_gc: FragmentGc,
 	conn: C,
@@ -268,7 +271,7 @@ impl<C: QuicConnection> ConnectionGuard<'_, C> {
 impl<C: QuicConnection> Drop for ConnectionGuard<'_, C> {
 	fn drop(&mut self) {
 		self.stop();
-		// Release after draining requests, outside the auth and permit locks.
+		// Release after draining children, outside the auth and permit locks.
 		let permit = std::mem::take(&mut *self.connection.auth_permit.lock().unwrap());
 		drop(permit);
 	}
@@ -339,7 +342,7 @@ impl<C: QuicConnection> Clone for UdpSession<C> {
 }
 
 /// Per-connection ceiling on concurrent UDP associations. Bounds per-connection
-/// memory: each session spawns three tasks plus channels, so an unbounded space
+/// memory: each session spawns four tasks plus channels, so an unbounded space
 /// would let one authenticated peer pin a large amount of background work.
 const MAX_UDP_SESSIONS_PER_CONN: u64 = 1024;
 
@@ -400,7 +403,7 @@ async fn read_prefix<R: AsyncRead + Unpin>(recv: &mut R) -> Option<[u8; 2]> {
 /// when the masquerade is disabled.
 #[cfg(feature = "masquerade")]
 fn spawn_h3_router<C: QuicConnection>(
-	conn: C,
+	ctx: &InboundCtx<C>,
 	masq: Option<MasqueradeConfig>,
 	cancel: CancellationToken,
 ) -> Option<Arc<H3Senders<C>>> {
@@ -413,8 +416,9 @@ fn spawn_h3_router<C: QuicConnection>(
 	// activated the router, so the auth-timeout guard won't reap it. Log the
 	// error and close the connection ourselves, mirroring that guard's
 	// cleanup.
+	let conn = ctx.conn.clone();
 	let close_conn = conn.clone();
-	tokio::spawn(async move {
+	ctx.tasks.spawn(async move {
 		if let Err(e) = masquerade::run_masquerade(conn, uni_rx, bidi_rx, activation, cfg, cancel).await {
 			warn!("HTTP/3 masquerade task failed; closing connection: {e:?}");
 			close_conn.close(0, b"");
@@ -426,7 +430,7 @@ fn spawn_h3_router<C: QuicConnection>(
 /// No router when the masquerade isn't compiled in.
 #[cfg(not(feature = "masquerade"))]
 fn spawn_h3_router<C: QuicConnection>(
-	_conn: C,
+	_ctx: &InboundCtx<C>,
 	_masq: Option<MasqueradeConfig>,
 	_cancel: CancellationToken,
 ) -> Option<Arc<H3Senders<C>>> {
@@ -570,6 +574,7 @@ pub async fn serve_connection_with_gc<C>(
 		.build();
 
 	let connection = InboundCtx {
+		tasks: TaskTracker::new(),
 		fragment_budget: crate::udp::connection_budget(),
 		fragment_gc,
 		conn,
@@ -592,6 +597,7 @@ pub async fn serve_connection_with_gc<C>(
 		dispatcher: callback,
 	});
 	let connection = &shared.connection;
+	let tasks = &connection.tasks;
 
 	let acceptor_cancel = cancel.child_token();
 	let guard = ConnectionGuard {
@@ -604,7 +610,7 @@ pub async fn serve_connection_with_gc<C>(
 	// disabled. The router becomes active once any stream classifies as h3 so
 	// the auth-timeout guard knows not to close what is actually an HTTP/3
 	// connection.
-	let h3 = spawn_h3_router(connection.conn.clone(), masq, acceptor_cancel.clone());
+	let h3 = spawn_h3_router(connection, masq, acceptor_cancel.clone());
 
 	// Authentication timeout: close the connection if it never authenticated
 	// AND never turned out to be an HTTP/3 (masquerade) connection.
@@ -612,7 +618,7 @@ pub async fn serve_connection_with_gc<C>(
 		let conn_auth = shared.clone();
 		let auth_cancel = acceptor_cancel.clone();
 		let h3_phase = h3.as_ref().map(|router| router.phase.subscribe());
-		tokio::spawn(
+		tasks.spawn(
 			async move {
 				tokio::select! {
 					_ = tokio::time::sleep(auth_timeout.saturating_sub(auth_started.elapsed())) => {
@@ -630,10 +636,6 @@ pub async fn serve_connection_with_gc<C>(
 		);
 	}
 
-	// Count accept loops as well as their children: an accept already in
-	// progress can still spawn a request-count writer during cancellation.
-	let requests = TaskTracker::new();
-
 	// Datagram acceptor. Classify each datagram by its first two bytes: TUIC
 	// datagrams (heartbeat / native-mode UDP) are handled inline pre-auth (so
 	// an unauthenticated peer can't spawn unbounded tasks waiting for
@@ -644,8 +646,8 @@ pub async fn serve_connection_with_gc<C>(
 		let dg_cancel = acceptor_cancel.clone();
 		let dg_task_cancel = dg_cancel.clone();
 		let slots = Arc::new(Semaphore::new(MAX_DATAGRAM_TASKS_PER_CONN));
-		let children = requests.clone();
-		requests.spawn(
+		let children = tasks.clone();
+		tasks.spawn(
 			async move {
 				acceptor_loop(
 					dg_cancel,
@@ -687,8 +689,8 @@ pub async fn serve_connection_with_gc<C>(
 		let uni_cancel = acceptor_cancel.clone();
 		let uni_task_cancel = uni_cancel.clone();
 		let h3 = h3.clone();
-		let children = requests.clone();
-		requests.spawn(
+		let children = tasks.clone();
+		tasks.spawn(
 			async move {
 				acceptor_loop(
 					uni_cancel,
@@ -727,8 +729,8 @@ pub async fn serve_connection_with_gc<C>(
 		let bi_cancel = acceptor_cancel.clone();
 		let bi_task_cancel = bi_cancel.clone();
 		let h3 = h3.clone();
-		let children = requests.clone();
-		requests.spawn(
+		let children = tasks.clone();
+		tasks.spawn(
 			async move {
 				acceptor_loop(
 					bi_cancel,
@@ -781,8 +783,8 @@ pub async fn serve_connection_with_gc<C>(
 		// Revoke outstanding credential turns before any asynchronous UDP
 		// cleanup.
 		guard.stop();
-		requests.close();
-		requests.wait().await;
+		tasks.close();
+		tasks.wait().await;
 	};
 	// Both providers wait for the connection handler. Keep the sampler in
 	// that same future, including during rollback and peer disconnect.
@@ -1218,7 +1220,7 @@ async fn get_or_create_session<C: QuicConnection>(
 
 			// Bridge reassembled packets -> outbound with backpressure.
 			let cancel_a = session_cancel.clone();
-			tokio::spawn(
+			ctx.tasks.spawn(
 				async move {
 					loop {
 						tokio::select! {
@@ -1252,54 +1254,31 @@ async fn get_or_create_session<C: QuicConnection>(
 			// only ever shrinks under capacity pressure, so an incomplete group
 			// stays pinned for the association's lifetime. A weak handle keeps
 			// the task from pinning the session if this insert is cancelled.
-			tokio::spawn(
+			ctx.tasks.spawn(
 				run_udp_fragment_gc(Arc::downgrade(&tuic_stream), session_cancel.clone(), ctx.fragment_gc.interval)
 					.in_current_span(),
 			);
 
 			{
 				let response_stream = tuic_stream.clone();
-				let cancel_b = session_cancel.clone();
-				tokio::spawn(
-					async move {
-						loop {
-							tokio::select! {
-								biased;
-								_ = cancel_b.cancelled() => break,
-								maybe_packet = from_outbound_rx.recv() => {
-									let Some(packet) = maybe_packet else { break };
-									if let Err(e) = response_stream.send_packet(packet).await {
-										warn!("Failed to send UDP response (assoc {}): {}", assoc_id, e);
-										break;
-									}
-								}
-							}
+				// Flow control can stall a send as well as the channel read.
+				spawn_connection_child(&ctx.tasks, session_cancel.clone(), async move {
+					while let Some(packet) = from_outbound_rx.recv().await {
+						if let Err(e) = response_stream.send_packet(packet).await {
+							warn!("Failed to send UDP response (assoc {}): {}", assoc_id, e);
+							break;
 						}
 					}
-					.in_current_span(),
-				);
+				});
 			}
 
 			{
-				let cancel_c = session_cancel.clone();
 				let cb = dispatcher.clone();
-				tokio::spawn(
-					async move {
-						// `handle_udpstream` typically runs forever; race the
-						// session-cancel token so it exits with the rest of the
-						// session instead of holding the callback's resources
-						// hostage after eviction/dissociate.
-						tokio::select! {
-							_ = cancel_c.cancelled() => {}
-							res = cb.handle_udpstream(udp_ctx, outbound_stream) => {
-								if let Err(e) = res {
-									error!("UDP stream handler error (assoc {}): {}", assoc_id, e);
-								}
-							}
-						}
+				spawn_connection_child(&ctx.tasks, session_cancel.clone(), async move {
+					if let Err(e) = cb.handle_udpstream(udp_ctx, outbound_stream).await {
+						error!("UDP stream handler error (assoc {}): {}", assoc_id, e);
 					}
-					.in_current_span(),
-				);
+				});
 			}
 
 			UdpSession {
@@ -1417,6 +1396,7 @@ pub(super) mod tests {
 	#[derive(Clone, Default)]
 	pub(crate) struct DummyConn {
 		blocked_uni: Option<CancellationToken>,
+		stream_reply_dropped: Option<CancellationToken>,
 		obs: Option<Arc<ConnObservations>>,
 		traffic: Option<Arc<TestTraffic>>,
 		datagrams: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>>>,
@@ -1431,7 +1411,7 @@ pub(super) mod tests {
 			}
 		}
 
-		#[cfg(all(feature = "client", any(feature = "quinn", feature = "quiche")))]
+		#[cfg(any(feature = "masquerade", all(feature = "client", any(feature = "quinn", feature = "quiche"))))]
 		pub(crate) fn with_blocked_uni(started: CancellationToken) -> Self {
 			Self {
 				blocked_uni: Some(started),
@@ -1476,6 +1456,7 @@ pub(super) mod tests {
 
 		async fn open_uni(&self) -> Result<Self::SendStream, QuicError> {
 			if let Some(started) = &self.blocked_uni {
+				let _guard = self.stream_reply_dropped.clone().map(CancellationToken::drop_guard);
 				started.cancel();
 				return future::pending().await;
 			}
@@ -1511,7 +1492,7 @@ pub(super) mod tests {
 		}
 
 		fn max_datagram_size(&self) -> Option<usize> {
-			Some(1200)
+			self.stream_reply_dropped.is_none().then_some(1200)
 		}
 
 		async fn export_keying_material(&self, out: &mut [u8], _label: &[u8], _context: &[u8]) -> Result<(), QuicError> {
@@ -1741,6 +1722,7 @@ pub(super) mod tests {
 			})
 		};
 		let ctx = InboundCtx {
+			tasks: TaskTracker::new(),
 			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc {
 				interval: Duration::from_millis(10),
@@ -2118,6 +2100,104 @@ pub(super) mod tests {
 		}
 	}
 
+	fn udp_frame(value: u8) -> Bytes {
+		crate::proto::packet_datagram(
+			wire::Packet {
+				assoc_id: 1,
+				pkt_id: 1,
+				frag_total: 1,
+				frag_id: 0,
+				size: 1,
+			},
+			Some(&wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 8080)),
+			&[value],
+		)
+		.unwrap()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn connection_drains_blocked_udp_reply_before_releasing_permits() {
+		struct Echo(CancellationToken);
+		impl Outbound for Echo {
+			async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
+				unreachable!()
+			}
+
+			async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, mut stream: CoreUdpStream<R>) -> eyre::Result<()> {
+				let _guard = self.0.clone().drop_guard();
+				let packet = stream.rx.recv().await.unwrap();
+				stream.tx.send(packet).await.unwrap();
+				future::pending().await
+			}
+		}
+
+		#[derive(Default)]
+		struct Probe {
+			reply_dropped: CancellationToken,
+			handler_dropped: CancellationToken,
+			releases: Arc<Mutex<Vec<bool>>>,
+		}
+
+		#[async_trait::async_trait]
+		impl ConnectionHooks for Probe {
+			async fn on_connect(&self, _: &ConnInfo) -> Result<ConnectionPermit, String> {
+				let reply = self.reply_dropped.clone();
+				let handler = self.handler_dropped.clone();
+				let releases = self.releases.clone();
+				Ok(ConnectionPermit::new(move || {
+					releases.lock().unwrap().push(reply.is_cancelled() && handler.is_cancelled());
+				}))
+			}
+
+			async fn on_authenticated(&self, info: &ConnInfo, _: &UserId) -> Result<ConnectionPermit, String> {
+				self.on_connect(info).await
+			}
+
+			async fn on_disconnect(&self, _: &ConnInfo, _: Option<&UserId>) {
+				assert_eq!(*self.releases.lock().unwrap(), [true, true]);
+			}
+		}
+
+		for peer_close in [false, true] {
+			let traffic = Arc::new(TestTraffic::default());
+			let (input, datagrams) = mpsc::unbounded_channel();
+			let opened = CancellationToken::new();
+			let probe = Arc::new(Probe::default());
+			let cancel = CancellationToken::new();
+			let task = tokio::spawn(serve_connection(
+				DummyConn {
+					traffic: Some(traffic.clone()),
+					blocked_uni: Some(opened.clone()),
+					stream_reply_dropped: Some(probe.reply_dropped.clone()),
+					..DummyConn::with_datagrams(datagrams)
+				},
+				"127.0.0.1:12345".parse().unwrap(),
+				Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),
+				Duration::from_secs(5),
+				callback(Echo(probe.handler_dropped.clone())),
+				cancel.clone(),
+				None,
+				InboundHooks {
+					connection: Some(probe.clone()),
+					..Default::default()
+				},
+				None,
+				Arc::from("test"),
+			));
+			let limit = Duration::from_secs(1);
+			input.send(udp_frame(0)).unwrap();
+			tokio::time::timeout(limit, opened.cancelled()).await.unwrap();
+			assert!(!probe.reply_dropped.is_cancelled());
+			if peer_close {
+				traffic.closed.cancel();
+			} else {
+				cancel.cancel();
+			}
+			tokio::time::timeout(limit, task).await.unwrap().unwrap();
+			assert_eq!(*probe.releases.lock().unwrap(), [true, true]);
+		}
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn stalled_udp_outbound_bounds_authenticated_datagram_tasks() {
 		let traffic = Arc::new(TestTraffic::default());
@@ -2139,22 +2219,8 @@ pub(super) mod tests {
 			None,
 			Arc::from("test"),
 		));
-		let frame = |value| {
-			crate::proto::packet_datagram(
-				wire::Packet {
-					assoc_id: 1,
-					pkt_id: 1,
-					frag_total: 1,
-					frag_id: 0,
-					size: 1,
-				},
-				Some(&wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 8080)),
-				&[value],
-			)
-			.unwrap()
-		};
 		let limit = Duration::from_secs(1);
-		input.send(frame(0)).unwrap();
+		input.send(udp_frame(0)).unwrap();
 		tokio::time::timeout(limit, output.recv()).await.unwrap().unwrap();
 
 		// The connection is authenticated and its session is live. With time
@@ -2163,7 +2229,7 @@ pub(super) mod tests {
 		tokio::time::sleep(idle).await;
 		let metrics = tokio::runtime::Handle::current().metrics();
 		let baseline = metrics.num_alive_tasks();
-		let packet = frame(1);
+		let packet = udp_frame(1);
 		let saturate = async || {
 			// Let the first burst fill the queues and release its permits.
 			// The second burst fills any remaining task slots.
@@ -2178,7 +2244,7 @@ pub(super) mod tests {
 		saturate().await;
 
 		// A saturated acceptor must still read and discard the new packet.
-		let excess = frame(2);
+		let excess = udp_frame(2);
 		input.send(excess.clone()).unwrap();
 		tokio::time::sleep(idle).await;
 		assert!(excess.is_unique());
@@ -2186,7 +2252,7 @@ pub(super) mod tests {
 			assert_eq!(packet.payload.as_ref(), &[1]);
 		}
 		assert_eq!(metrics.num_alive_tasks(), baseline);
-		input.send(frame(3)).unwrap();
+		input.send(udp_frame(3)).unwrap();
 		let resumed = tokio::time::timeout(limit, output.recv()).await.unwrap().unwrap();
 		assert_eq!(resumed.payload.as_ref(), &[3]);
 
@@ -2296,6 +2362,7 @@ pub(super) mod tests {
 	/// the auth state before sharing it.
 	fn unauthenticated_test_ctx(conn: DummyConn, auth: Arc<dyn TuicAuthenticator>) -> InboundCtx<DummyConn> {
 		InboundCtx {
+			tasks: TaskTracker::new(),
 			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc::default(),
 			conn,
