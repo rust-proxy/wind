@@ -66,6 +66,8 @@ Useful CLI flags:
 | `socks` | Upstream SOCKS5 proxy with optional `UDP ASSOCIATE` (`allow_udp`) |
 | `load-balance` | Proxy group with health checks (`consistent-hashing`, `round-robin`, or `sticky-sessions`) |
 
+Every configured listener is required. The CLI logs `All inbounds ready` once every listener has signalled readiness. If a listener fails to start or exits unexpectedly, Wind shuts down the group, reports the inbound tag and cause, and exits with a nonzero status.
+
 HTTP Basic and SOCKS5 username/password authentication share the configured authenticator; listeners requiring a password reject SOCKS4/4a. The first declared outbound acts as the default route.
 
 Example `config.toml`:
@@ -103,11 +105,17 @@ Set `upload_bytes_per_second` and `download_bytes_per_second` independently. Bot
 
 Configure [TLS ClientHello inspection](docs/tls-sniffer.md) to use the inner server name for routing or destination overrides.
 
+For library callers, `App::run_with_ready` invokes its callback only after every listener signals readiness through `AbstractInbound::listen_with_ready`. Wind still supervises legacy inbounds that implement only `listen`, but including one prevents the callback from firing.
+
 Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 
 SOCKS, HTTP, mixed and TCP tunnel listeners share a default limit of 4,096 live connections and 512 per source IP. Excess connections close before a task starts. Protocol detection and SOCKS negotiation share a 15-second deadline. HTTP headers and authentication each have a 15-second timeout. Established tunnels have no handshake deadline. Library callers can share or customize limits with `TcpAdmission::new` and `with_admission`, and adjust negotiation with `SocksInbound::with_handshake_timeout`.
 
 For library users, `AclEngine` checks each UDP destination while keeping the first outbound. Configure an ACL resolver when using destination IP rules. A hostname that reaches such a rule is resolved once and the checked address is passed to the outbound. Missing DNS configuration or lookup failure stops forwarding. Policy matching ignores one trailing DNS root dot, including on sniffed names. The resolver still receives the absolute spelling. Earlier domain matches avoid that lookup, and `no-resolve` rules only use already known addresses.
+
+## Migrating library callers
+
+Use `TunnelTcpInbound::bind` to reserve a port during setup or `from_socket` to supply a bound socket.
 
 ## GeoData matching
 

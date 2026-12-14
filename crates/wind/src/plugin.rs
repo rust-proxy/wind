@@ -7,6 +7,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use eyre::WrapErr;
 use tracing::info;
 use wind_base::{
 	load_balance::{LoadBalanceOpts, LoadBalanceOutbound},
@@ -181,7 +182,6 @@ impl Plugin<WindRouter> for WindPlugin {
 
 		// Inbounds: materialized with the finalized hooks bundle + shared ctx.
 		for ib in inbounds {
-			let tag = ib.tag;
 			match ib.opts {
 				ResolvedInboundOpts::Tunnel(tunnel) => {
 					let inbound = bind_tunnel(&tunnel, ctx.token.child_token())?;
@@ -192,7 +192,6 @@ impl Plugin<WindRouter> for WindPlugin {
 					};
 				}
 				ResolvedInboundOpts::Socks(opts, mode) => {
-					let listen_addr = opts.listen_addr;
 					let factory = move |hooks: InboundHooks, ctx: Arc<AppContext>| {
 						let mut opts = opts;
 						opts.hooks = hooks;
@@ -202,7 +201,6 @@ impl Plugin<WindRouter> for WindPlugin {
 						Some(name) => app.add_inbound_with_outbound(name, factory),
 						None => app.add_inbound_with(factory),
 					};
-					info!(target: "wind_boot", "inbound '{tag}' [{mode:?}] ({listen_addr})");
 				}
 			}
 		}
@@ -219,6 +217,14 @@ enum BoundTunnel {
 }
 
 fn bind_tunnel(config: &TunnelInboundConfig, cancel: tokio_util::sync::CancellationToken) -> eyre::Result<BoundTunnel> {
+	bind_tunnel_socket(config, cancel)
+		.wrap_err_with(|| format!("inbound '{}' failed to start on {}", config.tag, config.listen_addr))
+}
+
+fn bind_tunnel_socket(
+	config: &TunnelInboundConfig,
+	cancel: tokio_util::sync::CancellationToken,
+) -> std::io::Result<BoundTunnel> {
 	Ok(match config.network {
 		TunnelNetwork::Tcp => BoundTunnel::Tcp(
 			TunnelTcpInbound::from_socket(
@@ -242,10 +248,21 @@ fn bind_tunnel(config: &TunnelInboundConfig, cancel: tokio_util::sync::Cancellat
 
 #[async_trait::async_trait]
 impl<R: Router> AbstractInbound<R> for BoundTunnel {
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
+	fn tag(&self) -> &str {
 		match self {
-			Self::Tcp(inbound) => inbound.listen(cb).await,
-			Self::Udp(inbound) => inbound.listen(cb).await,
+			Self::Tcp(inbound) => <TunnelTcpInbound as AbstractInbound<R>>::tag(inbound),
+			Self::Udp(inbound) => <TunnelUdpInbound as AbstractInbound<R>>::tag(inbound),
+		}
+	}
+
+	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
+		self.listen_with_ready(cb, Default::default()).await
+	}
+
+	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
+		match self {
+			Self::Tcp(inbound) => inbound.listen_with_ready(cb, ready).await,
+			Self::Udp(inbound) => inbound.listen_with_ready(cb, ready).await,
 		}
 	}
 }
@@ -255,6 +272,102 @@ mod tests {
 	use wind_core::{FlowContext, RouteAction, rule::NetworkType, types::TargetAddr};
 
 	use super::*;
+
+	fn local_config(inbounds: &str) -> eyre::Result<ResolvedConfig> {
+		let yaml =
+			format!("inbounds:\n{inbounds}\noutbounds:\n  - type: socks\n    tag: upstream\n    server_addr: 127.0.0.1:9");
+		ResolvedConfig::try_from(serde_yaml::from_str::<crate::conf::persistent::PersistentConfig>(&yaml)?)
+	}
+
+	#[tokio::test]
+	async fn second_socks_bind_failure_rolls_back_first_listener() -> eyre::Result<()> {
+		let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+		// Only the first listener can cause this collision. The tag proves
+		// it finished binding before the second listener started.
+		let cfg = local_config(&format!(
+			r#"  - type: socks
+    tag: first
+    listen_addr: {addr}
+  - type: socks
+    tag: second
+    listen_addr: {addr}
+    outbound: upstream"#
+		))?;
+		let app = App::new().add_plugin(WindPlugin::new(cfg)).await?;
+		let ctx = app.context().clone();
+		let run = app.run_with_ready(|| panic!("partially started app reported readiness"));
+		let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
+			.await?
+			.unwrap_err();
+		assert!(error.to_string().contains("inbound 'second' failed to start"), "{error:#}");
+		assert!(error.downcast_ref::<std::io::Error>().is_some(), "{error:#}");
+		assert!(ctx.token.is_cancelled() && ctx.tasks.is_empty());
+		let _released = std::net::TcpListener::bind(addr)?;
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn early_tunnel_is_drained_on_build_and_run_failures() -> eyre::Result<()> {
+		let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+		for (kind, extra) in [("tunnel", "network: tcp\n    remote_addr: 127.0.0.1:9"), ("socks", "")] {
+			let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+			let cfg = local_config(&format!(
+				r#"  - type: tunnel
+    tag: early
+    listen_addr: {addr}
+    network: tcp
+    remote_addr: 127.0.0.1:9
+    outbound: upstream
+  - type: {kind}
+    tag: blocked
+    listen_addr: {}
+    {extra}"#,
+				occupied.local_addr()?
+			))?;
+			let app = App::new();
+			let ctx = app.context().clone();
+			let run = async { app.add_plugin(WindPlugin::new(cfg)).await?.run().await };
+			let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
+				.await?
+				.unwrap_err();
+			assert!(error.to_string().contains("inbound 'blocked' failed to start"), "{error:#}");
+			assert!(error.downcast_ref::<std::io::Error>().is_some(), "{error:#}");
+			assert!(ctx.token.is_cancelled() && ctx.tasks.is_empty());
+			let _released = std::net::TcpListener::bind(addr)?;
+		}
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn ready_socks_and_tunnel_release_both_ports_on_cancel() -> eyre::Result<()> {
+		let first = std::net::TcpListener::bind("127.0.0.1:0")?;
+		let socks = first.local_addr()?;
+		let tunnel = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+		let cfg = local_config(&format!(
+			r#"  - type: socks
+    tag: local
+    listen_addr: {socks}
+  - type: tunnel
+    tag: transport
+    listen_addr: {tunnel}
+    network: tcp
+    remote_addr: 127.0.0.1:9
+    outbound: upstream"#
+		))?;
+		drop(first);
+		let app = App::new().add_plugin(WindPlugin::new(cfg)).await?;
+		let ctx = app.context().clone();
+		let run = app.run_with_ready(|| {
+			assert!(std::net::TcpListener::bind(socks).is_err());
+			assert!(std::net::TcpListener::bind(tunnel).is_err());
+			ctx.token.cancel();
+		});
+		tokio::time::timeout(std::time::Duration::from_secs(2), run).await??;
+		assert!(ctx.tasks.is_empty());
+		let _socks = std::net::TcpListener::bind(socks)?;
+		let _tunnel = std::net::TcpListener::bind(tunnel)?;
+		Ok(())
+	}
 
 	#[tokio::test]
 	async fn fixed_socks_tunnel_runs_during_eager_setup_and_releases_on_cancel() -> eyre::Result<()> {

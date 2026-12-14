@@ -1,49 +1,164 @@
 use std::{
 	collections::HashMap,
-	future::Future,
+	future::{Future, poll_fn},
 	net::IpAddr,
+	pin::Pin,
 	sync::{Arc, Mutex, OnceLock},
+	task::{Context, Poll},
 };
 
 use async_trait::async_trait;
+use tokio::{sync::oneshot, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 use crate::{Dispatcher, Router, flow::FlowContext, tcp::AbstractTcpStream, udp::UdpStream};
 
-/// Owns a listener started before the main application (for transport
-/// dependencies). Dropping it cancels its scope and releases its listener even
-/// on startup failure.
+/// One-shot notification for an accept loop. The default value is a no-op
+/// for direct callers of `listen`.
+#[derive(Default)]
+pub struct InboundReady(Option<oneshot::Sender<Readiness>>);
+
+impl InboundReady {
+	/// Signal only after the socket and protocol endpoint are usable.
+	pub fn signal(self) {
+		if let Some(tx) = self.0 {
+			let _ = tx.send(Readiness::Ready);
+		}
+	}
+}
+
+enum Readiness {
+	Ready,
+	Unreported,
+}
+
+enum Startup {
+	Waiting(oneshot::Receiver<Readiness>),
+	Reported(Readiness),
+	Failed,
+}
+
+/// Owns a listener, including transport dependencies started before App::run.
+/// Dropping the owner during construction cancels the dedicated child scope.
 pub struct RunningInbound {
-	token: tokio_util::sync::CancellationToken,
-	task: tokio::task::JoinHandle<()>,
+	tag: String,
+	scope: Option<CancellationToken>,
+	startup: Startup,
+	task: JoinHandle<eyre::Result<()>>,
 }
 
 impl RunningInbound {
 	/// `ctx` must be a dedicated child scope shared by the listener and
 	/// dispatcher. The scope is cancelled when the listener returns, fails
 	/// or is dropped.
-	pub fn start<R: Router>(
-		ctx: std::sync::Arc<crate::AppContext>,
-		inbound: impl AbstractInbound<R>,
+	pub fn start<R: Router>(ctx: Arc<crate::AppContext>, inbound: impl AbstractInbound<R>, dispatcher: Dispatcher<R>) -> Self {
+		Self::spawn(&ctx, Box::new(inbound), dispatcher, Some(ctx.token.clone()))
+	}
+
+	pub(crate) fn spawn<R: Router>(
+		ctx: &crate::AppContext,
+		inbound: Box<dyn AbstractInbound<R>>,
 		dispatcher: Dispatcher<R>,
+		scope: Option<CancellationToken>,
 	) -> Self {
-		let token = ctx.token.clone();
-		let task_token = token.clone();
+		let tag = inbound.tag().to_owned();
+		let (tx, rx) = oneshot::channel();
+		let task_scope = scope.clone();
 		let task = ctx.tasks.spawn(async move {
-			let _guard = task_token.clone().drop_guard();
-			tokio::select! {
-				_ = task_token.cancelled() => {},
-				result = inbound.listen(&dispatcher) => {
-					if let Err(error) = result { tracing::warn!(%error, "managed inbound stopped"); }
-				},
+			let listen = inbound.listen_with_ready(&dispatcher, InboundReady(Some(tx)));
+			// Ordinary listeners own their graceful drain. Only early transport
+			// dependencies have a separate, independently cancellable scope.
+			if let Some(token) = task_scope {
+				let _guard = token.clone().drop_guard();
+				tokio::select! {
+					_ = token.cancelled() => Ok(()),
+					result = listen => {
+						// Standalone transport owners may never transfer the handle to an App.
+						if let Err(error) = &result {
+							tracing::warn!(tag = inbound.tag(), %error, "managed inbound stopped");
+						}
+						result
+					},
+				}
+			} else {
+				listen.await
 			}
 		});
-		Self { token, task }
+		Self {
+			tag,
+			scope,
+			startup: Startup::Waiting(rx),
+			task,
+		}
+	}
+
+	/// Keep watching earlier listeners while another one is binding.
+	pub(crate) async fn wait_for_startup(all: &mut [Self]) -> eyre::Result<()> {
+		poll_fn(|cx| {
+			let mut started = true;
+			for listener in &mut *all {
+				listener.check_exit(cx)?;
+				started &= matches!(listener.startup, Startup::Reported(_));
+			}
+			if started { Poll::Ready(Ok(())) } else { Poll::Pending }
+		})
+		.await
+	}
+
+	pub(crate) async fn wait_for_exit(all: &mut [Self]) -> eyre::Result<()> {
+		poll_fn(|cx| {
+			for listener in &mut *all {
+				listener.check_exit(cx)?;
+			}
+			Poll::Pending
+		})
+		.await
+	}
+
+	pub(crate) fn is_ready(&self) -> bool {
+		matches!(self.startup, Startup::Reported(Readiness::Ready))
+	}
+
+	fn check_exit(&mut self, cx: &mut Context<'_>) -> eyre::Result<()> {
+		// Poll the task first, then consume any notification it sent before
+		// exiting. A closed channel alone cannot tell us the cause of failure.
+		let exit = Pin::new(&mut self.task).poll(cx);
+		if let Startup::Waiting(rx) = &mut self.startup
+			&& let Poll::Ready(result) = Pin::new(rx).poll(cx)
+		{
+			self.startup = match result {
+				Ok(status) => Startup::Reported(status),
+				Err(_) => Startup::Failed,
+			};
+		}
+		let Poll::Ready(result) = exit else { return Ok(()) };
+		let cause = match result {
+			Ok(Err(error)) => error,
+			Ok(Ok(())) => eyre::eyre!("listen returned without cancellation"),
+			Err(error) => error.into(),
+		};
+		let phase = match self.startup {
+			Startup::Reported(Readiness::Ready) => "exited unexpectedly",
+			Startup::Reported(Readiness::Unreported) => "exited without reporting readiness",
+			_ => "failed to start",
+		};
+		Err(cause.wrap_err(format!("inbound '{}' {phase}", self.tag)))
+	}
+
+	/// On a drain timeout, do not return while a listener still owns its port.
+	pub(crate) async fn abort_and_wait(&mut self) {
+		if !self.task.is_finished() {
+			self.task.abort();
+			let _ = (&mut self.task).await;
+		}
 	}
 }
 
 impl Drop for RunningInbound {
 	fn drop(&mut self) {
-		self.token.cancel();
+		if let Some(token) = &self.scope {
+			token.cancel();
+		}
 		self.task.abort();
 	}
 }
@@ -58,8 +173,22 @@ impl Drop for RunningInbound {
 /// heterogeneous collection of inbounds as `Box<dyn AbstractInbound<R>>`.
 #[async_trait]
 pub trait AbstractInbound<R: Router>: Send + Sync + 'static {
-	/// Should not return!
+	/// Identifier used in startup and unexpected-exit errors.
+	fn tag(&self) -> &str {
+		std::any::type_name::<Self>()
+	}
+
+	/// Serve until cancelled.
 	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()>;
+
+	/// Override to signal readiness after binding. Legacy implementations
+	/// still run and are supervised, but cannot certify application readiness.
+	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: InboundReady) -> eyre::Result<()> {
+		if let Some(tx) = ready.0 {
+			let _ = tx.send(Readiness::Unreported);
+		}
+		self.listen(cb).await
+	}
 }
 
 /// Callback handed to an [`AbstractInbound`] for every accepted connection.

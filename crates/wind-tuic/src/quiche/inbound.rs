@@ -143,7 +143,15 @@ impl TuicheInbound {
 
 #[async_trait]
 impl<R: Router> AbstractInbound<R> for TuicheInbound {
+	fn tag(&self) -> &str {
+		&self.inbound_tag
+	}
+
 	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
+		self.listen_with_ready(cb, Default::default()).await
+	}
+
+	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
 		info!("Starting wind-tuic (quiche) inbound on {}", self.listen_addr);
 
 		let tls = ServerTlsConfig::from_pem_paths(self.cert_path.clone(), self.private_key_path.clone());
@@ -164,6 +172,7 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 			let _ = tx.send_replace(Some(acceptor.local_addr()));
 		}
 
+		ready.signal();
 		let users = Arc::new(self.users.clone());
 		// Root of every per-connection token: cancelling `self.cancel` (e.g.
 		// from a ctrl-c handler via `TuicheInboundBuilder::cancel_token`)

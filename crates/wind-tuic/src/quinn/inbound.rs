@@ -385,7 +385,15 @@ impl TuicInbound {
 
 #[async_trait]
 impl<R: Router> AbstractInbound<R> for TuicInbound {
+	fn tag(&self) -> &str {
+		&self.opts.inbound_tag
+	}
+
 	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
+		self.listen_with_ready(cb, Default::default()).await
+	}
+
+	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
 		self.fragment_gc.validate()?;
 		let config = self.create_server_config()?;
 
@@ -409,6 +417,7 @@ impl<R: Router> AbstractInbound<R> for TuicInbound {
 			let _ = tx.send_replace(Some(local_addr));
 		}
 
+		ready.signal();
 		let users = Arc::new(self.opts.users.clone());
 
 		while let Some(incoming) = accept_incoming(&endpoint, &self.cancel).await? {

@@ -20,7 +20,7 @@ use bytesize::ByteSize;
 use tracing::{error, info, warn};
 
 use crate::{
-	AbstractInbound, AppContext, Dispatcher, Outbound, Router,
+	AbstractInbound, AppContext, Dispatcher, Outbound, Router, RunningInbound,
 	hooks::{
 		ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, TuicAuthenticator,
 		UserPassAuthenticator,
@@ -64,7 +64,7 @@ pub struct App<R: Router> {
 	sample_interval: Option<Duration>,
 	shutdown_timeout: Duration,
 	inbounds: Vec<(Option<String>, InboundFactory<R>)>,
-	running_inbounds: Vec<crate::RunningInbound>,
+	running_inbounds: Vec<RunningInbound>,
 }
 
 impl<R: Router> Default for App<R> {
@@ -101,7 +101,14 @@ impl<R: Router> App<R> {
 	}
 
 	pub async fn add_plugin(self, plugin: impl Plugin<R>) -> eyre::Result<Self> {
-		plugin.build(self).await
+		let ctx = self.ctx.clone();
+		let timeout = self.shutdown_timeout;
+		let result = plugin.build(self).await;
+		if result.is_err() {
+			// A failed build consumes the App, including any early listeners.
+			shutdown(&ctx, timeout).await;
+		}
+		result
 	}
 
 	pub fn add_outbound(mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> Self {
@@ -221,15 +228,51 @@ impl<R: Router> App<R> {
 
 	/// Keep an early-started transport dependency alive through application
 	/// shutdown.
-	pub fn own_running_inbound(mut self, inbound: crate::RunningInbound) -> Self {
+	pub fn own_running_inbound(mut self, inbound: RunningInbound) -> Self {
 		self.running_inbounds.push(inbound);
 		self
 	}
 
-	/// Build the dispatcher, spawn the flush task and every inbound, then
-	/// run until Ctrl-C (or the context token is cancelled), draining
-	/// in-flight connection handlers on the way out.
+	/// All listeners are required. A startup failure or unexpected exit
+	/// shuts down the group and returns the offending tag and cause.
 	pub async fn run(self) -> eyre::Result<()> {
+		self.run_with_ready(|| {}).await
+	}
+
+	/// Like [`Self::run`], invoking `on_ready` once all listeners have
+	/// explicitly reported readiness. Legacy listeners implementing only
+	/// [`AbstractInbound::listen`] run normally but suppress the notification.
+	pub async fn run_with_ready(mut self, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
+		let ctx = self.ctx.clone();
+		let _guard = ctx.token.clone().drop_guard();
+		let timeout = self.shutdown_timeout;
+		let mut running = std::mem::take(&mut self.running_inbounds);
+		let result = tokio::select! {
+			biased;
+			_ = ctx.token.cancelled() => {
+				info!("shutdown signalled, stopping");
+				Ok(())
+			}
+			_ = crate::shutdown_signal() => {
+				info!("shutdown signal received, stopping");
+				Ok(())
+			}
+			result = self.serve(&mut running, on_ready) => {
+				// Cancellation may race with a listener returning on another worker.
+				if ctx.token.is_cancelled() { Ok(()) } else { result }
+			}
+		};
+
+		// Keep the owners alive through the drain so listeners can finish
+		// their own connection shutdown before their handles are dropped.
+		shutdown(&ctx, timeout).await;
+		for listener in &mut running {
+			listener.abort_and_wait().await;
+		}
+		result
+	}
+
+	async fn serve(self, running: &mut Vec<RunningInbound>, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
 		let Self {
 			ctx,
 			outbounds,
@@ -242,9 +285,8 @@ impl<R: Router> App<R> {
 			stats_collector,
 			flush_interval,
 			sample_interval,
-			shutdown_timeout,
 			inbounds,
-			running_inbounds: _running_inbounds,
+			..
 		} = self;
 		let router = router.ok_or_else(|| eyre::eyre!("App::run: no router set"))?;
 
@@ -307,37 +349,30 @@ impl<R: Router> App<R> {
 			});
 		}
 
-		// Spawn each inbound, materializing it with the finalized hooks bundle.
+		// Start in registration order, supervising early dependencies too.
+		RunningInbound::wait_for_startup(running).await?;
 		for (outbound, factory) in inbounds {
 			let inbound = factory(hooks.clone(), ctx.clone());
 			let dispatcher = match outbound {
 				Some(name) => dispatcher.with_outbound(name)?,
 				None => dispatcher.clone(),
 			};
-			ctx.tasks.spawn(async move {
-				if let Err(e) = inbound.listen(&dispatcher).await {
-					error!("inbound listen error: {e:?}");
-				}
-			});
+			running.push(RunningInbound::spawn(&ctx, inbound, dispatcher, None));
+			RunningInbound::wait_for_startup(running).await?;
 		}
 
-		// Run until a shutdown signal (Ctrl-C / SIGTERM) or an
-		// externally-triggered cancellation.
-		tokio::select! {
-			_ = crate::shutdown_signal() => {
-				info!("shutdown signal received, stopping");
-			}
-			_ = ctx.token.cancelled() => {
-				info!("shutdown signalled, stopping");
-			}
+		if running.iter().all(RunningInbound::is_ready) && !ctx.token.is_cancelled() {
+			on_ready();
 		}
+		RunningInbound::wait_for_exit(running).await
+	}
+}
 
-		ctx.token.cancel();
-		ctx.tasks.close();
-		if tokio::time::timeout(shutdown_timeout, ctx.tasks.wait()).await.is_err() {
-			warn!("timed out waiting for tasks to drain; forcing runtime drop");
-		}
-		Ok(())
+async fn shutdown(ctx: &AppContext, timeout: Duration) {
+	ctx.token.cancel();
+	ctx.tasks.close();
+	if tokio::time::timeout(timeout, ctx.tasks.wait()).await.is_err() {
+		warn!("timed out waiting for tasks to drain; forcing runtime drop");
 	}
 }
 
@@ -506,14 +541,110 @@ mod tests {
 		}
 	}
 
-	/// Inbound that exits immediately (no-op accept loop).
-	struct CaptureInbound;
+	/// Hold the captured hooks until normal cancellation.
+	struct CaptureInbound(tokio_util::sync::CancellationToken);
 
 	#[async_trait]
 	impl AbstractInbound<StubRouter> for CaptureInbound {
 		async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+			self.0.cancelled().await;
 			Ok(())
 		}
+	}
+
+	struct ExitingInbound {
+		exit: tokio_util::sync::CancellationToken,
+		fail: bool,
+	}
+
+	#[async_trait]
+	impl AbstractInbound<StubRouter> for ExitingInbound {
+		fn tag(&self) -> &str {
+			"test-listener"
+		}
+
+		async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+			self.exit.cancelled().await;
+			if self.fail {
+				eyre::bail!("accept loop failed");
+			}
+			Ok(())
+		}
+
+		async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, ready: crate::InboundReady) -> eyre::Result<()> {
+			ready.signal();
+			self.listen(cb).await
+		}
+	}
+
+	#[tokio::test]
+	async fn unexpected_listener_exit_propagates_after_readiness() {
+		for fail in [false, true] {
+			let exit = tokio_util::sync::CancellationToken::new();
+			let trigger = exit.clone();
+			let app = App::new()
+				.set_router(StubRouter)
+				.add_inbound_with(move |_, _| ExitingInbound { exit, fail });
+			let ctx = app.context().clone();
+			let run = app.run_with_ready(|| trigger.cancel());
+			let error = tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap_err();
+			assert!(
+				error.to_string().contains("inbound 'test-listener' exited unexpectedly"),
+				"{error:#}"
+			);
+			if fail {
+				assert_eq!(error.root_cause().to_string(), "accept loop failed");
+			}
+			assert!(ctx.token.is_cancelled() && ctx.tasks.is_empty());
+		}
+	}
+
+	#[tokio::test]
+	async fn early_exit_interrupts_another_listener_starting() {
+		struct StartingInbound {
+			trigger: tokio_util::sync::CancellationToken,
+			ctx: Arc<AppContext>,
+		}
+
+		#[async_trait]
+		impl AbstractInbound<StubRouter> for StartingInbound {
+			async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+				self.trigger.cancel();
+				self.ctx.token.cancelled().await;
+				Ok(())
+			}
+
+			async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, _ready: crate::InboundReady) -> eyre::Result<()> {
+				self.listen(cb).await
+			}
+		}
+
+		let app = App::new().set_router(StubRouter);
+		let ctx = app.context().clone();
+		let scope = Arc::new(AppContext {
+			token: ctx.token.child_token(),
+			tasks: ctx.tasks.clone(),
+		});
+		let trigger = tokio_util::sync::CancellationToken::new();
+		let early = RunningInbound::start(
+			scope.clone(),
+			ExitingInbound {
+				exit: trigger.clone(),
+				fail: true,
+			},
+			Dispatcher::new(StubRouter).context(scope),
+		);
+		let app = app
+			.own_running_inbound(early)
+			.add_inbound_with(move |_, ctx| StartingInbound { trigger, ctx });
+		let run = app.run_with_ready(|| panic!("second listener was never ready"));
+		let error = tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap_err();
+		assert!(
+			error.to_string().contains("inbound 'test-listener' exited unexpectedly"),
+			"{error:#}"
+		);
+		assert_eq!(error.root_cause().to_string(), "accept loop failed");
+		assert!(ctx.token.is_cancelled() && ctx.tasks.is_empty());
 	}
 
 	#[tokio::test]
@@ -522,9 +653,9 @@ mod tests {
 		let observed = materialized.clone();
 		let app = App::new()
 			.set_router(StubRouter)
-			.add_inbound_with_outbound("missing", move |_, _| {
+			.add_inbound_with_outbound("missing", move |_, ctx| {
 				observed.store(true, Ordering::SeqCst);
-				CaptureInbound
+				CaptureInbound(ctx.token.clone())
 			});
 		let error = app
 			.run()
@@ -540,9 +671,9 @@ mod tests {
 	async fn run_and_capture_hooks(app: App<StubRouter>) -> InboundHooks {
 		let captured: Arc<Mutex<Option<InboundHooks>>> = Arc::new(Mutex::new(None));
 		let captured_for_factory = captured.clone();
-		let app = app.add_inbound_with(move |hooks, _ctx| {
+		let app = app.add_inbound_with(move |hooks, ctx| {
 			*captured_for_factory.lock().unwrap() = Some(hooks);
-			CaptureInbound
+			CaptureInbound(ctx.token.clone())
 		});
 
 		let ctx = app.context().clone();
@@ -650,7 +781,7 @@ mod tests {
 			.add_inbound_with(move |_hooks, ctx| {
 				ctx.tasks.spawn(std::future::pending::<()>());
 				started_task_in_factory.store(true, Ordering::SeqCst);
-				CaptureInbound
+				CaptureInbound(ctx.token.clone())
 			});
 
 		let ctx = app.context().clone();

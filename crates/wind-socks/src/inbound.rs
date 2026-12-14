@@ -5,6 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use eyre::WrapErr;
 use tokio::{
 	io::AsyncReadExt,
 	net::{TcpListener, TcpStream},
@@ -118,7 +119,15 @@ pub struct SocksInbound {
 
 #[async_trait]
 impl<R: Router> AbstractInbound<R> for SocksInbound {
+	fn tag(&self) -> &str {
+		&self.opts.inbound_tag
+	}
+
 	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
+		self.listen_with_ready(cb, Default::default()).await
+	}
+
+	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
 		if !(1..=65535).contains(&self.max_packet_size) {
 			return Err(eyre::eyre!("SOCKS max_packet_size must be between 1 and 65535"));
 		}
@@ -134,13 +143,18 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 		}
 		#[cfg(unix)]
 		socket.set_reuse_address(true)?;
-		socket.bind(&self.opts.listen_addr.into())?;
+		socket
+			.bind(&self.opts.listen_addr.into())
+			.wrap_err_with(|| format!("failed to bind {}", self.opts.listen_addr))?;
 		socket.listen(1024)?;
 		socket.set_nonblocking(true)?;
 		let listener = TcpListener::from_std(socket.into())?;
+		let local_addr = listener.local_addr()?;
 		if let Some(tx) = &self.opts.bound_addr {
-			let _ = tx.send_replace(Some(listener.local_addr()?));
+			let _ = tx.send_replace(Some(local_addr));
 		}
+		info!(target: "wind_boot", "inbound '{}' [{:?}] ({local_addr}) listening", self.opts.inbound_tag, self.mode);
+		ready.signal();
 		// Track per-connection tasks so shutdown can wait for them instead of
 		// leaving in-flight sessions to be killed by runtime teardown. Each
 		// task also gets a child token so cancellation aborts the session

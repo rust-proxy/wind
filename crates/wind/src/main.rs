@@ -87,7 +87,8 @@ async fn main() -> eyre::Result<()> {
 	let app = App::<plugin::WindRouter>::new()
 		.add_plugin(plugin::WindPlugin::new(resolved_config))
 		.await?;
-	app.run().await?;
+	app.run_with_ready(|| info!(target: "wind_main", "All inbounds ready"))
+		.await?;
 
 	info!(target: "wind_main", "Shutdown complete");
 	Ok(())

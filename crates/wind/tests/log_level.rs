@@ -7,24 +7,11 @@
 //! configured: the diagnostic `Wind starting` line must be filtered out at
 //! `error`, while the version output proves that the binary actually ran.
 
-use std::process::Command;
+mod common;
 
 /// Run the binary with `args` from an empty, per-test working directory.
 fn run_wind(args: &[&str]) -> std::process::Output {
-	let exe = env!("CARGO_BIN_EXE_wind");
-	// Cross wraps the test harness, but Command does not inherit Cargo's
-	// runner. Its images expose a whitespace-separated runner command (e.g.
-	// `/linux-runner aarch64`); use it for the child binary as well.
-	let mut command = match std::env::var("CROSS_TARGET_RUNNER") {
-		Ok(runner) => {
-			let mut parts = runner.split_whitespace();
-			let mut command = Command::new(parts.next().expect("CROSS_TARGET_RUNNER must not be empty"));
-			command.args(parts).arg(exe);
-			command
-		}
-		Err(std::env::VarError::NotPresent) => Command::new(exe),
-		Err(err) => panic!("invalid CROSS_TARGET_RUNNER: {err}"),
-	};
+	let mut command = common::wind_command();
 	let dir = std::env::temp_dir().join(format!("wind-log-level-{}-{}", std::process::id(), args.join("_")));
 	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).expect("the scratch working directory must be creatable");
