@@ -22,7 +22,12 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info};
 use uuid::Uuid;
-use wind_core::{AppContext, Outbound, RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream as CoreUdpStream};
+use wind_core::{
+	AppContext, Outbound, RoutedFlow,
+	tcp::AbstractTcpStream,
+	types::TargetAddr,
+	udp::{DatagramReceiver, UdpStream as CoreUdpStream},
+};
 pub use wind_quic::quiche::UdpSocketFactory;
 use wind_quic::{
 	ClientTlsConfig, QuicConnection as _,
@@ -428,7 +433,7 @@ impl Outbound for TuicheOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, client_stream: CoreUdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, client_stream: CoreUdpStream<R>) -> eyre::Result<()> {
 		association::run(
 			&self.ctx,
 			&self.token,
@@ -767,7 +772,7 @@ mod tests {
 			rule::NetworkType,
 			tcp::AbstractTcpStream,
 			types::TargetAddr,
-			udp::{UdpPacket, UdpStream as CoreUdpStream},
+			udp::{DatagramReceiver, UdpPacket, UdpStream as CoreUdpStream},
 		};
 		use wind_quic::QuicConnection as _;
 
@@ -795,7 +800,7 @@ mod tests {
 				echo_stream(stream).await
 			}
 
-			async fn handle_udp(&self, _ctx: RoutedFlow, mut udp: CoreUdpStream) -> eyre::Result<()> {
+			async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, mut udp: CoreUdpStream<R>) -> eyre::Result<()> {
 				// Echo each datagram back to the client by re-sending it on the
 				// association's outbound channel with the same attributed
 				// target.

@@ -1,6 +1,11 @@
 use std::convert::Infallible;
 
-use crate::{ConnectRequest, flow::RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
+use crate::{
+	ConnectRequest,
+	flow::RoutedFlow,
+	tcp::AbstractTcpStream,
+	udp::{DatagramReceiver, UdpStream},
+};
 
 /// Handles routed flows. Hosts with multiple protocols can implement this
 /// trait on an enum and share the same type across all registrations.
@@ -27,8 +32,14 @@ pub trait Outbound: Send + Sync + 'static {
 	) -> impl Future<Output = eyre::Result<()>> + Send;
 
 	/// Select a handler once using [`RoutedFlow::forward_target`]. Each packet
-	/// carries its own forwarding address.
-	fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> impl Future<Output = eyre::Result<()>> + Send;
+	/// carries its own forwarding address. The owned [`DatagramReceiver`]
+	/// retains a pending policy lookup across cancelled reads and may move
+	/// into a worker task.
+	fn handle_udp<R: DatagramReceiver>(
+		&self,
+		ctx: RoutedFlow,
+		stream: UdpStream<R>,
+	) -> impl Future<Output = eyre::Result<()>> + Send;
 }
 
 /// An application that never registers an outbound can use this empty type.
@@ -37,7 +48,7 @@ impl Outbound for Infallible {
 		match *self {}
 	}
 
-	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, _: UdpStream<R>) -> eyre::Result<()> {
 		match *self {}
 	}
 }

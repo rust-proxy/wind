@@ -20,7 +20,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use wind_core::{
 	AbstractInbound, Dispatcher, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
-	tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
+	tcp::AbstractTcpStream,
+	types::TargetAddr,
+	udp::{DatagramReceiver, UdpStream},
 };
 use wind_socks::{
 	StaticUserPass, UserPassAuthenticator,
@@ -50,7 +52,7 @@ impl Outbound for RelayOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, _udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _udp_stream: UdpStream<R>) -> eyre::Result<()> {
 		Ok(())
 	}
 }

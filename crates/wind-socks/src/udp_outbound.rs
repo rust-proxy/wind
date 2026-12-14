@@ -11,7 +11,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use wind_core::{
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream},
 };
 
 use crate::{action::SocksOutboundOpts, wire};
@@ -110,7 +110,7 @@ pub(crate) async fn run(
 	opts: &SocksOutboundOpts,
 	udp: &SocksUdpOptions,
 	token: &CancellationToken,
-	mut stream: UdpStream,
+	mut stream: UdpStream<impl DatagramReceiver>,
 ) -> eyre::Result<()> {
 	udp.validate()?;
 	authentication(opts)?;
@@ -181,7 +181,11 @@ fn accepts_reply(targets: &HashSet<TargetAddr>, source: &TargetAddr) -> bool {
 		})
 }
 
-async fn relay(association: &mut Association, stream: &mut UdpStream, buffer_hint: usize) -> eyre::Result<()> {
+async fn relay(
+	association: &mut Association,
+	stream: &mut UdpStream<impl DatagramReceiver>,
+	buffer_hint: usize,
+) -> eyre::Result<()> {
 	let mut incoming = vec![0; BUFFER_SIZE];
 	let mut packet = Vec::with_capacity(buffer_hint.clamp(2048, BUFFER_SIZE));
 	let mut targets = HashSet::new();

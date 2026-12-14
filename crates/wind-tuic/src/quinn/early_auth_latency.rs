@@ -4,7 +4,7 @@ use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
 	net::{TcpListener, TcpStream},
 };
-use wind_core::{Outbound, RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream};
+use wind_core::{Outbound, RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr, udp::{DatagramReceiver, UdpStream}};
 
 use super::*;
 
@@ -40,7 +40,7 @@ impl Outbound for Forwarder {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, _: UdpStream<R>) -> eyre::Result<()> {
 		unreachable!()
 	}
 }

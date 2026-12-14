@@ -18,7 +18,11 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use wind_base::tunnel::TunnelTcpInbound;
 use wind_core::{
 	AbstractInbound, Dispatcher, FlowContext, InboundStart, Outbound, Protocol as WindProtocol, RouteDecision, RouteRequest,
-	RoutedFlow, Router, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
+	RoutedFlow, Router,
+	rule::NetworkType,
+	tcp::AbstractTcpStream,
+	types::TargetAddr,
+	udp::{DatagramReceiver, UdpStream},
 };
 
 struct InspectRouter(mpsc::UnboundedSender<FlowContext>);
@@ -50,7 +54,7 @@ impl Outbound for LoopbackOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _stream: UdpStream<R>) -> eyre::Result<()> {
 		Err(eyre::eyre!("unexpected UDP dispatch"))
 	}
 }

@@ -1,10 +1,7 @@
 use std::{future::ready, sync::Arc};
 
 use bytes::Bytes;
-use futures_util::{
-	Stream, StreamExt,
-	stream::{self, BoxStream},
-};
+use futures_util::{Stream, StreamExt, stream};
 use tokio::sync::mpsc;
 
 use crate::{AppContext, types::TargetAddr};
@@ -18,7 +15,7 @@ pub struct UdpPacket {
 
 /// A UDP association. Outbounds receive datagrams on demand and send
 /// replies directly back to the inbound.
-pub struct UdpStream<R = DatagramReceiver> {
+pub struct UdpStream<R = DirectReceiver> {
 	pub tx: mpsc::Sender<UdpPacket>,
 	pub rx: R,
 }
@@ -30,53 +27,74 @@ pub type UdpChannels = UdpStream<mpsc::Receiver<UdpPacket>>;
 impl UdpStream {
 	/// Connect a caller directly to an outbound without dispatch or policy.
 	pub fn new(tx: mpsc::Sender<UdpPacket>, rx: mpsc::Receiver<UdpPacket>) -> Self {
-		Self { tx, rx: rx.into() }
+		Self {
+			tx,
+			rx: DirectReceiver(Some(rx)),
+		}
 	}
 }
 
-/// The outbound owns any pending datagram and its policy lookup, even if
-/// it hands this receiver to a worker. Dropping the receiver releases both.
-pub struct DatagramReceiver(Source);
-
-enum Source {
-	Direct(mpsc::Receiver<UdpPacket>),
-	Dispatched {
-		context: Arc<AppContext>,
-		packets: BoxStream<'static, UdpPacket>,
-	},
-	Closed,
-}
-
-impl From<mpsc::Receiver<UdpPacket>> for DatagramReceiver {
-	fn from(rx: mpsc::Receiver<UdpPacket>) -> Self {
-		Self(Source::Direct(rx))
-	}
-}
-
-impl DatagramReceiver {
-	pub(crate) fn dispatched(
-		context: Arc<AppContext>,
-		first: UdpPacket,
-		rest: impl Stream<Item = UdpPacket> + Send + 'static,
-	) -> Self {
-		let cancel = context.clone();
-		let packets = stream::once(ready(first))
-			.chain(rest)
-			.take_until(async move { cancel.cancelled().await })
-			.boxed();
-		Self(Source::Dispatched { context, packets })
-	}
-
+/// A movable, cancellation-safe input for one outbound association.
+pub trait DatagramReceiver: Send + 'static {
 	/// Receive the next permitted packet. Cancelling a pending `recv` in
 	/// `select!` leaves the current lookup in place for the next call.
-	/// Shutdown wakes a pending read. An idle receiver releases its input
-	/// on the next read, [`Self::close`] or drop.
-	pub async fn recv(&mut self) -> Option<UdpPacket> {
-		let packet = match &mut self.0 {
-			Source::Direct(rx) => rx.recv().await,
-			Source::Dispatched { packets, .. } => packets.next().await,
-			Source::Closed => return None,
-		};
+	/// Shutdown wakes a pending read. An idle dispatched receiver releases
+	/// its input on the next read, [`Self::close`] or drop.
+	fn recv(&mut self) -> impl Future<Output = Option<UdpPacket>> + Send;
+
+	/// Discard pending packets and release the input immediately.
+	fn close(&mut self);
+
+	/// Reports cancellation even before the next read. A dispatched
+	/// receiver observes end of input when it has drained the stream.
+	fn is_closed(&self) -> bool;
+}
+
+/// The input of a direct [`UdpStream::new`] association.
+pub struct DirectReceiver(Option<mpsc::Receiver<UdpPacket>>);
+
+impl DatagramReceiver for DirectReceiver {
+	async fn recv(&mut self) -> Option<UdpPacket> {
+		let packet = self.0.as_mut()?.recv().await;
+		if packet.is_none() {
+			self.close();
+		}
+		packet
+	}
+
+	fn close(&mut self) {
+		self.0 = None;
+	}
+
+	fn is_closed(&self) -> bool {
+		self.0.as_ref().is_none_or(mpsc::Receiver::is_closed)
+	}
+}
+
+struct Dispatched<S> {
+	session: Option<(Arc<AppContext>, S)>,
+}
+
+pub(crate) fn dispatched(
+	context: Arc<AppContext>,
+	first: UdpPacket,
+	rest: impl Stream<Item = UdpPacket> + Send + 'static,
+) -> impl DatagramReceiver {
+	let cancel = context.clone();
+	let packets = stream::once(ready(first))
+		.chain(rest)
+		.take_until(async move { cancel.cancelled().await });
+	// Pin the association once so a worker can take ownership even while
+	// a policy lookup borrows its packet.
+	Dispatched {
+		session: Some((context, Box::pin(packets))),
+	}
+}
+
+impl<S: Stream<Item = UdpPacket> + Send + Unpin + 'static> DatagramReceiver for Dispatched<S> {
+	async fn recv(&mut self) -> Option<UdpPacket> {
+		let (_, packets) = self.session.as_mut()?;
+		let packet = packets.next().await;
 		if packet.is_none() {
 			// take_until can finish with a policy future still pending.
 			self.close();
@@ -84,18 +102,45 @@ impl DatagramReceiver {
 		packet
 	}
 
-	/// Discard pending packets and release the input immediately.
-	pub fn close(&mut self) {
-		self.0 = Source::Closed;
+	fn close(&mut self) {
+		self.session = None;
 	}
 
-	/// Reports cancellation even before the next read. A dispatched
-	/// receiver observes end of input when it has drained the stream.
-	pub fn is_closed(&self) -> bool {
-		match &self.0 {
-			Source::Direct(rx) => rx.is_closed(),
-			Source::Dispatched { context, .. } => context.is_cancelled(),
-			Source::Closed => true,
+	fn is_closed(&self) -> bool {
+		self.session.as_ref().is_none_or(|(context, _)| context.is_cancelled())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn direct_input_drains_after_sender_drop_but_close_discards_queued_packets() {
+		for close in [false, true] {
+			let (input, rx) = mpsc::channel(1);
+			let (tx, _replies) = mpsc::channel(1);
+			let mut stream = UdpStream::new(tx, rx);
+			input
+				.try_send(UdpPacket {
+					source: None,
+					target: TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, 53),
+					payload: "queued".into(),
+				})
+				.unwrap();
+			assert!(!stream.rx.is_closed());
+			if close {
+				stream.rx.close();
+				assert!(input.is_closed());
+			} else {
+				drop(input);
+				assert!(stream.rx.is_closed());
+				assert_eq!(stream.rx.recv().await.unwrap().payload, "queued");
+			}
+			assert!(stream.rx.is_closed());
+			assert!(stream.rx.recv().await.is_none());
+			stream.rx.close();
+			assert!(stream.rx.recv().await.is_none());
 		}
 	}
 }

@@ -1,6 +1,7 @@
 //! Run with `cargo run --locked -p wind-core --example dispatch_baseline`.
 //! Compare the same target, compiler and profile. The future size is inline
-//! storage only. Heap allocations include the echo handler and boxed futures.
+//! storage only. Heap allocations include the echo handler and any pinned
+//! stream storage.
 
 use std::{
 	alloc::{GlobalAlloc, Layout, System},
@@ -21,7 +22,7 @@ use wind_core::{
 	rule::NetworkType,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
-	udp::{UdpChannels, UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpChannels, UdpPacket, UdpStream},
 };
 
 struct CountingAllocator;
@@ -67,7 +68,7 @@ impl Outbound for Echo {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, mut stream: UdpStream<R>) -> eyre::Result<()> {
 		while let Some(packet) = stream.rx.recv().await {
 			stream.tx.send(packet).await?;
 		}

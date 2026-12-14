@@ -1,5 +1,8 @@
 use tokio::{io::AsyncWriteExt, net::UdpSocket, sync::oneshot, time::timeout};
-use wind_core::{App, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, TrafficSink, UserTraffic, udp::UdpStream};
+use wind_core::{
+	App, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, TrafficSink, UserTraffic,
+	udp::{DatagramReceiver, UdpStream},
+};
 
 use super::*;
 
@@ -67,15 +70,52 @@ impl Router for Forward {
 
 // Hand the channels off and return success. The association must stay alive
 // for replies, but its shutdown must never depend on this worker exiting.
-struct Handoff(mpsc::UnboundedSender<UdpStream>);
+struct Handoff {
+	workers: mpsc::UnboundedSender<Worker>,
+	close_control: bool,
+}
+
+struct Worker {
+	tx: mpsc::Sender<UdpPacket>,
+	drained: oneshot::Receiver<()>,
+	check_closed: oneshot::Sender<()>,
+	done: tokio::task::JoinHandle<()>,
+}
 
 impl Outbound for Handoff {
 	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
 		unreachable!()
 	}
 
-	async fn handle_udp(&self, _: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
-		self.0.send(stream).unwrap();
+	async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
+		let UdpStream { tx, mut rx } = stream;
+		let replies = tx.clone();
+		let close_control = self.close_control;
+		let (drain, drained) = oneshot::channel();
+		let (check_closed, check) = oneshot::channel();
+		let done = tokio::spawn(async move {
+			let mut packet = rx.recv().await.unwrap();
+			assert_eq!(packet.target, TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 53));
+			assert_eq!(packet.payload, &b"first"[..]);
+			packet.payload = "response".into();
+			replies.send(packet).await.unwrap();
+			if close_control {
+				assert!(rx.recv().await.is_none());
+				drain.send(()).unwrap();
+			}
+			// Keep the receiver alive through final reporting, even after EOF.
+			check.await.unwrap();
+			assert!(rx.is_closed());
+			assert!(rx.recv().await.is_none());
+		});
+		self.workers
+			.send(Worker {
+				tx,
+				drained,
+				check_closed,
+				done,
+			})
+			.unwrap();
 		Ok(())
 	}
 }
@@ -99,7 +139,13 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 	stats.record_request(&UserId::from("initial"));
 	let app = App::new()
 		.set_router(Forward)
-		.add_outbound("relay", Arc::new(Handoff(streams)))
+		.add_outbound(
+			"relay",
+			Arc::new(Handoff {
+				workers: streams,
+				close_control,
+			}),
+		)
 		.set_stats_collector(stats.clone())
 		.set_traffic_sink(Arc::new(Sink(sink)))
 		.add_inbound_with(move |hooks, ctx| {
@@ -133,13 +179,8 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 	let mut datagram = wire::udp_header(&target)?;
 	datagram.extend_from_slice(b"first");
 	client.send_to(&datagram, (ip, port)).await?;
-	let mut worker = handoff.recv().await.unwrap();
-	let mut packet = worker.rx.recv().await.unwrap();
-	assert_eq!(packet.target, target);
-	assert_eq!(packet.payload, &b"first"[..]);
+	let worker = handoff.recv().await.unwrap();
 	assert_eq!(ctx.task_count(), 1, "only the SOCKS listener owns a tracked task");
-	packet.payload = "response".into();
-	worker.tx.send(packet).await?;
 	let mut reply = [0; 64];
 	let (len, _) = client.recv_from(&mut reply).await?;
 	assert_eq!(wire::parse_udp(&reply[..len])?.2, b"response");
@@ -147,15 +188,15 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 	if close_control {
 		control.shutdown().await?;
 		worker.tx.closed().await;
-		assert!(worker.rx.recv().await.is_none());
+		worker.drained.await?;
 		assert!(!ctx.is_cancelled());
 	}
 	ctx.cancel();
 	run.await??;
+	worker.check_closed.send(()).unwrap();
+	worker.done.await?;
 	assert!(ctx.task_count() == 0);
 	assert!(worker.tx.is_closed(), "download counter survived app shutdown");
-	assert!(worker.rx.is_closed());
-	assert!(worker.rx.recv().await.is_none());
 	let batch = reports.recv().await.unwrap();
 	assert_eq!(batch.len(), 1);
 	let row = &batch[0];

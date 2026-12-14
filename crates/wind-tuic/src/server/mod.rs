@@ -1346,7 +1346,8 @@ pub(super) mod tests {
 	use uuid::Uuid;
 	use wind_core::{
 		ConnectionHooks, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, SessionDispatch, UserId,
-		tcp::AbstractTcpStream, udp::UdpStream as CoreUdpStream,
+		tcp::AbstractTcpStream,
+		udp::{DatagramReceiver, UdpStream as CoreUdpStream},
 	};
 	use wind_quic::{QuicRecvStream, QuicSendStream};
 
@@ -1700,7 +1701,7 @@ pub(super) mod tests {
 			unreachable!()
 		}
 
-		async fn handle_udp(&self, _: RoutedFlow, _stream: CoreUdpStream) -> eyre::Result<()> {
+		async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, _stream: CoreUdpStream<R>) -> eyre::Result<()> {
 			let _guard = NotifyOnDrop {
 				dropped: self.dropped.clone(),
 				was_dropped: self.was_dropped.clone(),
@@ -2096,7 +2097,7 @@ pub(super) mod tests {
 			unreachable!()
 		}
 
-		async fn handle_udp(&self, _: RoutedFlow, mut stream: CoreUdpStream) -> eyre::Result<()> {
+		async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, mut stream: CoreUdpStream<R>) -> eyre::Result<()> {
 			while let Some(packet) = stream.rx.recv().await {
 				if self.tx.send(packet).is_err() {
 					break;

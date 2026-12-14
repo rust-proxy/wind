@@ -12,7 +12,7 @@ use wind_core::{
 	rule::NetworkType,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
-	udp::{UdpChannels, UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpChannels, UdpPacket, UdpStream},
 };
 
 const PROTOCOL: Protocol = Protocol::Custom("probe-v1");
@@ -144,7 +144,7 @@ impl Outbound for Echo {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, flow: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, flow: RoutedFlow, mut stream: UdpStream<R>) -> eyre::Result<()> {
 		assert_eq!(flow.routing_context().protocol, PROTOCOL);
 		let packet = stream.rx.recv().await.unwrap();
 		assert_eq!(flow.forward_target(), &packet.target);

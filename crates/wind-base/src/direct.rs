@@ -15,7 +15,7 @@ use wind_core::{
 	resolve::Resolver,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream},
 	utils::StackPrefer,
 };
 
@@ -115,7 +115,7 @@ impl Outbound for DirectOutbound {
 		.await
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, udp_stream: UdpStream<R>) -> eyre::Result<()> {
 		let span = tracing::debug_span!("direct_udp");
 		relay_udp_direct(self.opts.clone(), self.resolver.clone(), udp_stream)
 			.instrument(span)
@@ -339,7 +339,11 @@ fn apply_tcp_keepalive(s: &tokio::net::TcpStream, ka: &TcpKeepalive) -> std::io:
 	Ok(())
 }
 
-async fn relay_udp_direct(opts: DirectOutboundOpts, resolver: Arc<dyn Resolver>, udp_stream: UdpStream) -> eyre::Result<()> {
+async fn relay_udp_direct(
+	opts: DirectOutboundOpts,
+	resolver: Arc<dyn Resolver>,
+	udp_stream: UdpStream<impl DatagramReceiver>,
+) -> eyre::Result<()> {
 	let UdpStream { tx, mut rx } = udp_stream;
 
 	let relay_socket = Arc::new(bind_relay_socket(opts.routing_mark)?);

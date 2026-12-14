@@ -15,8 +15,12 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use wind_core::{
-	ConnectMode, ConnectRequest, FlowContext, Outbound, RoutedFlow, hooks::Protocol, rule::NetworkType, tcp::AbstractTcpStream,
-	types::TargetAddr, udp::UdpStream,
+	ConnectMode, ConnectRequest, FlowContext, Outbound, RoutedFlow,
+	hooks::Protocol,
+	rule::NetworkType,
+	tcp::AbstractTcpStream,
+	types::TargetAddr,
+	udp::{DatagramReceiver, UdpStream},
 };
 
 mod ring;
@@ -320,7 +324,7 @@ impl<O: Outbound> Outbound for Node<O> {
 			.await
 	}
 
-	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, ctx: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
 		let span = tracing::debug_span!("lb_udp", target = %ctx.forward_target());
 		async move { self.select_leaf(ctx.forward_target()).await.handle_udp(ctx, stream).await }
 			.instrument(span)
@@ -481,7 +485,7 @@ mod tests {
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _stream: UdpStream<R>) -> eyre::Result<()> {
 			Ok(())
 		}
 	}
@@ -563,7 +567,7 @@ mod tests {
 				std::future::pending().await
 			}
 
-			async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
+			async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, _: UdpStream<R>) -> eyre::Result<()> {
 				unreachable!("health checks use TCP")
 			}
 		}

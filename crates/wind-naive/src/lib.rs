@@ -14,10 +14,7 @@ use libcronet::{
 	AsyncNaiveConn,
 	naive_client::{NaiveClient, NaiveClientConfig, QuicCongestionControl as CronetCongestionControl},
 };
-use tokio::{
-	io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-	sync::mpsc,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::info;
 use wind_core::{
 	Outbound, RoutedFlow,
@@ -242,7 +239,7 @@ impl Outbound for NaiveOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, udp_stream: UdpStream<R>) -> eyre::Result<()> {
 		self.handle_udp_with_deadline(udp_stream, None).await
 	}
 }
@@ -264,15 +261,13 @@ impl NaiveOutbound {
 	/// The optional deadline applies only to establishing CONNECT.
 	pub async fn handle_udp_with_deadline(
 		&self,
-		udp_stream: UdpStream,
+		mut udp_stream: UdpStream<impl DatagramReceiver>,
 		deadline: Option<tokio::time::Instant>,
 	) -> eyre::Result<()> {
-		let UdpStream { tx, mut rx } = udp_stream;
-
 		// Defer opening the tunnel until the first datagram so idle UDP
 		// associations cost nothing, and so the UoT request header can name a
 		// concrete destination.
-		let Some(first) = rx.recv().await else {
+		let Some(first) = udp_stream.rx.recv().await else {
 			return Ok(());
 		};
 
@@ -289,7 +284,7 @@ impl NaiveOutbound {
 
 		info!(target: "naive_udp", "UoT v{} tunnel established", uot::VERSION);
 
-		relay_uot(tunnel, first, rx, tx).await?;
+		relay_uot(tunnel, first, udp_stream).await?;
 		Ok(())
 	}
 }
@@ -338,11 +333,11 @@ async fn relay_tcp(
 async fn relay_uot(
 	tunnel: impl AsyncRead + AsyncWrite + Unpin,
 	first: UdpPacket,
-	mut rx: DatagramReceiver,
-	tx: mpsc::Sender<UdpPacket>,
+	stream: UdpStream<impl DatagramReceiver>,
 ) -> io::Result<()> {
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
+	let UdpStream { tx, mut rx } = stream;
 	let (reader, mut writer) = tokio::io::split(tunnel);
 	let mut reader = BufReader::new(reader);
 	let mut frame = uot::encode_request(&first.target)?;
@@ -494,6 +489,8 @@ mod library_tests;
 
 #[cfg(test)]
 mod tests {
+	use tokio::sync::mpsc;
+
 	use super::*;
 
 	#[test]
@@ -657,7 +654,7 @@ mod tests {
 			peer.shutdown().await.unwrap();
 		};
 		let (relay, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-			tokio::join!(relay_uot(tunnel, packet(b"first"), rx.into(), tx), exchange)
+			tokio::join!(relay_uot(tunnel, packet(b"first"), UdpStream::new(tx, rx)), exchange)
 		})
 		.await
 		.unwrap();

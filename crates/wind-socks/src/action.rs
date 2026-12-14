@@ -6,7 +6,7 @@ use wind_core::{
 	ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
-	udp::UdpStream,
+	udp::{DatagramReceiver, UdpStream},
 };
 
 /// Options for a SOCKS5 outbound action handler.
@@ -90,7 +90,7 @@ impl Outbound for SocksOutbound {
 		.await
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
 		if !self.opts.allow_udp.unwrap_or(false) {
 			return Err(eyre::eyre!("SOCKS5 UDP is disabled (allow_udp is false or unset)"));
 		}

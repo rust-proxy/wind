@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use wind_core::{
 	AppContext,
-	udp::{UdpPacket, UdpStream as LocalStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream as LocalStream},
 };
 use wind_quic::QuicConnection;
 
@@ -53,7 +53,7 @@ pub(crate) async fn run<C: QuicConnection>(
 	counter: &AtomicU16,
 	connection: C,
 	options: AssociationOptions,
-	local: LocalStream,
+	local: LocalStream<impl DatagramReceiver>,
 ) -> eyre::Result<()> {
 	let cancel = token.child_token();
 	let _cancel_on_drop = cancel.clone().drop_guard();
@@ -127,7 +127,12 @@ impl<C: QuicConnection> RegisteredAssociation<C> {
 		)
 	}
 
-	async fn relay(&self, mut local: LocalStream, mut incoming: mpsc::Receiver<UdpPacket>, interval: Duration) {
+	async fn relay(
+		&self,
+		mut local: LocalStream<impl DatagramReceiver>,
+		mut incoming: mpsc::Receiver<UdpPacket>,
+		interval: Duration,
+	) {
 		let id = self.id;
 		let mut gc = tokio::time::interval(interval);
 		gc.tick().await;

@@ -10,7 +10,12 @@ use tokio::{
 	sync::Mutex,
 	time::timeout,
 };
-use wind_core::{AppContext, Outbound, RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream};
+use wind_core::{
+	AppContext, Outbound, RoutedFlow,
+	tcp::AbstractTcpStream,
+	types::TargetAddr,
+	udp::{DatagramReceiver, UdpStream},
+};
 use wind_quic::{
 	ClientTlsConfig, QuicConnection, TransportConfig,
 	h3_adapter::client_connection,
@@ -98,7 +103,7 @@ impl Hysteria2Session {
 
 	/// Cap each outgoing datagram at the smaller of this limit and the current
 	/// path limit.
-	pub async fn relay_udp(&self, stream: UdpStream, datagram_limit: usize) -> eyre::Result<()> {
+	pub async fn relay_udp(&self, stream: UdpStream<impl DatagramReceiver>, datagram_limit: usize) -> eyre::Result<()> {
 		let routes = self
 			.udp
 			.as_ref()
@@ -278,7 +283,7 @@ impl Outbound for Hysteria2Outbound {
 		tokio::select! { _ = self.ctx.cancelled() => Ok(()), result = relay => result }
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
 		let relay = async {
 			let session = self.session().await?;
 			session.relay_udp(stream, 1200).await

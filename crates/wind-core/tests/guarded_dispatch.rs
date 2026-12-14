@@ -25,7 +25,7 @@ use wind_core::{
 	sniff::TlsSnifferConfig,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
-	udp::{UdpChannels, UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpChannels, UdpPacket, UdpStream},
 	utils::StackPrefer,
 };
 
@@ -173,7 +173,7 @@ impl Outbound for ResolvingOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, ctx: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, ctx: RoutedFlow, mut stream: UdpStream<R>) -> eyre::Result<()> {
 		Self::check_metadata(ctx.routing_context(), NetworkType::Udp);
 		self.seen.lock().unwrap().context = Some(ctx);
 		while let Some(packet) = stream.rx.recv().await {
@@ -599,7 +599,7 @@ impl Outbound for CloseAfterLookupStarted {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, mut stream: UdpStream<R>) -> eyre::Result<()> {
 		assert!(stream.rx.recv().await.is_some());
 		// Pull the second packet far enough to start its lookup, then drop
 		// the association while that lookup is still pending.

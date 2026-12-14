@@ -27,7 +27,8 @@ use uuid::Uuid;
 use wind_acl::AclEngine;
 use wind_core::{
 	App, ConnInfo, ConnectionHooks, ConnectionPermit, Outbound, RoutedFlow, TrafficSink, UserId, UserTraffic,
-	tcp::AbstractTcpStream, udp::UdpStream,
+	tcp::AbstractTcpStream,
+	udp::{DatagramReceiver, UdpStream},
 };
 use wind_tuic::{
 	TuicAuthenticator,
@@ -104,7 +105,7 @@ impl Outbound for NoopOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _stream: UdpStream<R>) -> eyre::Result<()> {
 		Ok(())
 	}
 }

@@ -8,7 +8,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::sync::mpsc;
 use wind_core::{
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream},
 };
 use wind_quic::{QuicConnection, quinn::QuinnConnection};
 
@@ -165,7 +165,7 @@ fn send(conn: &QuinnConnection, session: u32, packet: u16, request: UdpPacket, d
 pub(crate) async fn relay(
 	conn: &QuinnConnection,
 	sessions: &Sessions,
-	mut stream: UdpStream,
+	mut stream: UdpStream<impl DatagramReceiver>,
 	datagram_limit: usize,
 ) -> eyre::Result<()> {
 	let (session, mut incoming) = sessions.register()?;

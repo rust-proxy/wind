@@ -21,7 +21,7 @@ use wind_core::{
 	Outbound, RoutedFlow,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream},
 };
 
 /// A simple [`Outbound`] that relays TCP connections directly to their
@@ -38,7 +38,7 @@ impl Outbound for DirectCallback {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
 		let UdpStream { tx, mut rx } = stream;
 		let relay_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
 

@@ -3,7 +3,11 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use tokio::sync::Mutex;
-use wind_core::{Outbound, RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
+use wind_core::{
+	Outbound, RoutedFlow,
+	tcp::AbstractTcpStream,
+	udp::{DatagramReceiver, UdpStream},
+};
 
 /// Boxed future that produces the initialised [`Outbound`] handler.
 type OutboundFactory<O> = Pin<Box<dyn Future<Output = eyre::Result<Arc<O>>> + Send>>;
@@ -82,7 +86,7 @@ impl<O: Outbound> Outbound for LazyOutbound<O> {
 		handler.handle_tcp(ctx, stream).await
 	}
 
-	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, ctx: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
 		let handler = self.get_or_init().await?;
 		handler.handle_udp(ctx, stream).await
 	}
@@ -114,7 +118,7 @@ mod tests {
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _stream: UdpStream<R>) -> eyre::Result<()> {
 			Ok(())
 		}
 	}

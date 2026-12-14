@@ -14,8 +14,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use uuid::Uuid;
 use wind_core::{
-	AppContext, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector, tcp::AbstractTcpStream,
+	AppContext, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector,
+	tcp::AbstractTcpStream,
 	types::TargetAddr,
+	udp::{DatagramReceiver, UdpStream},
 };
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
 
@@ -832,7 +834,7 @@ impl Outbound for TuicOutbound {
 		}
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, client_stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, client_stream: UdpStream<R>) -> eyre::Result<()> {
 		let ready = self.demand.current(&self.connection);
 		tokio::pin!(ready);
 		let (conn, provisional) = if self.resumption.early_auth {

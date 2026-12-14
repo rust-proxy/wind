@@ -5,8 +5,12 @@ use support::LoggingRouter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use wind_acl::AclEngine;
 use wind_core::{
-	Dispatcher, FlowContext, Outbound, Protocol, RoutedFlow, SessionDispatch, rule::NetworkType, sniff::TlsSnifferConfig,
-	tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
+	Dispatcher, FlowContext, Outbound, Protocol, RoutedFlow, SessionDispatch,
+	rule::NetworkType,
+	sniff::TlsSnifferConfig,
+	tcp::AbstractTcpStream,
+	types::TargetAddr,
+	udp::{DatagramReceiver, UdpStream},
 };
 
 mod support;
@@ -46,7 +50,7 @@ impl Outbound for CheckOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, _: UdpStream<R>) -> eyre::Result<()> {
 		unreachable!()
 	}
 }

@@ -97,7 +97,7 @@ impl Outbound for Probe {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, _: UdpStream<R>) -> eyre::Result<()> {
 		unreachable!("health checks use TCP")
 	}
 }

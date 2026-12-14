@@ -12,7 +12,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use wind_core::{
 	AbstractInbound, Dispatcher, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
-	tcp::AbstractTcpStream, udp::UdpStream,
+	tcp::AbstractTcpStream,
+	udp::{DatagramReceiver, UdpStream},
 };
 use wind_socks::inbound::{SocksInbound, SocksInboundOpt};
 
@@ -36,7 +37,7 @@ impl Outbound for ParkOutbound {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, _udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _udp_stream: UdpStream<R>) -> eyre::Result<()> {
 		std::future::pending::<()>().await;
 		Ok(())
 	}

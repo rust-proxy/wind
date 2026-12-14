@@ -15,7 +15,9 @@ use wind_base::{
 };
 use wind_core::{
 	AbstractInbound, AppContext, ConnectRequest, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest,
-	RoutedFlow, Router, SessionDispatch, Startup, tcp::AbstractTcpStream, udp::UdpStream,
+	RoutedFlow, Router, SessionDispatch, Startup,
+	tcp::AbstractTcpStream,
+	udp::{DatagramReceiver, UdpStream},
 };
 use wind_hysteria2::Hysteria2Outbound;
 use wind_naive::NaiveOutbound;
@@ -74,7 +76,7 @@ impl Outbound for WindOutbound {
 		}
 	}
 
-	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, ctx: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
 		match self {
 			Self::Socks(out) => out.handle_udp(ctx, stream).await,
 			Self::Tuic(out) => out.handle_udp(ctx, stream).await,

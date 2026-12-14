@@ -470,7 +470,10 @@ mod tests {
 	use std::time::Duration;
 
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	use wind_core::{RoutedFlow, udp::UdpStream};
+	use wind_core::{
+		RoutedFlow,
+		udp::{DatagramReceiver, UdpStream},
+	};
 
 	use super::*;
 
@@ -532,7 +535,7 @@ mod tests {
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: RoutedFlow, udp_stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, udp_stream: UdpStream<R>) -> eyre::Result<()> {
 			match self {
 				TestHandler::Reject => return Err(eyre::eyre!("rejected")),
 				TestHandler::UdpEcho => {

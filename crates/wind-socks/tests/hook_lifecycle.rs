@@ -20,7 +20,7 @@ use wind_core::{
 	Router, UserId,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks},
 	tcp::AbstractTcpStream,
-	udp::UdpStream,
+	udp::{DatagramReceiver, UdpStream},
 };
 use wind_socks::{
 	UserPassAuthenticator,
@@ -147,7 +147,7 @@ impl Outbound for HttpOrigin {
 		Ok(())
 	}
 
-	async fn handle_udp(&self, _ctx: RoutedFlow, _udp_stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _udp_stream: UdpStream<R>) -> eyre::Result<()> {
 		unreachable!()
 	}
 }

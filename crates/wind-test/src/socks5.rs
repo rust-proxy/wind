@@ -12,7 +12,7 @@ use tokio::{
 #[cfg(test)]
 use wind_core::{
 	RoutedFlow,
-	udp::{UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream},
 };
 
 #[ctor::ctor(unsafe)]
@@ -442,7 +442,7 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 			Ok(())
 		}
 
-		async fn handle_udp(&self, ctx: RoutedFlow, stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
+		async fn handle_udp<R: DatagramReceiver>(&self, ctx: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
 			handle_udp_direct(ctx, stream).await?;
 			Ok(())
 		}
@@ -506,7 +506,7 @@ struct ReplySocket {
 /// Module level rather than nested in `run_test_proxy` so the regression test
 /// can drive it without starting a whole proxy.
 #[cfg(test)]
-async fn handle_udp_direct(_ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+async fn handle_udp_direct(_ctx: RoutedFlow, stream: UdpStream<impl DatagramReceiver>) -> eyre::Result<()> {
 	use std::{collections::HashMap, sync::Arc};
 
 	use tokio::sync::Mutex;

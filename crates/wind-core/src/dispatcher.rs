@@ -21,7 +21,10 @@ use std::{
 	sync::Arc,
 };
 
-use futures_util::stream::{self, Stream};
+use futures_util::{
+	future::Either,
+	stream::{self, Stream},
+};
 use tokio::sync::mpsc;
 use tracing::Instrument;
 use wind_sniff::{Destination, Replay};
@@ -32,7 +35,7 @@ use crate::{
 	outbound::Outbound,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
-	udp::{DatagramReceiver, UdpChannels, UdpPacket, UdpStream},
+	udp::{self, UdpChannels, UdpPacket, UdpStream},
 };
 
 /// Select an outbound for TCP or the first UDP packet. Later UDP packets
@@ -380,12 +383,13 @@ impl<R: Router, O: Outbound> Dispatcher<R, O> {
 			..first
 		};
 
-		let rx = if self.fixed_outbound.is_some() {
-			DatagramReceiver::dispatched(self.context.clone(), first, stream::poll_fn(move |cx| rx.poll_recv(cx)))
+		// Both paths instantiate the outbound with the same receiver type.
+		let rest = if self.fixed_outbound.is_some() {
+			Either::Left(stream::poll_fn(move |cx| rx.poll_recv(cx)))
 		} else {
-			let packets = authorized_packets(self.router.clone(), inbound, rx);
-			DatagramReceiver::dispatched(self.context.clone(), first, packets)
+			Either::Right(authorized_packets(self.router.clone(), inbound, rx))
 		};
+		let rx = udp::dispatched(self.context.clone(), first, rest);
 		handler.handle_udp(session, UdpStream { tx, rx }).await
 	}
 }
@@ -427,10 +431,14 @@ mod tests {
 		time::Duration,
 	};
 
-	use tokio::{sync::Notify, time::timeout};
+	use tokio::{
+		sync::{Notify, oneshot},
+		task::JoinHandle,
+		time::timeout,
+	};
 
 	use super::*;
-	use crate::{hooks::Protocol, rule::NetworkType, types::TargetAddr};
+	use crate::{hooks::Protocol, rule::NetworkType, types::TargetAddr, udp::DatagramReceiver};
 
 	/// A [`Router`] stub that always returns a fixed action.
 	struct StubRouter {
@@ -493,7 +501,7 @@ mod tests {
 			Ok(())
 		}
 
-		async fn handle_udp(&self, _ctx: RoutedFlow, _stream: UdpStream) -> eyre::Result<()> {
+		async fn handle_udp<R: DatagramReceiver>(&self, _ctx: RoutedFlow, _stream: UdpStream<R>) -> eyre::Result<()> {
 			self.udp_called.store(true, Ordering::Relaxed);
 			Ok(())
 		}
@@ -647,15 +655,48 @@ mod tests {
 	}
 
 	/// Keep the outbound channels alive independently of the dispatch future.
-	struct Handoff(tokio::sync::mpsc::UnboundedSender<UdpStream>);
+	struct Handoff(mpsc::UnboundedSender<(oneshot::Sender<Worker>, JoinHandle<()>)>);
+
+	struct Worker {
+		ctx: crate::AppHandle,
+		input: mpsc::Sender<UdpPacket>,
+		check: Check,
+	}
+
+	enum Check {
+		Backpressure(End),
+		Lookup {
+			shutdown: bool,
+			lookups: Arc<AtomicUsize>,
+			release: Arc<Notify>,
+		},
+	}
+
+	enum End {
+		HandlerClosed,
+		CancelIdle,
+		CancelFull,
+	}
 
 	impl Outbound for Handoff {
 		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
 			unreachable!()
 		}
 
-		async fn handle_udp(&self, _: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
-			self.0.send(stream).unwrap();
+		async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, stream: UdpStream<R>) -> eyre::Result<()> {
+			let (start, ready) = oneshot::channel::<Worker>();
+			let task = tokio::spawn(async move {
+				let Worker { ctx, input, check } = ready.await.unwrap();
+				match check {
+					Check::Backpressure(end) => check_backpressure(ctx, input, stream.rx, end).await,
+					Check::Lookup {
+						shutdown,
+						lookups,
+						release,
+					} => check_lookup(ctx, input, stream.rx, shutdown, lookups, release).await,
+				}
+			});
+			self.0.send((start, task)).unwrap();
 			Ok(())
 		}
 	}
@@ -668,7 +709,8 @@ mod tests {
 		}
 	}
 
-	async fn handoff(ctx: &crate::AppHandle, router: impl Router, fixed: bool) -> (mpsc::Sender<UdpPacket>, DatagramReceiver) {
+	async fn handoff(router: impl Router, fixed: bool, check: Check) {
+		let ctx = crate::AppHandle::new();
 		let mut dispatcher = Dispatcher::new(router, ctx.context());
 		let (handoff, mut worker) = mpsc::unbounded_channel();
 		dispatcher.add_handler("relay", Arc::new(Handoff(handoff))).unwrap();
@@ -679,50 +721,60 @@ mod tests {
 		let (input, rx) = mpsc::channel(1);
 		input.try_send(packet("first")).unwrap();
 		dispatcher.handle_udpstream(fc_udp(), UdpChannels { tx, rx }).await.unwrap();
-		(input, worker.try_recv().unwrap().rx)
+		drop(dispatcher);
+		let (start, task) = worker.try_recv().unwrap();
+		// Begin reading only once the dispatcher and handler are gone.
+		assert!(start.send(Worker { ctx, input, check }).is_ok());
+		task.await.unwrap();
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn handed_off_udp_preserves_backpressure_and_stops_without_a_worker() {
-		enum End {
-			HandlerClosed,
-			CancelIdle,
-			CancelFull,
-		}
 		for fixed in [false, true] {
 			for end in [End::HandlerClosed, End::CancelIdle, End::CancelFull] {
-				let ctx = crate::AppHandle::new();
-				let router = StubRouter::new(RouteAction::Default);
-				let (input, mut rx) = handoff(&ctx, router, fixed).await;
-				input.try_send(packet("second")).unwrap();
-				assert_eq!(ctx.task_count(), 0);
-				let first = rx.recv().await.unwrap();
-				assert_eq!(first.target, packet("first").target);
-				assert_eq!(first.source, packet("first").source);
-				assert_eq!(first.payload, "first");
-				// The original one-slot channel stays full until the next read.
-				assert!(timeout(Duration::from_secs(1), input.reserve()).await.is_err());
-				match end {
-					End::HandlerClosed => rx.close(),
-					End::CancelIdle => {
-						assert_eq!(rx.recv().await.unwrap().payload, "second");
-						let mut read = std::pin::pin!(rx.recv());
-						tokio::select! {
-							biased;
-							_ = &mut read => panic!("idle stream ended before shutdown"),
-							_ = std::future::ready(()) => ctx.cancel(),
-						}
-						assert!(timeout(Duration::from_secs(1), read).await.unwrap().is_none());
-					}
-					End::CancelFull => ctx.cancel(),
-				}
-				timeout(Duration::from_secs(1), ctx.wait()).await.unwrap();
-				assert!(rx.is_closed());
-				assert!(rx.recv().await.is_none());
-				assert!(input.is_closed());
-				assert_eq!(ctx.task_count(), 0);
+				let router = StubRouter::new(if fixed {
+					RouteAction::Reject("must bypass".into())
+				} else {
+					RouteAction::Default
+				});
+				handoff(router, fixed, Check::Backpressure(end)).await;
 			}
 		}
+	}
+
+	async fn check_backpressure(
+		ctx: crate::AppHandle,
+		input: mpsc::Sender<UdpPacket>,
+		mut rx: impl DatagramReceiver,
+		end: End,
+	) {
+		input.try_send(packet("second")).unwrap();
+		assert_eq!(ctx.task_count(), 0);
+		let first = rx.recv().await.unwrap();
+		assert_eq!(first.target, packet("first").target);
+		assert_eq!(first.source, packet("first").source);
+		assert_eq!(first.payload, "first");
+		// The original one-slot channel stays full until the next read.
+		assert!(timeout(Duration::from_secs(1), input.reserve()).await.is_err());
+		match end {
+			End::HandlerClosed => rx.close(),
+			End::CancelIdle => {
+				assert_eq!(rx.recv().await.unwrap().payload, "second");
+				let mut read = std::pin::pin!(rx.recv());
+				tokio::select! {
+					biased;
+					_ = &mut read => panic!("idle stream ended before shutdown"),
+					_ = std::future::ready(()) => ctx.cancel(),
+				}
+				assert!(timeout(Duration::from_secs(1), read).await.unwrap().is_none());
+			}
+			End::CancelFull => ctx.cancel(),
+		}
+		timeout(Duration::from_secs(1), ctx.wait()).await.unwrap();
+		assert!(rx.is_closed());
+		assert!(rx.recv().await.is_none());
+		assert!(input.is_closed());
+		assert_eq!(ctx.task_count(), 0);
 	}
 
 	struct Gate {
@@ -775,7 +827,6 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn cancelled_udp_read_retains_the_same_lookup_until_resumed_or_shutdown() {
 		for shutdown in [false, true] {
-			let ctx = crate::AppHandle::new();
 			let lookups = Arc::new(AtomicUsize::new(0));
 			let release = Arc::new(Notify::new());
 			let router = Gate {
@@ -783,42 +834,66 @@ mod tests {
 				lookups: lookups.clone(),
 				release: release.clone(),
 			};
-			let (input, mut rx) = handoff(&ctx, router, false).await;
-			input.try_send(packet("second")).unwrap();
-			assert_eq!(rx.recv().await.unwrap().payload, "first");
-			assert_eq!(lookups.load(Ordering::Relaxed), 0);
-			for _ in 0..2 {
-				// Simulate a reply or timer winning while the upload is
-				// checked.
+			handoff(
+				router,
+				false,
+				Check::Lookup {
+					shutdown,
+					lookups,
+					release,
+				},
+			)
+			.await;
+		}
+	}
+
+	async fn check_lookup(
+		ctx: crate::AppHandle,
+		input: mpsc::Sender<UdpPacket>,
+		mut rx: impl DatagramReceiver,
+		shutdown: bool,
+		lookups: Arc<AtomicUsize>,
+		release: Arc<Notify>,
+	) {
+		input.try_send(packet("second")).unwrap();
+		assert_eq!(rx.recv().await.unwrap().payload, "first");
+		assert_eq!(lookups.load(Ordering::Relaxed), 0);
+		// Move the receiver between tasks while the same policy check is
+		// pending.
+		for _ in 0..2 {
+			rx = tokio::spawn(async move {
 				tokio::select! {
 					biased;
 					_ = rx.recv() => panic!("pending packet escaped policy"),
 					_ = std::future::ready(()) => {}
 				}
-			}
-			input.try_send(packet("third")).unwrap();
+				rx
+			})
+			.await
+			.unwrap();
+		}
+		input.try_send(packet("third")).unwrap();
+		assert_eq!(lookups.load(Ordering::Relaxed), 1);
+		if shutdown {
+			ctx.cancel();
+			assert!(rx.is_closed());
+			assert!(rx.recv().await.is_none());
+			assert!(input.is_closed());
+			assert_eq!(Arc::strong_count(&release), 1, "lookup still owns the router");
+		} else {
+			release.notify_one();
+			let second = timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+			assert_eq!(second.payload, "second");
+			assert_eq!(second.source, packet("second").source);
+			assert_eq!(second.target, TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, 5353));
 			assert_eq!(lookups.load(Ordering::Relaxed), 1);
-			if shutdown {
-				ctx.cancel();
-				assert!(rx.is_closed());
-				assert!(rx.recv().await.is_none());
-				assert!(input.is_closed());
-				assert_eq!(Arc::strong_count(&release), 1, "lookup still owns the router");
-			} else {
-				release.notify_one();
-				let second = timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
-				assert_eq!(second.payload, "second");
-				assert_eq!(second.source, packet("second").source);
-				assert_eq!(second.target, TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, 5353));
-				assert_eq!(lookups.load(Ordering::Relaxed), 1);
-				drop(input);
-				let third = rx.recv().await.unwrap();
-				assert_eq!(third.payload, "third");
-				assert_eq!(third.target, packet("third").target);
-				assert_eq!(lookups.load(Ordering::Relaxed), 2);
-				assert!(rx.recv().await.is_none());
-				assert!(rx.recv().await.is_none());
-			}
+			drop(input);
+			let third = rx.recv().await.unwrap();
+			assert_eq!(third.payload, "third");
+			assert_eq!(third.target, packet("third").target);
+			assert_eq!(lookups.load(Ordering::Relaxed), 2);
+			assert!(rx.recv().await.is_none());
+			assert!(rx.recv().await.is_none());
 		}
 	}
 }

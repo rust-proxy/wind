@@ -43,7 +43,7 @@ impl Outbound for Child {
 		unreachable!("UDP only")
 	}
 
-	async fn handle_udp(&self, ctx: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+	async fn handle_udp<R: DatagramReceiver>(&self, ctx: RoutedFlow, mut stream: UdpStream<R>) -> eyre::Result<()> {
 		let mut packets = Vec::new();
 		while let Some(packet) = stream.rx.recv().await {
 			packets.push((packet.target, packet.payload));
