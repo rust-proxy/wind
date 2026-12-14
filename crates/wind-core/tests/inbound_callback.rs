@@ -11,7 +11,7 @@ use wind_core::{
 	RouteRequest, RoutedFlow, Router, Startup,
 	rule::NetworkType,
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{UdpChannels, UdpPacket, UdpStream},
 };
 
 fn flow(network: NetworkType, port: u16) -> FlowContext {
@@ -47,7 +47,7 @@ impl AbstractInbound for Probe {
 			.spawn(async move { tcp.handle_tcpstream(flow(NetworkType::Tcp, 80), stream).await });
 		let udp_task = self.ctx.spawn(async move {
 			callback
-				.handle_udpstream(flow(NetworkType::Udp, 0), UdpStream { tx, rx })
+				.handle_udpstream(flow(NetworkType::Udp, 0), UdpChannels { tx, rx })
 				.await
 		});
 

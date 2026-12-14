@@ -1,5 +1,5 @@
 use tokio::{io::AsyncWriteExt, net::UdpSocket, sync::oneshot, time::timeout};
-use wind_core::{App, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, TrafficSink, UserTraffic};
+use wind_core::{App, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, TrafficSink, UserTraffic, udp::UdpStream};
 
 use super::*;
 
@@ -13,7 +13,7 @@ async fn udp_counters_release_idle_and_blocked_channels_on_session_cancel() {
 			let (tx, replies) = mpsc::channel(1);
 			let (handoff, callback) = oneshot::channel();
 			let cancel = CancellationToken::new();
-			let counters = count_udp(UdpStream { tx, rx }, stats.clone(), user.clone(), move |stream| {
+			let counters = count_udp(UdpChannels { tx, rx }, stats.clone(), user.clone(), move |stream| {
 				assert!(handoff.send(stream).is_ok());
 				std::future::pending::<()>()
 			});
@@ -138,7 +138,7 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 	let mut packet = worker.rx.recv().await.unwrap();
 	assert_eq!(packet.target, target);
 	assert_eq!(packet.payload, &b"first"[..]);
-	assert_eq!(ctx.task_count(), 2, "listener and UDP replay must share the app tracker");
+	assert_eq!(ctx.task_count(), 1, "only the SOCKS listener owns a tracked task");
 	packet.payload = "response".into();
 	worker.tx.send(packet).await?;
 	let mut reply = [0; 64];
@@ -155,7 +155,8 @@ async fn exercise_association(close_control: bool) -> eyre::Result<()> {
 	run.await??;
 	assert!(ctx.task_count() == 0);
 	assert!(worker.tx.is_closed(), "download counter survived app shutdown");
-	assert!(worker.rx.is_closed(), "upload replay survived app shutdown");
+	assert!(worker.rx.is_closed());
+	assert!(worker.rx.recv().await.is_none());
 	let batch = reports.recv().await.unwrap();
 	assert_eq!(batch.len(), 1);
 	let row = &batch[0];

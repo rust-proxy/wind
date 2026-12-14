@@ -30,7 +30,7 @@ use uuid::Uuid;
 use wind_core::{
 	ConnInfo, ConnectionPermit, FlowContext, InboundCallback, InboundHooks, Protocol, StatsCollector, UserId,
 	rule::NetworkType,
-	udp::{UdpPacket, UdpStream as CoreUdpStream},
+	udp::{UdpChannels, UdpPacket},
 };
 use wind_quic::{QuicConnection, QuicError};
 
@@ -1193,7 +1193,7 @@ async fn get_or_create_session<C: QuicConnection>(ctx: &Arc<InboundCtx<C>>, asso
 					.with_fragment_budget(ctx.fragment_budget.clone()),
 			);
 
-			let outbound_stream = CoreUdpStream {
+			let outbound_stream = UdpChannels {
 				tx: from_outbound_tx,
 				rx: to_outbound_rx,
 			};

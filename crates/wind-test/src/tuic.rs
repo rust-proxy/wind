@@ -485,10 +485,7 @@ mod tests {
 		for _ in 0..3 {
 			let (tx_to_client, rx_at_client) = tokio::sync::mpsc::channel::<UdpPacket>(32);
 			let (tx_to_test, _rx_at_test) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-			let stream = UdpStream {
-				tx: tx_to_test,
-				rx: rx_at_client,
-			};
+			let stream = UdpStream::new(tx_to_test, rx_at_client);
 			let c = client.clone();
 			let handle = tokio::spawn(async move { c.handle_udp(RoutedFlow::direct(test_udp_ctx()), stream).await });
 
@@ -536,10 +533,7 @@ mod tests {
 
 		let (tx_to_relay, rx_at_relay) = tokio::sync::mpsc::channel::<UdpPacket>(4);
 		let (tx_to_caller, mut rx_at_caller) = tokio::sync::mpsc::channel::<UdpPacket>(4);
-		let stream = UdpStream {
-			tx: tx_to_caller,
-			rx: rx_at_relay,
-		};
+		let stream = UdpStream::new(tx_to_caller, rx_at_relay);
 		let target = TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, echo_addr.port());
 
 		let handle = tokio::spawn(async move { DirectCallback.handle_udp(RoutedFlow::direct(test_udp_ctx()), stream).await });
@@ -823,10 +817,7 @@ mod tests {
 		let (tx_to_client, rx_at_client) = tokio::sync::mpsc::channel::<UdpPacket>(32);
 		let (tx_to_test, mut rx_at_test) = tokio::sync::mpsc::channel::<UdpPacket>(32);
 
-		let stream_for_client = UdpStream {
-			tx: tx_to_test,
-			rx: rx_at_client,
-		};
+		let stream_for_client = UdpStream::new(tx_to_test, rx_at_client);
 		let client_for_udp = client.clone();
 		tokio::spawn(
 			async move {
@@ -962,10 +953,7 @@ mod tests {
 		// (3) Bridge the local session to the outbound.
 		let (tx_to_client, rx_at_client) = tokio::sync::mpsc::channel::<UdpPacket>(32);
 		let (tx_to_test, mut rx_at_test) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-		let stream_for_client = UdpStream {
-			tx: tx_to_test,
-			rx: rx_at_client,
-		};
+		let stream_for_client = UdpStream::new(tx_to_test, rx_at_client);
 		let client_for_udp = client.clone();
 		tokio::spawn(
 			async move {

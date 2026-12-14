@@ -22,7 +22,7 @@ use wind_core::{
 	rule::{InboundType, NetworkType},
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{UdpChannels, UdpPacket},
 };
 
 use crate::{UserPassAuthenticator, wire};
@@ -468,11 +468,11 @@ async fn handle_session(
 					.await?;
 			let (tx_to_out, rx_from_in) = mpsc::channel(100);
 			let (tx_to_in, rx_from_out) = mpsc::channel(100);
-			let udp = UdpStream {
+			let udp = UdpChannels {
 				tx: tx_to_out,
 				rx: rx_from_out,
 			};
-			let relay = UdpStream {
+			let relay = UdpChannels {
 				tx: tx_to_in,
 				rx: rx_from_in,
 			};
@@ -497,10 +497,10 @@ async fn handle_session(
 /// Poll both directions inside the tracked connection. Ending or cancelling
 /// the association drops even a blocked send before the disconnect hook runs.
 async fn count_udp<F: Future>(
-	stream: UdpStream,
+	stream: UdpChannels,
 	stats: Arc<StatsCollector>,
 	user: UserId,
-	serve: impl FnOnce(UdpStream) -> F,
+	serve: impl FnOnce(UdpChannels) -> F,
 ) -> F::Output {
 	async fn forward(mut rx: mpsc::Receiver<UdpPacket>, tx: mpsc::Sender<UdpPacket>, record: impl Fn(u64)) {
 		loop {
@@ -519,7 +519,7 @@ async fn count_udp<F: Future>(
 
 	let (tx, download) = mpsc::channel(100);
 	let (upload, rx) = mpsc::channel(100);
-	let session = serve(UdpStream { tx, rx });
+	let session = serve(UdpChannels { tx, rx });
 	tokio::pin!(session);
 	let counters = async {
 		tokio::join!(

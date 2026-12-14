@@ -26,7 +26,7 @@ use wind_core::{
 	sniff::TlsSnifferConfig,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{UdpChannels, UdpPacket, UdpStream},
 	utils::StackPrefer,
 };
 
@@ -335,7 +335,7 @@ async fn disabled_guards_preserve_udp_domains_for_every_packet() {
 	drop(input);
 	dispatcher
 		.into_callback()
-		.handle_udpstream(flow(first.clone(), NetworkType::Udp), UdpStream { tx, rx })
+		.handle_udpstream(flow(first.clone(), NetworkType::Udp), UdpChannels { tx, rx })
 		.await
 		.unwrap();
 	let seen = handler.seen.lock().unwrap();
@@ -388,7 +388,7 @@ async fn guarded_dispatch_rejects_resolved_local_and_private_targets_before_outb
 		drop(input);
 		assert!(
 			callback
-				.handle_udpstream(flow(domain, NetworkType::Udp), UdpStream { tx, rx })
+				.handle_udpstream(flow(domain, NetworkType::Udp), UdpChannels { tx, rx })
 				.await
 				.is_err()
 		);
@@ -411,7 +411,7 @@ async fn dispatch_packets<const N: usize>(callback: InboundCallback, targets: [T
 	}
 	drop(input);
 	let ctx = flow(target("0.0.0.0", 0), NetworkType::Udp);
-	tokio::time::timeout(Duration::from_secs(5), callback.handle_udpstream(ctx, UdpStream { tx, rx })).await?
+	tokio::time::timeout(Duration::from_secs(5), callback.handle_udpstream(ctx, UdpChannels { tx, rx })).await?
 }
 
 #[tokio::test]
@@ -532,7 +532,7 @@ async fn udp_close_before_first_packet_never_routes_the_placeholder() -> eyre::R
 	drop(input);
 	dispatcher
 		.into_callback()
-		.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx })
+		.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpChannels { tx, rx })
 		.await?;
 	assert!(calls.lock().unwrap().is_empty());
 	Ok(())
@@ -607,7 +607,12 @@ impl Outbound for CloseAfterLookupStarted {
 
 	async fn handle_udp(&self, _ctx: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
 		assert!(stream.rx.recv().await.is_some());
-		self.started.notified().await;
+		// Pull the second packet far enough to start its lookup, then drop
+		// the association while that lookup is still pending.
+		tokio::select! {
+			_ = self.started.notified() => {}
+			_ = stream.rx.recv() => panic!("pending lookup ended before the receiver was dropped"),
+		}
 		Ok(())
 	}
 }
@@ -641,7 +646,7 @@ async fn udp_target_lookup_is_cancelled_when_outbound_closes() {
 		Duration::from_secs(5),
 		dispatcher
 			.into_callback()
-			.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx }),
+			.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpChannels { tx, rx }),
 	)
 	.await
 	.unwrap()
@@ -651,7 +656,7 @@ async fn udp_target_lookup_is_cancelled_when_outbound_closes() {
 		context.task_count() == 0,
 		"a pending target lookup must not hold up task drain after outbound exit"
 	);
-	drop(input);
+	assert!(input.is_closed());
 }
 
 #[tokio::test]
@@ -681,7 +686,7 @@ async fn udp_target_lookup_is_cancelled_on_application_shutdown() {
 	let dispatch = tokio::spawn(async move {
 		dispatcher
 			.into_callback()
-			.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx })
+			.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpChannels { tx, rx })
 			.await
 	});
 	tokio::time::timeout(Duration::from_secs(5), started.notified())
@@ -694,7 +699,7 @@ async fn udp_target_lookup_is_cancelled_on_application_shutdown() {
 		.unwrap()
 		.unwrap()
 		.unwrap();
-	drop(input);
+	assert!(input.is_closed());
 }
 
 #[tokio::test]

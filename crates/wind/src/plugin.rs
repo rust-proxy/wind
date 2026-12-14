@@ -487,7 +487,7 @@ outbounds:
 				assert_eq!(&packet[5..5 + name_len], b"proxy-only.invalid");
 				assert!(size > 7 + name_len, "expected QUIC handshake payload");
 				// The TUIC supervisor has not started yet.
-				assert_eq!(ctx.task_count(), 2, "early tunnel and UDP replay must share the app tracker");
+				assert_eq!(ctx.task_count(), 1, "only the early tunnel owns a tracked task");
 				eyre::Ok(())
 			};
 			tokio::select! {

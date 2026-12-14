@@ -919,10 +919,7 @@ mod tests {
 
 			let (to_outbound_tx, to_outbound_rx) = mpsc::channel::<UdpPacket>(8);
 			let (from_outbound_tx, mut from_outbound_rx) = mpsc::channel::<UdpPacket>(8);
-			let client_stream = CoreUdpStream {
-				tx: from_outbound_tx,
-				rx: to_outbound_rx,
-			};
+			let client_stream = CoreUdpStream::new(from_outbound_tx, to_outbound_rx);
 			let client = outbound.clone();
 			let owner = tokio::spawn(async move { client.handle_udp(RoutedFlow::direct(udp_ctx), client_stream).await });
 

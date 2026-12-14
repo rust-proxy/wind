@@ -47,7 +47,7 @@ async fn case(hint: usize) -> eyre::Result<Case> {
 	let peer = udp.local_addr()?;
 	let (send, rx) = mpsc::channel(8);
 	let (tx, replies) = mpsc::channel(8);
-	let task = tokio::spawn(async move { relay(&mut Association { control, udp }, &mut UdpStream { tx, rx }, hint).await });
+	let task = tokio::spawn(async move { relay(&mut Association { control, udp }, &mut UdpStream::new(tx, rx), hint).await });
 	Ok(Case {
 		send,
 		replies,
@@ -172,7 +172,7 @@ async fn relays_udp_replies_after_control_connection_is_replaced() -> eyre::Resu
 	let (tx, mut replies) = mpsc::channel(1);
 	let (requests, rx) = mpsc::channel(1);
 	let token = CancellationToken::new();
-	let client = run(&options, &udp, &token, UdpStream { tx, rx });
+	let client = run(&options, &udp, &token, UdpStream::new(tx, rx));
 	let server = async {
 		let target = SocketAddr::from(([127, 0, 0, 1], 9));
 		for payload in [b"first".as_slice(), b"second"] {
@@ -243,7 +243,7 @@ async fn setup_is_bounded_and_cancellable() -> eyre::Result<()> {
 		token.cancel();
 	};
 	let udp = SocksUdpOptions::default();
-	let (result, ()) = tokio::join!(run(&options, &udp, &token, UdpStream { tx, rx }), cancellation);
+	let (result, ()) = tokio::join!(run(&options, &udp, &token, UdpStream::new(tx, rx)), cancellation);
 	result?;
 	Ok(())
 }
@@ -262,7 +262,7 @@ async fn closing_input_ends_reconnect_while_negotiation_is_pending() -> eyre::Re
 	let token = CancellationToken::new();
 	let (stopped, stopped_rx) = tokio::sync::oneshot::channel();
 	let client = async {
-		run(&options, &udp, &token, UdpStream { tx, rx }).await?;
+		run(&options, &udp, &token, UdpStream::new(tx, rx)).await?;
 		let _ = stopped.send(());
 		eyre::Ok(())
 	};

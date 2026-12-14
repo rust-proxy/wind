@@ -23,7 +23,7 @@ use tracing::info;
 use wind_core::{
 	Outbound, RoutedFlow,
 	tcp::AbstractTcpStream,
-	udp::{UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream},
 };
 use wind_quic::QuicCongestionControl;
 
@@ -340,7 +340,7 @@ async fn relay_tcp(
 async fn relay_uot(
 	tunnel: impl AsyncRead + AsyncWrite + Unpin,
 	first: UdpPacket,
-	mut rx: mpsc::Receiver<UdpPacket>,
+	mut rx: DatagramReceiver,
 	tx: mpsc::Sender<UdpPacket>,
 ) -> io::Result<()> {
 	use tokio::io::{AsyncBufReadExt, BufReader};
@@ -659,7 +659,7 @@ mod tests {
 			peer.shutdown().await.unwrap();
 		};
 		let (relay, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-			tokio::join!(relay_uot(tunnel, packet(b"first"), rx, tx), exchange)
+			tokio::join!(relay_uot(tunnel, packet(b"first"), rx.into(), tx), exchange)
 		})
 		.await
 		.unwrap();

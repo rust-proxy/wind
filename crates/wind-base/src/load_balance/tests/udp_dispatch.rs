@@ -1,6 +1,9 @@
 use bytes::Bytes;
 use tokio::sync::mpsc;
-use wind_core::{Dispatcher, InboundCallback, RouteAction, RouteDecision, RouteRequest, Router, udp::UdpPacket};
+use wind_core::{
+	Dispatcher, InboundCallback, RouteAction, RouteDecision, RouteRequest, Router,
+	udp::{UdpChannels, UdpPacket},
+};
 
 use super::*;
 
@@ -108,7 +111,7 @@ impl Fixture {
 		let (tx, _replies) = mpsc::channel(1);
 		tokio::time::timeout(
 			Duration::from_secs(2),
-			self.callback.handle_udpstream(ctx, UdpStream { tx, rx }),
+			self.callback.handle_udpstream(ctx, UdpChannels { tx, rx }),
 		)
 		.await
 		.unwrap()

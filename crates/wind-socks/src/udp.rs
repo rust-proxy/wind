@@ -5,7 +5,7 @@ use tokio::net::UdpSocket;
 use tokio_util::bytes::Bytes;
 use tracing::warn;
 use wind_core::{
-	udp::{UdpPacket, UdpStream},
+	udp::{UdpChannels, UdpPacket},
 	utils::IpBits,
 };
 
@@ -15,7 +15,7 @@ mod source;
 
 use source::Refusal;
 
-pub async fn serve_udp(socket: std::net::UdpSocket, stream: UdpStream) -> std::io::Result<()> {
+pub async fn serve_udp(socket: std::net::UdpSocket, stream: UdpChannels) -> std::io::Result<()> {
 	serve_udp_with_client(socket, stream, None).await
 }
 
@@ -32,7 +32,7 @@ pub async fn serve_udp(socket: std::net::UdpSocket, stream: UdpStream) -> std::i
 /// reassembly, so forwarding one would truncate the payload silently.
 pub async fn serve_udp_with_client(
 	socket: std::net::UdpSocket,
-	stream: UdpStream,
+	stream: UdpChannels,
 	expected_client_ip: Option<std::net::IpAddr>,
 ) -> std::io::Result<()> {
 	serve_udp_with_client_limit(socket, stream, expected_client_ip, 65535).await
@@ -41,7 +41,7 @@ pub async fn serve_udp_with_client(
 /// Enforce a payload limit without truncating oversized datagrams.
 pub async fn serve_udp_with_client_limit(
 	socket: std::net::UdpSocket,
-	stream: UdpStream,
+	stream: UdpChannels,
 	expected_client_ip: Option<std::net::IpAddr>,
 	max_packet_size: usize,
 ) -> std::io::Result<()> {
@@ -52,7 +52,7 @@ pub async fn serve_udp_with_client_limit(
 		));
 	}
 	let socket = UdpSocket::from_std(socket)?;
-	let UdpStream { tx, mut rx } = stream;
+	let UdpChannels { tx, mut rx } = stream;
 
 	// The receive task pins the IP on first observation. The reply task only
 	// gets an endpoint after a valid, unfragmented packet from that IP.
@@ -265,7 +265,7 @@ mod packet_limit_tests {
 		let (_reply_tx, rx) = tokio::sync::mpsc::channel(2);
 		let task = tokio::spawn(serve_udp_with_client_limit(
 			socket,
-			UdpStream { tx, rx },
+			UdpChannels { tx, rx },
 			Some(peer.local_addr()?.ip()),
 			4,
 		));
@@ -289,7 +289,7 @@ mod packet_limit_tests {
 			let (tx, _) = tokio::sync::mpsc::channel(1);
 			let (_, rx) = tokio::sync::mpsc::channel(1);
 			assert_eq!(
-				serve_udp_with_client_limit(socket, UdpStream { tx, rx }, None, limit)
+				serve_udp_with_client_limit(socket, UdpChannels { tx, rx }, None, limit)
 					.await
 					.unwrap_err()
 					.kind(),

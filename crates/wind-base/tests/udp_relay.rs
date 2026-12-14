@@ -79,10 +79,7 @@ fn spawn_relay() -> RelayHarness {
 
 	let (to_relay, relay_rx) = mpsc::channel::<UdpPacket>(16);
 	let (relay_tx, from_relay) = mpsc::channel::<UdpPacket>(16);
-	let stream = UdpStream {
-		tx: relay_tx,
-		rx: relay_rx,
-	};
+	let stream = UdpStream::new(relay_tx, relay_rx);
 
 	let task = tokio::spawn(async move {
 		let _ = outbound.handle_udp(wind_core::RoutedFlow::direct(relay_ctx()), stream).await;

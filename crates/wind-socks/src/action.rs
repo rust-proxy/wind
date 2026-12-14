@@ -160,7 +160,7 @@ mod tests {
 		hooks::Protocol,
 		rule::{InboundType, NetworkType},
 		types::TargetAddr,
-		udp::{UdpPacket, UdpStream},
+		udp::{UdpChannels, UdpPacket, UdpStream},
 	};
 
 	use super::*;
@@ -189,7 +189,7 @@ mod tests {
 	fn udp_session_without_data() -> UdpStream {
 		let (tx, _peer_receiver) = mpsc::channel::<UdpPacket>(1);
 		let (_peer_sender, rx) = mpsc::channel::<UdpPacket>(1);
-		UdpStream { tx, rx }
+		UdpStream::new(tx, rx)
 	}
 
 	fn udp_ctx() -> FlowContext {
@@ -243,7 +243,7 @@ mod tests {
 
 		let err = dispatcher
 			.into_callback()
-			.handle_udpstream(udp_ctx(), UdpStream { tx, rx })
+			.handle_udpstream(udp_ctx(), UdpChannels { tx, rx })
 			.await
 			.expect_err("the dispatcher must not turn a refused UDP session into success");
 		assert!(err.to_string().contains("allow_udp"), "unexpected error: {err}");

@@ -633,10 +633,7 @@ mod tests {
 
 		let (tx_to_relay, rx_at_relay) = tokio::sync::mpsc::channel::<UdpPacket>(4);
 		let (tx_to_caller, mut rx_at_caller) = tokio::sync::mpsc::channel::<UdpPacket>(4);
-		let stream = UdpStream {
-			tx: tx_to_caller,
-			rx: rx_at_relay,
-		};
+		let stream = UdpStream::new(tx_to_caller, rx_at_relay);
 
 		handle_udp_direct(RoutedFlow::direct(test_udp_ctx()), stream)
 			.await

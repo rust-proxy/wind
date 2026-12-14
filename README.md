@@ -133,6 +133,8 @@ Use `RouteDecision::forward(name)` for exact lookup. Unknown names return an err
 
 Implement [`Router::route`](crates/wind-core/src/dispatcher.rs) once. Forward the entire `RouteRequest` and `RouteDecision` through wrappers to preserve SNI matching, address checks and per-packet UDP policy. For [routed TCP dials](crates/wind-core/src/connector.rs), set `ConnectRequest.destination` to `ConnectTarget::Routed(&flow)` and dial `request.target()`. Use `RoutedFlow::direct(ctx)` only when deliberately bypassing routing.
 
+UDP inbounds submit [`UdpChannels`](crates/wind-core/src/udp.rs). For a direct outbound call, construct `UdpStream::new(tx, rx)`. Outbounds pull datagrams with `stream.rx.recv().await`. If another `select!` branch wins, the next read resumes the pending policy check. Cancelling the listener scope wakes a pending read. An idle receiver handed to another worker reports cancellation through `is_closed()` and releases its input on the next read, `close()` or drop.
+
 Library callers can change the startup deadline with `App::set_startup_timeout`. A zero startup timeout, sampling interval or reporting interval on `App` fails before plugins run. Inside plugins, propagate errors from `Startup::set_flush_interval` and `Startup::set_sample_interval` with `?`.
 
 [`App::set_flush_interval` and `App::set_sample_interval`](crates/wind-core/src/app.rs) now operate independently. Both default to 60 seconds. Set both to keep the same custom interval. `App::run` and `run_with_ready` return an error if shutdown times out or the final traffic report exhausts its retries. Earlier application errors take precedence.

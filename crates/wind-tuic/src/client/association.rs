@@ -256,7 +256,7 @@ mod tests {
 			&counter,
 			conn,
 			options(),
-			LocalStream { tx: replies, rx },
+			LocalStream::new(replies, rx),
 		));
 		tokio::select! {
 			result = &mut owner => panic!("dissociation should be pending: {result:?}"),

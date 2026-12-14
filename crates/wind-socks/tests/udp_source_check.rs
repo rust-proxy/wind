@@ -14,7 +14,7 @@ use bytes::Bytes;
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 use wind_core::{
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{UdpChannels, UdpPacket},
 };
 use wind_socks::udp::{serve_udp_with_client, serve_udp_with_client_limit};
 
@@ -45,7 +45,7 @@ fn make_socks_udp_pkt_with_frag(frag: u8, target: SocketAddr, payload: &[u8]) ->
 
 fn relay_parts() -> (
 	std::net::UdpSocket,
-	UdpStream,
+	UdpChannels,
 	mpsc::Receiver<UdpPacket>,
 	mpsc::Sender<UdpPacket>,
 ) {
@@ -53,7 +53,7 @@ fn relay_parts() -> (
 	socket.set_nonblocking(true).unwrap();
 	let (tx, received) = mpsc::channel(16);
 	let (replies, rx) = mpsc::channel(16);
-	(socket, UdpStream { tx, rx }, received, replies)
+	(socket, UdpChannels { tx, rx }, received, replies)
 }
 
 async fn spawn_relay(expected_client_ip: Option<IpAddr>) -> (SocketAddr, mpsc::Receiver<UdpPacket>, mpsc::Sender<UdpPacket>) {

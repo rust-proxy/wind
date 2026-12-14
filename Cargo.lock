@@ -5992,6 +5992,7 @@ dependencies = [
  "bytesize",
  "dashmap",
  "eyre",
+ "futures-util",
  "pin-project-lite",
  "portable-atomic",
  "serde",

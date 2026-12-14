@@ -24,7 +24,7 @@ use wind_core::{
 	AbstractInbound, FlowContext, InboundCallback, InboundStart, Protocol as WProtocol,
 	rule::NetworkType,
 	types::TargetAddr,
-	udp::{UdpPacket, UdpStream},
+	udp::{UdpChannels, UdpPacket},
 };
 #[cfg(test)]
 use wind_core::{Dispatcher, Outbound, RouteDecision, RouteRequest, Router};
@@ -295,7 +295,7 @@ impl TunnelUdpInbound {
 		};
 		tokio::select! {
 			_ = self.cancel.cancelled() => Ok(()),
-			result = cb.handle_udpstream(ctx, UdpStream { tx: to_local, rx: from_local }) => result,
+			result = cb.handle_udpstream(ctx, UdpChannels { tx: to_local, rx: from_local }) => result,
 			result = receive => result,
 			result = reply => result,
 		}
@@ -356,7 +356,7 @@ impl AbstractInbound for TunnelUdpInbound {
 							let socket_for_reply = self.socket.clone();
 							let (tx_to_out, rx_from_local) = tokio::sync::mpsc::channel::<UdpPacket>(64);
 							let (tx_to_local, mut rx_from_out) = tokio::sync::mpsc::channel::<UdpPacket>(64);
-							let udp_stream = UdpStream { tx: tx_to_local, rx: rx_from_local };
+							let udp_stream = UdpChannels { tx: tx_to_local, rx: rx_from_local };
 
 							// Per-session context. `target` is a placeholder —
 							// the dispatcher stamps the first packet's real
@@ -473,7 +473,7 @@ mod tests {
 
 	use async_trait::async_trait;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	use wind_core::RoutedFlow;
+	use wind_core::{RoutedFlow, udp::UdpStream};
 
 	use super::*;
 
