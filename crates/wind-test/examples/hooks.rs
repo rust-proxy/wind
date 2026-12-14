@@ -131,7 +131,7 @@ async fn main() -> eyre::Result<()> {
 	let mut users = HashMap::new();
 	users.insert(Uuid::nil(), Arc::from(b"super-secret".as_slice()));
 
-	let app = App::<AclEngine>::new()
+	let app = App::new()
 		.set_router(AclEngine::builder("direct").build()?)
 		.add_outbound("direct", Arc::new(NoopOutbound))
 		.add_inbound_with(move |hooks, ctx| {

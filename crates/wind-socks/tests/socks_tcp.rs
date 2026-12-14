@@ -19,8 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, tcp::AbstractTcpStream,
-	types::TargetAddr, udp::UdpStream,
+	AbstractInbound, Dispatcher, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
+	tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
 };
 use wind_socks::{
 	StaticUserPass, UserPassAuthenticator,
@@ -128,7 +128,7 @@ async fn spawn_limited(
 	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
 	dispatcher.add_handler("default", outbound);
 	tokio::spawn(async move {
-		let _ = inbound.listen(&dispatcher).await;
+		let _ = inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await;
 	});
 
 	address.changed().await.unwrap();

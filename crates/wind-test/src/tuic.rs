@@ -17,7 +17,7 @@ use tracing::{Instrument as _, warn};
 #[cfg(test)]
 use wind_core::AppContext;
 #[cfg(test)]
-use wind_core::{Dispatcher, FlowContext, RouteDecision, RouteRequest, Router};
+use wind_core::{Dispatcher, FlowContext, InboundCallback, RouteDecision, RouteRequest, Router};
 use wind_core::{
 	Outbound, RoutedFlow,
 	tcp::AbstractTcpStream,
@@ -162,10 +162,10 @@ impl Router for DirectRouter {
 
 /// Build a dispatcher wired to a [`DirectCallback`] outbound.
 #[cfg(test)]
-fn direct_dispatcher(ctx: Arc<wind_core::AppContext>) -> Dispatcher<DirectRouter> {
+fn direct_callback(ctx: Arc<wind_core::AppContext>) -> InboundCallback {
 	let mut d = Dispatcher::new(DirectRouter, ctx);
 	d.add_handler("default", Arc::new(DirectCallback));
-	d
+	d.into_callback()
 }
 
 /// Generate a self-signed TLS certificate suitable for TUIC testing.
@@ -180,7 +180,7 @@ pub fn generate_tuic_test_cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer
 mod tests {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	use uuid::Uuid;
-	use wind_core::{AbstractInbound, Outbound, hooks::Protocol, rule::NetworkType};
+	use wind_core::{AbstractInbound, InboundStart, Outbound, hooks::Protocol, rule::NetworkType};
 	use wind_tuic::{
 		proto::UdpRelayMode,
 		quinn::{
@@ -1139,8 +1139,8 @@ mod tests {
 			..Default::default()
 		};
 		let server = TuicInbound::new(ctx.clone(), opts);
-		let dispatcher = direct_dispatcher(ctx.clone());
-		let handle = tokio::spawn(async move { server.listen(&dispatcher).await }.in_current_span());
+		let callback = direct_callback(ctx.clone());
+		let handle = tokio::spawn(async move { server.listen(InboundStart::standalone(callback)).await }.in_current_span());
 
 		let bound = wait_for_reported_addr(&mut bound_rx, Duration::from_secs(5))
 			.await
@@ -1536,8 +1536,8 @@ mod tests {
 			..Default::default()
 		};
 		let server = TuicInbound::new(ctx.clone(), opts);
-		let dispatcher = direct_dispatcher(ctx.clone());
-		let listen = tokio::spawn(async move { server.listen(&dispatcher).await }.in_current_span());
+		let callback = direct_callback(ctx.clone());
+		let listen = tokio::spawn(async move { server.listen(InboundStart::standalone(callback)).await }.in_current_span());
 		let server_addr = wait_for_reported_addr(&mut bound_rx, Duration::from_secs(5))
 			.await
 			.expect("the TUIC server must report the address it bound");

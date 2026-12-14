@@ -196,6 +196,7 @@ async fn guarded_tcp_pins_checked_ip_and_matches_original_domain() {
 		dispatcher.add_handler("guarded", handler.clone());
 		let (stream, _peer) = tokio::io::duplex(64);
 		dispatcher
+			.into_callback()
 			.handle_tcpstream(
 				flow(TargetAddr::Domain("rebind.example".into(), 443), NetworkType::Tcp),
 				stream,
@@ -244,6 +245,7 @@ async fn sniffed_tcp_preserves_request_and_pins_only_the_routed_destination() ->
 		peer.write_all(&wire).await?;
 		peer.shutdown().await?;
 		dispatcher
+			.into_callback()
 			.handle_tcpstream(flow(original.clone(), NetworkType::Tcp), stream)
 			.await?;
 
@@ -288,6 +290,7 @@ async fn disabled_guards_preserve_domain_and_outbound_resolution() {
 	let domain = TargetAddr::Domain("rebind.example".into(), 443);
 	let (stream, _peer) = tokio::io::duplex(64);
 	dispatcher
+		.into_callback()
 		.handle_tcpstream(flow(domain.clone(), NetworkType::Tcp), stream)
 		.await
 		.unwrap();
@@ -325,6 +328,7 @@ async fn disabled_guards_preserve_udp_domains_for_every_packet() {
 	}
 	drop(input);
 	dispatcher
+		.into_callback()
 		.handle_udpstream(flow(first.clone(), NetworkType::Udp), UdpStream { tx, rx })
 		.await
 		.unwrap();
@@ -355,10 +359,11 @@ async fn guarded_dispatch_rejects_resolved_local_and_private_targets_before_outb
 		let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
 		let mut dispatcher = Dispatcher::new(engine(resolver, true), Default::default());
 		dispatcher.add_handler("guarded", handler.clone());
+		let callback = dispatcher.into_callback();
 		let domain = TargetAddr::Domain("rebind.example".into(), 53);
 		let (stream, _peer) = tokio::io::duplex(64);
 		assert!(
-			dispatcher
+			callback
 				.handle_tcpstream(flow(domain.clone(), NetworkType::Tcp), stream)
 				.await
 				.is_err()
@@ -376,7 +381,7 @@ async fn guarded_dispatch_rejects_resolved_local_and_private_targets_before_outb
 			.unwrap();
 		drop(input);
 		assert!(
-			dispatcher
+			callback
 				.handle_udpstream(flow(domain, NetworkType::Udp), UdpStream { tx, rx })
 				.await
 				.is_err()
@@ -388,7 +393,7 @@ async fn guarded_dispatch_rejects_resolved_local_and_private_targets_before_outb
 	}
 }
 
-async fn dispatch_packets<const N: usize>(dispatcher: &Dispatcher<impl Router>, targets: [TargetAddr; N]) -> eyre::Result<()> {
+async fn dispatch_packets<const N: usize>(callback: InboundCallback, targets: [TargetAddr; N]) -> eyre::Result<()> {
 	let (tx, _rx) = mpsc::channel(1);
 	let (input, rx) = mpsc::channel(N);
 	for (index, target) in targets.into_iter().enumerate() {
@@ -400,7 +405,7 @@ async fn dispatch_packets<const N: usize>(dispatcher: &Dispatcher<impl Router>, 
 	}
 	drop(input);
 	let ctx = flow(target("0.0.0.0", 0), NetworkType::Udp);
-	tokio::time::timeout(Duration::from_secs(5), dispatcher.handle_udpstream(ctx, UdpStream { tx, rx })).await?
+	tokio::time::timeout(Duration::from_secs(5), callback.handle_udpstream(ctx, UdpStream { tx, rx })).await?
 }
 
 #[tokio::test]
@@ -440,7 +445,7 @@ async fn guarded_udp_checks_every_target_and_keeps_first_outbound() {
 		target("203.0.113.1", 9000),
 		TargetAddr::Domain("other.example".into(), 5353),
 	];
-	dispatch_packets(&dispatcher, targets).await.unwrap();
+	dispatch_packets(dispatcher.into_callback(), targets).await.unwrap();
 	let seen = handler.seen.lock().unwrap();
 	let session = seen.context.as_ref().unwrap();
 	assert_eq!(session.original_target(), &TargetAddr::Domain("rebind.example".into(), 53));
@@ -496,6 +501,7 @@ async fn udp_close_before_first_packet_never_routes_the_placeholder() -> eyre::R
 	let (input, rx) = mpsc::channel(1);
 	drop(input);
 	dispatcher
+		.into_callback()
 		.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx })
 		.await?;
 	assert!(calls.lock().unwrap().is_empty());
@@ -514,7 +520,7 @@ async fn only_routed_udp_uses_fallback_and_custom_packet_checks() -> eyre::Resul
 	let packets = [target("192.0.2.1", 53), target("192.0.2.2", 53), target("192.0.2.3", 53)];
 
 	assert!(dispatcher.with_outbound("missing").is_err());
-	dispatch_packets(&dispatcher.with_outbound("fixed")?, packets.clone()).await?;
+	dispatch_packets(dispatcher.with_outbound("fixed")?.into_callback(), packets.clone()).await?;
 	assert!(calls.lock().unwrap().is_empty());
 	assert!(fallback.seen.lock().unwrap().context.is_none());
 	{
@@ -525,7 +531,7 @@ async fn only_routed_udp_uses_fallback_and_custom_packet_checks() -> eyre::Resul
 		assert_eq!(seen.packets.iter().map(|p| &p.0).collect::<Vec<_>>(), packets.each_ref());
 	}
 
-	dispatch_packets(&dispatcher, packets.clone()).await?;
+	dispatch_packets(dispatcher.into_callback(), packets.clone()).await?;
 	assert_eq!(
 		*calls.lock().unwrap(),
 		[
@@ -598,7 +604,9 @@ async fn udp_target_lookup_is_cancelled_when_outbound_closes() {
 	}
 	tokio::time::timeout(
 		Duration::from_secs(5),
-		dispatcher.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx }),
+		dispatcher
+			.into_callback()
+			.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx }),
 	)
 	.await
 	.unwrap()
@@ -640,6 +648,7 @@ async fn udp_target_lookup_is_cancelled_on_application_shutdown() {
 	}
 	let dispatch = tokio::spawn(async move {
 		dispatcher
+			.into_callback()
 			.handle_udpstream(flow(target("0.0.0.0", 0), NetworkType::Udp), UdpStream { tx, rx })
 			.await
 	});

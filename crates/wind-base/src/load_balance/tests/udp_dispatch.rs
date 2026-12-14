@@ -57,7 +57,7 @@ impl Outbound for Child {
 }
 
 struct Fixture {
-	dispatcher: Dispatcher<TestRouter>,
+	callback: InboundCallback,
 	group: Arc<LoadBalanceOutbound>,
 	sessions: mpsc::UnboundedReceiver<Session>,
 }
@@ -77,7 +77,7 @@ impl Fixture {
 		let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
 		dispatcher.add_handler("group", group.clone());
 		Self {
-			dispatcher,
+			callback: dispatcher.into_callback(),
 			group,
 			sessions,
 		}
@@ -108,7 +108,7 @@ impl Fixture {
 		let (tx, _replies) = mpsc::channel(1);
 		tokio::time::timeout(
 			Duration::from_secs(2),
-			self.dispatcher.handle_udpstream(ctx, UdpStream { tx, rx }),
+			self.callback.handle_udpstream(ctx, UdpStream { tx, rx }),
 		)
 		.await
 		.unwrap()
@@ -153,7 +153,9 @@ async fn consistent_hash_uses_the_routed_first_target() {
 		assert_eq!(session.packets, [(PINNED, Bytes::from_static(&[0]))]);
 	}
 
-	f.dispatcher = f.dispatcher.with_outbound("group").unwrap();
+	let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
+	dispatcher.add_handler("group", f.group.clone());
+	f.callback = dispatcher.with_outbound("group").unwrap().into_callback();
 	let fixed = f.dispatch(&[original.clone(), BLOCKED]).await;
 	assert_ne!(fixed.child, expected);
 	assert_eq!(fixed.original, original);

@@ -1,5 +1,5 @@
 use tokio::{io::AsyncWriteExt, net::UdpSocket, sync::oneshot, time::timeout};
-use wind_core::{App, Outbound, RouteDecision, RouteRequest, RoutedFlow, TrafficSink, UserTraffic};
+use wind_core::{App, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, TrafficSink, UserTraffic};
 
 use super::*;
 

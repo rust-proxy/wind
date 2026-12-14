@@ -20,7 +20,7 @@ use socket2::{Domain, Socket, Type};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
-use wind_core::{AbstractInbound, AppContext, Dispatcher, InboundCallback, InboundHooks, Router};
+use wind_core::{AbstractInbound, AppContext, InboundCallback, InboundHooks, InboundStart};
 use wind_quic::quinn::{QuinnConnection, wrap_server_socket};
 
 use crate::{StaticTuicAuth, TuicAuthenticator, quinn::CongestionControl};
@@ -384,16 +384,12 @@ impl TuicInbound {
 }
 
 #[async_trait]
-impl<R: Router> AbstractInbound<R> for TuicInbound {
+impl AbstractInbound for TuicInbound {
 	fn tag(&self) -> &str {
 		&self.opts.inbound_tag
 	}
 
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
-		self.listen_with_ready(cb, Default::default()).await
-	}
-
-	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		self.fragment_gc.validate()?;
 		let config = self.create_server_config()?;
 
@@ -417,7 +413,7 @@ impl<R: Router> AbstractInbound<R> for TuicInbound {
 			let _ = tx.send_replace(Some(local_addr));
 		}
 
-		ready.signal();
+		let cb = start.ready();
 
 		while let Some(incoming) = accept_incoming(&endpoint, &self.cancel).await? {
 			let opts = &self.opts;
@@ -514,14 +510,14 @@ async fn accept_incoming(endpoint: &Endpoint, cancel: &CancellationToken) -> eyr
 /// Complete the quinn handshake (incl. optional 0-RTT) for one incoming
 /// connection, then drive it through the backend-agnostic server core.
 #[allow(clippy::too_many_arguments)]
-async fn handle_connection<C: InboundCallback + Clone>(
+async fn handle_connection(
 	incoming: quinn::Incoming,
 	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
 	zero_rtt: bool,
 	early_auth: bool,
 	masquerade: Option<crate::server::MasqueradeConfig>,
-	callback: C,
+	callback: InboundCallback,
 	cancel: CancellationToken,
 	hooks: InboundHooks,
 	active: Option<crate::active::ActiveConnections>,
@@ -588,12 +584,10 @@ async fn handle_connection<C: InboundCallback + Clone>(
 
 #[cfg(test)]
 mod tests {
-	use wind_core::{RouteDecision, RouteRequest, Router, flow::FlowContext};
+	use wind_core::{Dispatcher, RouteDecision, RouteRequest, Router, flow::FlowContext};
 
 	use super::*;
 
-	/// Minimal router: `listen` only needs the [`Dispatcher`] for connection
-	/// callbacks and never asks this stub to route anything.
 	struct TestRouter;
 
 	#[cfg(feature = "client")]
@@ -703,7 +697,7 @@ mod tests {
 		};
 		let inbound = TuicInbound::new(ctx.clone(), opts);
 		let dispatcher = Dispatcher::new(TestRouter, ctx.clone());
-		let listener = tokio::spawn(async move { inbound.listen(&dispatcher).await });
+		let listener = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
 		let cancel = ctx.token.clone();
 
 		let reported = tokio::time::timeout(Duration::from_secs(5), async {

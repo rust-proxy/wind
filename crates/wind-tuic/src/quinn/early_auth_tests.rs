@@ -147,6 +147,7 @@ async fn run(with_initial: bool) {
 	let dest = target_tcp.local_addr().unwrap();
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(latency::Forwarder(dest)));
+	let callback = dispatcher.into_callback();
 	let exercise = async {
 		address.changed().await.unwrap();
 		let server = address.borrow().unwrap();
@@ -306,7 +307,7 @@ async fn run(with_initial: bool) {
 					true,
 					true,
 					None,
-					dispatcher.clone(),
+					callback.clone(),
 					ctx.token.child_token(),
 					inbound.opts.hooks.clone(),
 					None,
@@ -353,7 +354,7 @@ async fn run(with_initial: bool) {
 		assert!(replaced.read_u8().await.is_err());
 		ctx.token.cancel();
 	};
-	let (result, ()) = tokio::join!(inbound.listen(&dispatcher), exercise);
+	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(callback.clone())), exercise);
 	result.unwrap();
 	ctx.tasks.close();
 	ctx.tasks.wait().await;
@@ -450,6 +451,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 	let target = wind_core::types::TargetAddr::from(dest);
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
 	dispatcher.add_handler("default", Arc::new(latency::Forwarder(dest)));
+	let callback = dispatcher.into_callback();
 	let exercise = async {
 		address.changed().await.unwrap();
 		let server = address.borrow().unwrap();
@@ -549,7 +551,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 		ctx.token.cancel();
 	};
 	timeout(Duration::from_secs(12), async {
-		let (result, ()) = tokio::join!(inbound.listen(&dispatcher), exercise);
+		let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(callback)), exercise);
 		result.unwrap();
 		ctx.tasks.close();
 		ctx.tasks.wait().await;

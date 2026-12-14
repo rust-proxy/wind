@@ -15,7 +15,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, error, info, warn};
 use wind_core::{
-	AbstractInbound, ConnInfo, ConnectDecision, Dispatcher, FlowContext, InboundCallback, InboundHooks, Protocol, Router,
+	AbstractInbound, ConnInfo, ConnectDecision, FlowContext, InboundCallback, InboundHooks, InboundStart, Protocol,
 	StatsCollector, UserId,
 	hooks::{CountingStream, next_conn_id},
 	rule::{InboundType, NetworkType},
@@ -116,16 +116,12 @@ pub struct SocksInbound {
 }
 
 #[async_trait]
-impl<R: Router> AbstractInbound<R> for SocksInbound {
+impl AbstractInbound for SocksInbound {
 	fn tag(&self) -> &str {
 		&self.opts.inbound_tag
 	}
 
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
-		self.listen_with_ready(cb, Default::default()).await
-	}
-
-	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		if !(1..=65535).contains(&self.max_packet_size) {
 			return Err(eyre::eyre!("SOCKS max_packet_size must be between 1 and 65535"));
 		}
@@ -152,7 +148,7 @@ impl<R: Router> AbstractInbound<R> for SocksInbound {
 			let _ = tx.send_replace(Some(local_addr));
 		}
 		info!(target: "wind_boot", "inbound '{}' [{:?}] ({local_addr}) listening", self.opts.inbound_tag, self.mode);
-		ready.signal();
+		let cb = start.ready();
 		// Track per-connection tasks so shutdown can wait for them instead of
 		// leaving in-flight sessions to be killed by runtime teardown. Each
 		// task also gets a child token so cancellation aborts the session
@@ -306,7 +302,7 @@ impl SocksInbound {
 }
 
 pub(crate) async fn dispatch_tcp(
-	cb: impl InboundCallback,
+	cb: InboundCallback,
 	ctx: FlowContext,
 	stream: impl AbstractTcpStream + 'static,
 	stats: Option<Arc<StatsCollector>>,
@@ -343,11 +339,11 @@ async fn negotiate_socks5(mut stream: TcpStream, opts: &SocksInboundOpt) -> eyre
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_session<C: InboundCallback>(
+async fn handle_session(
 	opts: Arc<SocksInboundOpt>,
 	mut stream: TcpStream,
 	client_addr: SocketAddr,
-	cb: C,
+	cb: InboundCallback,
 	protocol: SessionProtocol,
 	record_auth: impl Fn(&UserId) + Send + Sync,
 	max_packet_size: usize,

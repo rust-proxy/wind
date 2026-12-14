@@ -11,30 +11,33 @@ use async_trait::async_trait;
 use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Dispatcher, Router, flow::FlowContext, tcp::AbstractTcpStream, udp::UdpStream};
+use crate::InboundCallback;
 
-/// One-shot notification for an accept loop. The default value is a no-op
-/// for direct callers of `listen`.
-#[derive(Default)]
-pub struct InboundReady(Option<oneshot::Sender<Readiness>>);
+/// A listener gets its flow callback once its endpoint is ready.
+#[must_use = "call ready() after binding, or return the startup error"]
+pub struct InboundStart {
+	callback: InboundCallback,
+	ready: Option<oneshot::Sender<()>>,
+}
 
-impl InboundReady {
-	/// Signal only after the socket and protocol endpoint are usable.
-	pub fn signal(self) {
-		if let Some(tx) = self.0 {
-			let _ = tx.send(Readiness::Ready);
+impl InboundStart {
+	/// Start an independent listener without an application readiness observer.
+	pub fn standalone(callback: InboundCallback) -> Self {
+		Self { callback, ready: None }
+	}
+
+	/// Notify the supervisor once and take the cloneable flow callback.
+	pub fn ready(self) -> InboundCallback {
+		if let Some(tx) = self.ready {
+			let _ = tx.send(());
 		}
+		self.callback
 	}
 }
 
-enum Readiness {
-	Ready,
-	Unreported,
-}
-
 enum Startup {
-	Waiting(oneshot::Receiver<Readiness>),
-	Reported(Readiness),
+	Waiting(oneshot::Receiver<()>),
+	Ready,
 	Failed,
 }
 
@@ -48,17 +51,20 @@ pub struct RunningInbound {
 }
 
 impl RunningInbound {
-	pub(crate) fn spawn<R: Router>(
+	pub(crate) fn spawn(
 		ctx: &crate::AppContext,
-		inbound: Box<dyn AbstractInbound<R>>,
-		dispatcher: Dispatcher<R>,
+		inbound: Box<dyn AbstractInbound>,
+		callback: InboundCallback,
 		scope: Option<CancellationToken>,
 	) -> Self {
 		let tag = inbound.tag().to_owned();
 		let (tx, rx) = oneshot::channel();
 		let task_scope = scope.clone();
 		let task = ctx.tasks.spawn(async move {
-			let listen = inbound.listen_with_ready(&dispatcher, InboundReady(Some(tx)));
+			let listen = inbound.listen(InboundStart {
+				callback,
+				ready: Some(tx),
+			});
 			// Ordinary listeners own their graceful drain. Only early transport
 			// dependencies have a separate, independently cancellable scope.
 			if let Some(token) = task_scope {
@@ -91,7 +97,7 @@ impl RunningInbound {
 			let mut started = true;
 			for listener in &mut *all {
 				listener.check_exit(cx)?;
-				started &= matches!(listener.startup, Startup::Reported(_));
+				started &= matches!(listener.startup, Startup::Ready);
 			}
 			if started { Poll::Ready(Ok(())) } else { Poll::Pending }
 		})
@@ -108,10 +114,6 @@ impl RunningInbound {
 		.await
 	}
 
-	pub(crate) fn is_ready(&self) -> bool {
-		matches!(self.startup, Startup::Reported(Readiness::Ready))
-	}
-
 	fn check_exit(&mut self, cx: &mut Context<'_>) -> eyre::Result<()> {
 		// Poll the task first, then consume any notification it sent before
 		// exiting. A closed channel alone cannot tell us the cause of failure.
@@ -120,19 +122,29 @@ impl RunningInbound {
 			&& let Poll::Ready(result) = Pin::new(rx).poll(cx)
 		{
 			self.startup = match result {
-				Ok(status) => Startup::Reported(status),
-				Err(_) => Startup::Failed,
+				Ok(()) => Startup::Ready,
+				Err(_) => {
+					// A dropped start can no longer become ready. Stop a
+					// listener that kept running, but join it to preserve any
+					// bind error.
+					if exit.is_pending() {
+						self.task.abort();
+					}
+					Startup::Failed
+				}
 			};
 		}
 		let Poll::Ready(result) = exit else { return Ok(()) };
 		let cause = match result {
 			Ok(Err(error)) => error,
 			Ok(Ok(())) => eyre::eyre!("listen returned without cancellation"),
+			Err(error) if error.is_cancelled() && matches!(self.startup, Startup::Failed) => {
+				eyre::eyre!("listener dropped its startup handle without reporting readiness")
+			}
 			Err(error) => error.into(),
 		};
 		let phase = match self.startup {
-			Startup::Reported(Readiness::Ready) => "exited unexpectedly",
-			Startup::Reported(Readiness::Unreported) => "exited without reporting readiness",
+			Startup::Ready => "exited unexpectedly",
 			_ => "failed to start",
 		};
 		Err(cause.wrap_err(format!("inbound '{}' {phase}", self.tag)))
@@ -159,44 +171,17 @@ impl Drop for RunningInbound {
 /// An inbound listener that hands every connection to the provided callback.
 ///
 /// Implementations own the accept loop and must not return until the listener
-/// is shut down. The callback is a concrete `&Dispatcher<R>` (never a trait
-/// object), so the `R: Router` type parameter flows through from the App.
-///
-/// The trait stays object-safe via [`async_trait`] because an App stores a
-/// heterogeneous collection of inbounds as `Box<dyn AbstractInbound<R>>`.
+/// is shut down. Return setup errors directly. Once the endpoint is usable,
+/// call [`InboundStart::ready`] and clone the callback into connection tasks.
 #[async_trait]
-pub trait AbstractInbound<R: Router>: Send + Sync + 'static {
+pub trait AbstractInbound: Send + Sync + 'static {
 	/// Identifier used in startup and unexpected-exit errors.
 	fn tag(&self) -> &str {
 		std::any::type_name::<Self>()
 	}
 
 	/// Serve until cancelled.
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()>;
-
-	/// Override to signal readiness after binding. Legacy implementations
-	/// still run and are supervised, but cannot certify application readiness.
-	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: InboundReady) -> eyre::Result<()> {
-		if let Some(tx) = ready.0 {
-			let _ = tx.send(Readiness::Unreported);
-		}
-		self.listen(cb).await
-	}
-}
-
-/// Callback handed to an [`AbstractInbound`] for every accepted connection.
-///
-/// Not object-safe — inbounds always talk to a concrete [`Dispatcher<R>`].
-/// The TCP stream is passed by concrete type (no boxing), and `Clone` lets an
-/// inbound hand the callback to spawned tasks. Return-position `impl Future`
-/// with a `Send` bound keeps the futures spawnable without boxing.
-pub trait InboundCallback: Send + Sync + Clone + 'static {
-	fn handle_tcpstream(
-		&self,
-		ctx: FlowContext,
-		stream: impl AbstractTcpStream + 'static,
-	) -> impl Future<Output = eyre::Result<()>> + Send;
-	fn handle_udpstream(&self, ctx: FlowContext, udp_stream: UdpStream) -> impl Future<Output = eyre::Result<()>> + Send;
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()>;
 }
 
 /// Shared non-blocking admission for TCP listeners. Clone the same limit

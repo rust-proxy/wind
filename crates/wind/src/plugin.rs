@@ -14,7 +14,8 @@ use wind_base::{
 	tunnel::{TunnelTcpInbound, TunnelUdpInbound},
 };
 use wind_core::{
-	AbstractInbound, App, AppContext, Dispatcher, InboundHooks, Outbound, Plugin, RouteDecision, RouteRequest, Router,
+	AbstractInbound, App, AppContext, Dispatcher, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest,
+	Router,
 };
 use wind_naive::NaiveOutbound;
 use wind_socks::{action::SocksOutbound, inbound::SocksInbound};
@@ -37,21 +38,6 @@ impl Router for DefaultRouter {
 	}
 }
 
-/// The application-level router: a closed set of routing policies for the wind
-/// binary. Dispatched statically (hand-written `match`, no vtable).
-#[derive(Clone)]
-pub enum WindRouter {
-	Default(DefaultRouter),
-}
-
-impl Router for WindRouter {
-	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
-		match self {
-			Self::Default(router) => router.route(request).await,
-		}
-	}
-}
-
 /// Wind framework plugin that wires the configured runtime.
 ///
 /// SOCKS outbounds and their fixed tunnels are started before eager transport
@@ -67,8 +53,8 @@ impl WindPlugin {
 	}
 }
 
-impl Plugin<WindRouter> for WindPlugin {
-	async fn build(self, mut app: App<WindRouter>) -> eyre::Result<App<WindRouter>> {
+impl Plugin for WindPlugin {
+	async fn build(self, mut app: App) -> eyre::Result<App> {
 		let ctx = app.context().clone();
 		app = app.set_tls_sniffer(self.cfg.sniffer.clone());
 
@@ -92,7 +78,7 @@ impl Plugin<WindRouter> for WindPlugin {
 			{
 				let scope = ctx.child();
 				let inbound = bind_tunnel(tunnel, scope.token.clone())?;
-				let router = WindRouter::Default(DefaultRouter { default: name.clone() });
+				let router = DefaultRouter { default: name.clone() };
 				let mut dispatcher = Dispatcher::new(router, scope).with_tls_sniffer(self.cfg.sniffer.clone());
 				dispatcher.add_handler(name.clone(), outbound.clone());
 				app = app.own_running_inbound(dispatcher.with_outbound(name.clone())?.start_inbound(inbound));
@@ -161,9 +147,9 @@ impl Plugin<WindRouter> for WindPlugin {
 			}
 		}
 
-		let mut app = app.set_router(WindRouter::Default(DefaultRouter {
+		let mut app = app.set_router(DefaultRouter {
 			default: self.cfg.default_tag,
-		}));
+		});
 		for (name, handler) in handlers {
 			app = app.add_outbound(name, handler);
 		}
@@ -235,22 +221,18 @@ fn bind_tunnel_socket(
 }
 
 #[async_trait::async_trait]
-impl<R: Router> AbstractInbound<R> for BoundTunnel {
+impl AbstractInbound for BoundTunnel {
 	fn tag(&self) -> &str {
 		match self {
-			Self::Tcp(inbound) => <TunnelTcpInbound as AbstractInbound<R>>::tag(inbound),
-			Self::Udp(inbound) => <TunnelUdpInbound as AbstractInbound<R>>::tag(inbound),
+			Self::Tcp(inbound) => inbound.tag(),
+			Self::Udp(inbound) => inbound.tag(),
 		}
 	}
 
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
-		self.listen_with_ready(cb, Default::default()).await
-	}
-
-	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		match self {
-			Self::Tcp(inbound) => inbound.listen_with_ready(cb, ready).await,
-			Self::Udp(inbound) => inbound.listen_with_ready(cb, ready).await,
+			Self::Tcp(inbound) => inbound.listen(start).await,
+			Self::Udp(inbound) => inbound.listen(start).await,
 		}
 	}
 }
@@ -489,7 +471,7 @@ outbounds:
 			socks.local_addr()?
 		);
 		let config = ResolvedConfig::try_from(serde_yaml::from_str::<crate::conf::persistent::PersistentConfig>(&config)?)?;
-		let app = App::<WindRouter>::new();
+		let app = App::new();
 		let ctx = app.context().clone();
 		drop(reservation);
 		{
@@ -538,10 +520,10 @@ outbounds:
 	}
 
 	#[tokio::test]
-	async fn wind_router_forwards_to_configured_default() {
-		let router = WindRouter::Default(DefaultRouter {
+	async fn default_router_forwards_to_configured_outbound() {
+		let router = DefaultRouter {
 			default: "main".to_string(),
-		});
+		};
 		let ctx = FlowContext {
 			target: TargetAddr::Domain("example.com".into(), 443),
 			network: NetworkType::Tcp,

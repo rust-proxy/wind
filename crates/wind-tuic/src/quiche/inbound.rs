@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info};
-use wind_core::{InboundHooks, Router, dispatcher::Dispatcher, inbound::AbstractInbound};
+use wind_core::{AbstractInbound, InboundHooks, InboundStart};
 use wind_quic::{
 	QuicConnection as _, ServerTlsConfig,
 	quiche::{CertStore, bind_server_with_socket},
@@ -140,16 +140,12 @@ impl TuicheInbound {
 }
 
 #[async_trait]
-impl<R: Router> AbstractInbound<R> for TuicheInbound {
+impl AbstractInbound for TuicheInbound {
 	fn tag(&self) -> &str {
 		&self.inbound_tag
 	}
 
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
-		self.listen_with_ready(cb, Default::default()).await
-	}
-
-	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		info!("Starting wind-tuic (quiche) inbound on {}", self.listen_addr);
 
 		let tls = ServerTlsConfig::from_pem_paths(self.cert_path.clone(), self.private_key_path.clone());
@@ -170,7 +166,7 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
 			let _ = tx.send_replace(Some(acceptor.local_addr()));
 		}
 
-		ready.signal();
+		let cb = start.ready();
 		// Root of every per-connection token: cancelling `self.cancel` (e.g.
 		// from a ctrl-c handler via `TuicheInboundBuilder::cancel_token`)
 		// stops the accept loop *and* winds down every spawned connection

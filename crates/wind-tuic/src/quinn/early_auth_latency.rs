@@ -225,7 +225,7 @@ async fn measure() {
 		proxy.await.unwrap();
 		ctx.token.cancel();
 	};
-	let (result, ()) = tokio::join!(inbound.listen(&dispatcher), exercise);
+	let (result, ()) = tokio::join!(inbound.listen(InboundStart::standalone(dispatcher.into_callback())), exercise);
 	result.unwrap();
 	ctx.tasks.close();
 	ctx.tasks.wait().await;

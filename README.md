@@ -107,7 +107,9 @@ Set `upload_bytes_per_second` and `download_bytes_per_second` independently. Bot
 
 Configure [TLS ClientHello inspection](docs/tls-sniffer.md) to use the inner server name for routing or destination overrides.
 
-For library callers, `App::run_with_ready` invokes its callback only after every listener signals readiness through `AbstractInbound::listen_with_ready`. Wind still supervises legacy inbounds that implement only `listen`, but including one prevents the callback from firing.
+Implement [`AbstractInbound::listen(&self, start: InboundStart)`](crates/wind-core/src/inbound.rs) and return any startup error directly. Once the endpoint can accept traffic, `let callback = start.ready()` signals readiness and gives the listener a cloneable `InboundCallback` for submitting TCP streams and UDP sessions.
+
+[`App::run_with_ready`](crates/wind-core/tests/inbound_callback.rs) invokes its callback once every listener has signalled readiness. For a [standalone listener](crates/wind-core/src/dispatcher.rs), call `inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await`.
 
 Library callers using `wind-socks` directly can choose a listener mode with `SocksInbound::with_mode` (`SocksInbound::new` defaults to SOCKS5).
 

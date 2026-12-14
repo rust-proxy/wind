@@ -5,8 +5,8 @@
 //! [`Plugin`]s, then [`App::run`] wires a [`Dispatcher`], spawns every inbound,
 //! and drives traffic reporting and graceful shutdown.
 //!
-//! The `App` is generic over the concrete [`Router`] type so the router is
-//! dispatched statically (no vtable). Transparent wrappers forward the complete
+//! [`App::set_router`] captures the concrete [`Router`] for dispatch without
+//! exposing its type to plugins or listeners. Wrappers forward the full
 //! [`RouteRequest`](crate::RouteRequest) and [`RouteDecision`](crate::RouteDecision).
 //!
 //! Inbounds are supplied as factory closures so the finalized [`InboundHooks`]
@@ -21,11 +21,27 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{error, info, warn};
 
 use crate::{
-	AbstractInbound, AppContext, Dispatcher, Outbound, Router, RunningInbound,
+	AbstractInbound, AppContext, Dispatcher, InboundCallback, Outbound, Router, RunningInbound,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, UserTraffic},
 };
 
-type InboundFactory<R> = Box<dyn FnOnce(InboundHooks, Arc<AppContext>) -> Box<dyn AbstractInbound<R>> + Send>;
+type InboundFactory = Box<dyn FnOnce(InboundHooks, Arc<AppContext>) -> Box<dyn AbstractInbound> + Send>;
+
+#[derive(Default)]
+struct Registry {
+	outbounds: HashMap<String, Arc<dyn Outbound>>,
+	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
+	factories: Vec<(Option<String>, InboundFactory)>,
+}
+
+struct BoundInbounds {
+	// Keep the router and all registered outbounds alive even when only
+	// independently started listeners are running.
+	routed: InboundCallback,
+	factories: Vec<(Option<InboundCallback>, InboundFactory)>,
+}
+
+type BindInbounds = Box<dyn FnOnce(Registry) -> eyre::Result<BoundInbounds> + Send>;
 
 /// How long [`App::run`] waits for in-flight tasks after cancelling the context
 /// token, unless overridden with [`App::set_shutdown_timeout`].
@@ -37,17 +53,15 @@ const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The `build` method is async so plugins can perform I/O (DNS, QUIC
 /// handshakes, etc.) during construction.  It is called once, immediately
 /// inside [`App::add_plugin`].
-pub trait Plugin<R: Router> {
-	fn build(self, app: App<R>) -> impl Future<Output = eyre::Result<App<R>>> + Send;
+pub trait Plugin {
+	fn build(self, app: App) -> impl Future<Output = eyre::Result<App>> + Send;
 }
 
 /// The runtime builder. Construct with [`App::new`], register everything, then
 /// [`App::run`].
-pub struct App<R: Router> {
+pub struct App {
 	ctx: Arc<AppContext>,
-	outbounds: HashMap<String, Arc<dyn Outbound>>,
-	router: Option<R>,
-	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
+	bind_inbounds: Option<BindInbounds>,
 	conn_hooks: Vec<Arc<dyn ConnectionHooks>>,
 	traffic_sink: Option<Arc<dyn TrafficSink>>,
 	/// Externally-owned collector shared with e.g. a REST API. When set, the
@@ -57,30 +71,28 @@ pub struct App<R: Router> {
 	flush_interval: Duration,
 	sample_interval: Duration,
 	shutdown_timeout: Duration,
-	inbounds: Vec<(Option<String>, InboundFactory<R>)>,
+	registry: Registry,
 	running_inbounds: Vec<RunningInbound>,
 }
 
-impl<R: Router> Default for App<R> {
+impl Default for App {
 	fn default() -> Self {
 		Self::new()
 	}
 }
 
-impl<R: Router> App<R> {
+impl App {
 	pub fn new() -> Self {
 		Self {
 			ctx: Arc::new(AppContext::default()),
-			outbounds: HashMap::new(),
-			router: None,
-			sniffer: None,
+			bind_inbounds: None,
 			conn_hooks: Vec::new(),
 			traffic_sink: None,
 			stats_collector: None,
 			flush_interval: Duration::from_secs(60),
 			sample_interval: InboundHooks::default().sample_interval,
 			shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
-			inbounds: Vec::new(),
+			registry: Registry::default(),
 			running_inbounds: Vec::new(),
 		}
 	}
@@ -92,7 +104,7 @@ impl<R: Router> App<R> {
 		&self.ctx
 	}
 
-	pub async fn add_plugin(self, plugin: impl Plugin<R>) -> eyre::Result<Self> {
+	pub async fn add_plugin(self, plugin: impl Plugin) -> eyre::Result<Self> {
 		let ctx = self.ctx.clone();
 		let timeout = self.shutdown_timeout;
 		let traffic = self.traffic_sink.clone().zip(self.stats_collector.clone());
@@ -107,17 +119,38 @@ impl<R: Router> App<R> {
 	}
 
 	pub fn add_outbound(mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> Self {
-		self.outbounds.insert(name.into(), handler);
+		self.registry.outbounds.insert(name.into(), handler);
 		self
 	}
 
 	pub fn set_tls_sniffer(mut self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) -> Self {
-		self.sniffer = sniffer;
+		self.registry.sniffer = sniffer;
 		self
 	}
 
-	pub fn set_router(mut self, router: R) -> Self {
-		self.router = Some(router);
+	/// Bind the final set of outbounds and listeners at startup, independent
+	/// of the order in which plugins register them.
+	pub fn set_router(mut self, router: impl Router) -> Self {
+		let ctx = self.ctx.clone();
+		self.bind_inbounds = Some(Box::new(move |registry| {
+			let mut dispatcher = Dispatcher::new(router, ctx).with_tls_sniffer(registry.sniffer);
+			for (name, handler) in registry.outbounds {
+				dispatcher.add_handler(name, handler);
+			}
+			// Validate every explicit binding before invoking any factory.
+			let mut factories = Vec::with_capacity(registry.factories.len());
+			for (outbound, factory) in registry.factories {
+				let fixed = match outbound {
+					Some(name) => Some(dispatcher.with_outbound(name)?.into_callback()),
+					None => None,
+				};
+				factories.push((fixed, factory));
+			}
+			Ok(BoundInbounds {
+				routed: dispatcher.into_callback(),
+				factories,
+			})
+		}));
 		self
 	}
 
@@ -177,23 +210,22 @@ impl<R: Router> App<R> {
 	/// shared connection hooks, traffic accounting and the runtime context.
 	pub fn add_inbound_with<I, F>(mut self, factory: F) -> Self
 	where
-		I: AbstractInbound<R> + Send + Sync + 'static,
+		I: AbstractInbound,
 		F: FnOnce(InboundHooks, Arc<AppContext>) -> I + Send + 'static,
 	{
-		self.inbounds.push((
-			None,
-			Box::new(move |hooks, ctx| Box::new(factory(hooks, ctx)) as Box<dyn AbstractInbound<R>>),
-		));
+		self.registry
+			.factories
+			.push((None, Box::new(move |hooks, ctx| Box::new(factory(hooks, ctx)))));
 		self
 	}
 
 	/// Bind this inbound to an exact outbound, without consulting the router.
 	pub fn add_inbound_with_outbound<I, F>(mut self, outbound: impl Into<String>, factory: F) -> Self
 	where
-		I: AbstractInbound<R>,
+		I: AbstractInbound,
 		F: FnOnce(InboundHooks, Arc<AppContext>) -> I + Send + 'static,
 	{
-		self.inbounds.push((
+		self.registry.factories.push((
 			Some(outbound.into()),
 			Box::new(move |hooks, ctx| Box::new(factory(hooks, ctx))),
 		));
@@ -215,9 +247,8 @@ impl<R: Router> App<R> {
 		self.run_with_ready(|| {}).await
 	}
 
-	/// Like [`Self::run`], invoking `on_ready` once all listeners have
-	/// explicitly reported readiness. Legacy listeners implementing only
-	/// [`AbstractInbound::listen`] run normally but suppress the notification.
+	/// Like [`Self::run`], invoking `on_ready` once every listener has called
+	/// [`InboundStart::ready`](crate::InboundStart::ready).
 	pub async fn run_with_ready(mut self, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
 		let ctx = self.ctx.clone();
 		let _guard = ctx.token.clone().drop_guard();
@@ -274,16 +305,14 @@ impl<R: Router> App<R> {
 	async fn serve(self, running: &mut Vec<RunningInbound>, on_ready: impl FnOnce() + Send) -> eyre::Result<()> {
 		let Self {
 			ctx,
-			outbounds,
-			router,
-			sniffer,
+			bind_inbounds,
 			conn_hooks,
 			stats_collector,
 			sample_interval,
-			inbounds,
+			registry,
 			..
 		} = self;
-		let router = router.ok_or_else(|| eyre::eyre!("App::run: no router set"))?;
+		let bind = bind_inbounds.ok_or_else(|| eyre::eyre!("App::run: no router set"))?;
 
 		// Finalize the hooks bundle from the registered pieces.
 		let connection = match conn_hooks.len() {
@@ -297,31 +326,17 @@ impl<R: Router> App<R> {
 			sample_interval,
 		};
 
-		let mut dispatcher = Dispatcher::new(router, ctx.clone()).with_tls_sniffer(sniffer);
-		for (name, handler) in &outbounds {
-			dispatcher.add_handler(name.clone(), handler.clone());
-		}
-		// Validate all explicit references before spawning any application
-		// task.
-		for (outbound, _) in &inbounds {
-			if let Some(name) = outbound {
-				dispatcher.with_outbound(name.clone())?;
-			}
-		}
-
+		let inbounds = bind(registry)?;
 		// Start in registration order, supervising early dependencies too.
 		RunningInbound::wait_for_startup(running).await?;
-		for (outbound, factory) in inbounds {
+		for (fixed, factory) in inbounds.factories {
+			let callback = fixed.unwrap_or_else(|| inbounds.routed.clone());
 			let inbound = factory(hooks.clone(), ctx.clone());
-			let dispatcher = match outbound {
-				Some(name) => dispatcher.with_outbound(name)?,
-				None => dispatcher.clone(),
-			};
-			running.push(RunningInbound::spawn(&ctx, inbound, dispatcher, None));
+			running.push(RunningInbound::spawn(&ctx, inbound, callback, None));
 			RunningInbound::wait_for_startup(running).await?;
 		}
 
-		if running.iter().all(RunningInbound::is_ready) && !ctx.token.is_cancelled() {
+		if !ctx.token.is_cancelled() {
 			on_ready();
 		}
 		RunningInbound::wait_for_exit(running).await
@@ -492,7 +507,7 @@ mod tests {
 	use tokio::sync::Notify;
 
 	use super::*;
-	use crate::{RouteDecision, RouteRequest, UserId, UserTraffic};
+	use crate::{InboundStart, RouteDecision, RouteRequest, UserId, UserTraffic};
 
 	/// Minimal router for unit tests — rejects everything.
 	struct StubRouter;
@@ -591,19 +606,15 @@ mod tests {
 	}
 
 	#[async_trait]
-	impl AbstractInbound<StubRouter> for SamplingInbound {
-		async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+	impl AbstractInbound for SamplingInbound {
+		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+			start.ready();
 			self.ctx.token.cancelled().await;
 			self.release.notified().await;
 			let user = UserId::from("alice");
 			self.stats.record_bytes(&user, 41, 73);
 			self.stats.record_request(&user);
 			Ok(())
-		}
-
-		async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, ready: crate::InboundReady) -> eyre::Result<()> {
-			ready.signal();
-			self.listen(cb).await
 		}
 	}
 
@@ -669,21 +680,17 @@ mod tests {
 	async fn shutdown_flush_preserves_startup_and_listener_errors() {
 		struct FailingInbound(Option<tokio_util::sync::CancellationToken>);
 		#[async_trait]
-		impl AbstractInbound<StubRouter> for FailingInbound {
+		impl AbstractInbound for FailingInbound {
 			fn tag(&self) -> &str {
 				"failing"
 			}
 
-			async fn listen(&self, _: &Dispatcher<StubRouter>) -> eyre::Result<()> {
-				eyre::bail!("listener error")
-			}
-
-			async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, ready: crate::InboundReady) -> eyre::Result<()> {
+			async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 				if let Some(trigger) = &self.0 {
-					ready.signal();
+					start.ready();
 					trigger.cancelled().await;
 				}
-				self.listen(cb).await
+				eyre::bail!("listener error")
 			}
 		}
 
@@ -727,8 +734,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn plugin_rollback_flushes_after_early_writers_exit() {
 		struct BrokenPlugin(Arc<StatsCollector>);
-		impl Plugin<StubRouter> for BrokenPlugin {
-			async fn build(self, app: App<StubRouter>) -> eyre::Result<App<StubRouter>> {
+		impl Plugin for BrokenPlugin {
+			async fn build(self, app: App) -> eyre::Result<App> {
 				let token = app.context().token.clone();
 				app.context().tasks.spawn(async move {
 					token.cancelled().await;
@@ -872,8 +879,9 @@ mod tests {
 	struct CaptureInbound(tokio_util::sync::CancellationToken);
 
 	#[async_trait]
-	impl AbstractInbound<StubRouter> for CaptureInbound {
-		async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+	impl AbstractInbound for CaptureInbound {
+		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+			start.ready();
 			self.0.cancelled().await;
 			Ok(())
 		}
@@ -885,22 +893,18 @@ mod tests {
 	}
 
 	#[async_trait]
-	impl AbstractInbound<StubRouter> for ExitingInbound {
+	impl AbstractInbound for ExitingInbound {
 		fn tag(&self) -> &str {
 			"test-listener"
 		}
 
-		async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+			start.ready();
 			self.exit.cancelled().await;
 			if self.fail {
 				eyre::bail!("accept loop failed");
 			}
 			Ok(())
-		}
-
-		async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, ready: crate::InboundReady) -> eyre::Result<()> {
-			ready.signal();
-			self.listen(cb).await
 		}
 	}
 
@@ -934,15 +938,11 @@ mod tests {
 		}
 
 		#[async_trait]
-		impl AbstractInbound<StubRouter> for StartingInbound {
-			async fn listen(&self, _cb: &Dispatcher<StubRouter>) -> eyre::Result<()> {
+		impl AbstractInbound for StartingInbound {
+			async fn listen(&self, _start: InboundStart) -> eyre::Result<()> {
 				self.trigger.cancel();
 				self.ctx.token.cancelled().await;
 				Ok(())
-			}
-
-			async fn listen_with_ready(&self, cb: &Dispatcher<StubRouter>, _ready: crate::InboundReady) -> eyre::Result<()> {
-				self.listen(cb).await
 			}
 		}
 
@@ -987,7 +987,7 @@ mod tests {
 	/// Run an `App` in a spawned task, wait until its inbound factory ran (so
 	/// the finalized hooks are captured), then cancel the context token to
 	/// unwind `run`. Returns the captured hooks.
-	async fn run_and_capture_hooks(app: App<StubRouter>) -> InboundHooks {
+	async fn run_and_capture_hooks(app: App) -> InboundHooks {
 		let captured: Arc<Mutex<Option<InboundHooks>>> = Arc::new(Mutex::new(None));
 		let captured_for_factory = captured.clone();
 		let app = app.add_inbound_with(move |hooks, ctx| {
@@ -1058,7 +1058,7 @@ mod tests {
 
 	#[test]
 	fn default_intervals_and_timeout() {
-		let app = App::<StubRouter>::new();
+		let app = App::new();
 		assert_eq!(app.sample_interval, Duration::from_secs(60));
 		assert_eq!(app.flush_interval, Duration::from_secs(60));
 		assert_eq!(app.shutdown_timeout, Duration::from_secs(10));
@@ -1122,7 +1122,7 @@ mod tests {
 
 	/// An app whose traffic is collected into `stats` and reported to `sink`,
 	/// with the periodic flush pushed far out so only the shutdown flush runs.
-	fn app_with_traffic(stats: Arc<StatsCollector>, sink: Arc<FlakySink>) -> App<StubRouter> {
+	fn app_with_traffic(stats: Arc<StatsCollector>, sink: Arc<FlakySink>) -> App {
 		App::new()
 			.set_router(StubRouter)
 			.set_stats_collector(stats)

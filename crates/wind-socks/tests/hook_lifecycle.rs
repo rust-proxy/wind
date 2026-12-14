@@ -19,7 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, ConnInfo, ConnectDecision, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, UserId,
+	AbstractInbound, ConnInfo, ConnectDecision, Dispatcher, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow,
+	Router, UserId,
 	hooks::{ConnectionHooks, InboundHooks},
 	tcp::AbstractTcpStream,
 	udp::UdpStream,
@@ -143,7 +144,7 @@ async fn spawn_inbound(
 	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
 	dispatcher.add_handler("default", Arc::new(ParkOutbound));
 	let inbound = SocksInbound::new(opts, cancel.clone());
-	let handle = tokio::spawn(async move { inbound.listen(&dispatcher).await });
+	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
 
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	(addr, cancel, log, handle)
@@ -252,7 +253,7 @@ async fn rejected_connection_reports_only_the_connect_hook() {
 	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
 	dispatcher.add_handler("default", Arc::new(ParkOutbound));
 	let inbound = SocksInbound::new(opts, cancel.clone());
-	let handle = tokio::spawn(async move { inbound.listen(&dispatcher).await });
+	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
 	tokio::time::sleep(Duration::from_millis(200)).await;
 
 	let _client = TcpStream::connect(addr).await.unwrap();

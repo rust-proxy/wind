@@ -21,13 +21,13 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, warn};
 use wind_core::{
-	AbstractInbound, Dispatcher, FlowContext, InboundCallback, Protocol as WProtocol, Router,
+	AbstractInbound, FlowContext, InboundCallback, InboundStart, Protocol as WProtocol,
 	rule::NetworkType,
 	types::TargetAddr,
 	udp::{UdpPacket, UdpStream},
 };
 #[cfg(test)]
-use wind_core::{Outbound, RouteDecision, RouteRequest};
+use wind_core::{Dispatcher, Outbound, RouteDecision, RouteRequest, Router};
 
 static NEXT_ASSOC_ID: AtomicU16 = AtomicU16::new(0);
 
@@ -105,18 +105,14 @@ impl TunnelTcpInbound {
 }
 
 #[async_trait]
-impl<R: Router> AbstractInbound<R> for TunnelTcpInbound {
+impl AbstractInbound for TunnelTcpInbound {
 	fn tag(&self) -> &str {
 		&self.tag
 	}
 
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
-		self.listen_with_ready(cb, Default::default()).await
-	}
-
-	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		let listen_addr = self.local_addr()?;
-		ready.signal();
+		let cb = start.ready();
 		info!(
 			"[tunnel-tcp] listening on {listen} -> {remote:?}",
 			listen = listen_addr,
@@ -263,7 +259,7 @@ impl TunnelUdpInbound {
 		self
 	}
 
-	async fn listen_peer<R: Router>(&self, cb: &Dispatcher<R>, peer: SocketAddr, local_port: u16) -> eyre::Result<()> {
+	async fn listen_peer(&self, cb: InboundCallback, peer: SocketAddr, local_port: u16) -> eyre::Result<()> {
 		let (to_out, from_local) = tokio::sync::mpsc::channel(64);
 		let (to_local, mut from_out) = tokio::sync::mpsc::channel::<UdpPacket>(64);
 		let ctx = FlowContext {
@@ -307,18 +303,14 @@ impl TunnelUdpInbound {
 }
 
 #[async_trait]
-impl<R: Router> AbstractInbound<R> for TunnelUdpInbound {
+impl AbstractInbound for TunnelUdpInbound {
 	fn tag(&self) -> &str {
 		&self.tag
 	}
 
-	async fn listen(&self, cb: &Dispatcher<R>) -> eyre::Result<()> {
-		self.listen_with_ready(cb, Default::default()).await
-	}
-
-	async fn listen_with_ready(&self, cb: &Dispatcher<R>, ready: wind_core::InboundReady) -> eyre::Result<()> {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
 		let listen_addr = self.local_addr()?;
-		ready.signal();
+		let cb = start.ready();
 		if let Some(peer) = self.peer {
 			return self.listen_peer(cb, peer, listen_addr.port()).await;
 		}
@@ -580,10 +572,10 @@ mod tests {
 	}
 
 	/// Build a dispatcher wired to the given test handler.
-	fn dispatcher(handler: TestHandler) -> Dispatcher<ForwardRouter> {
+	fn standalone(handler: TestHandler) -> InboundStart {
 		let mut d = Dispatcher::new(ForwardRouter, Default::default());
 		d.add_handler("default", Arc::new(handler));
-		d
+		InboundStart::standalone(d.into_callback())
 	}
 
 	// ── TCP tunnel tests ──────────────────────────────────────────────────
@@ -602,7 +594,7 @@ mod tests {
 				TunnelTcpInbound::bind("127.0.0.1:0".parse()?, ("example.com".into(), 80), cancel.clone())?
 			};
 			let addr = inbound.local_addr()?;
-			let task = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Reject)).await });
+			let task = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Reject)).await });
 			assert_ne!(addr.port(), 0);
 			let _stream = tokio::net::TcpStream::connect(addr).await?;
 			cancel.cancel();
@@ -617,7 +609,7 @@ mod tests {
 		let inbound = TunnelTcpInbound::bind("127.0.0.1:0".parse().unwrap(), ("example.com".into(), 80), cancel).unwrap();
 		let addr = inbound.local_addr().unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Reject)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Reject)).await });
 
 		let stream = tokio::net::TcpStream::connect(addr).await;
 		assert!(stream.is_ok(), "must be able to connect to tunnel tcp listener");
@@ -631,7 +623,7 @@ mod tests {
 		let inbound = TunnelTcpInbound::bind("127.0.0.1:0".parse().unwrap(), ("google.com".into(), 443), cancel).unwrap();
 		let addr = inbound.local_addr().unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Record(targets_for_handler))).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Record(targets_for_handler))).await });
 		let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
 		// Write something so the handler can read/drain.
 		stream.write_all(b"hello").await.unwrap();
@@ -650,7 +642,7 @@ mod tests {
 		let inbound = TunnelTcpInbound::bind("127.0.0.1:0".parse().unwrap(), ("example.com".into(), 80), cancel).unwrap();
 		let addr = inbound.local_addr().unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Echo)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Echo)).await });
 		let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
 		stream.write_all(b"ping").await.unwrap();
 		stream.shutdown().await.unwrap();
@@ -668,7 +660,7 @@ mod tests {
 		let inbound = TunnelTcpInbound::bind("127.0.0.1:0".parse().unwrap(), ("multi.test".into(), 8080), cancel).unwrap();
 		let addr = inbound.local_addr().unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Record(targets_for_handler))).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Record(targets_for_handler))).await });
 		for _ in 0..5 {
 			let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
 			stream.write_all(b"x").await.unwrap();
@@ -688,7 +680,7 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let inbound = TunnelTcpInbound::bind("127.0.0.1:0".parse().unwrap(), ("127.0.0.1".into(), 9), cancel.clone()).unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Reject)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Reject)).await });
 
 		tokio::time::sleep(Duration::from_millis(100)).await;
 		cancel.cancel();
@@ -706,7 +698,7 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let inbound = TunnelTcpInbound::bind("[::1]:0".parse().unwrap(), ("ipv6.test".into(), 443), cancel).unwrap();
 		let addr = inbound.local_addr().unwrap();
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Reject)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Reject)).await });
 
 		let stream = tokio::net::TcpStream::connect(addr).await;
 		assert!(stream.is_ok(), "must connect on IPv6 loopback");
@@ -720,7 +712,7 @@ mod tests {
 		let addr = free_udp_addr();
 		let inbound = TunnelUdpInbound::new(addr, ("example.com".into(), 53), Duration::from_secs(60), cancel).unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Reject)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Reject)).await });
 		tokio::time::sleep(Duration::from_millis(50)).await;
 
 		// Send a UDP packet → should reach the tunnel (handler rejects, but
@@ -736,7 +728,7 @@ mod tests {
 		let addr = free_udp_addr();
 		let inbound = TunnelUdpInbound::new(addr, ("echo.test".into(), 53), Duration::from_secs(60), cancel).unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::UdpEcho)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::UdpEcho)).await });
 		tokio::time::sleep(Duration::from_millis(50)).await;
 
 		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -758,7 +750,7 @@ mod tests {
 		let addr = free_udp_addr();
 		let inbound = TunnelUdpInbound::new(addr, ("multi.test".into(), 53), Duration::from_secs(60), cancel).unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::UdpEcho)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::UdpEcho)).await });
 		tokio::time::sleep(Duration::from_millis(50)).await;
 
 		// Two clients from different source ports → two separate sessions.
@@ -793,12 +785,12 @@ mod tests {
 		)
 		.unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Reject)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Reject)).await });
 
 		tokio::time::sleep(Duration::from_millis(100)).await;
 		cancel.cancel();
 
-		let _result = tokio::time::timeout(Duration::from_secs(5), _join)
+		tokio::time::timeout(Duration::from_secs(5), _join)
 			.await
 			.expect("timed out")
 			.expect("join error")
@@ -850,7 +842,7 @@ mod tests {
 		)
 		.unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Count(count_for_handler))).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Count(count_for_handler))).await });
 		tokio::time::sleep(Duration::from_millis(50)).await;
 
 		// First client: sends packet, handler processes it, session stays.
@@ -879,7 +871,7 @@ mod tests {
 
 		let inbound = TunnelUdpInbound::new(addr, ("stall.test".into(), 53), Duration::from_secs(60), cancel).unwrap();
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::Stall)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::Stall)).await });
 		tokio::time::sleep(Duration::from_millis(50)).await;
 
 		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -916,7 +908,7 @@ mod tests {
 		// Reach the ceiling with real sockets instead of thousands of them.
 		inbound.max_sessions = 2;
 
-		let _join = tokio::spawn(async move { inbound.listen(&dispatcher(TestHandler::UdpEcho)).await });
+		let _join = tokio::spawn(async move { inbound.listen(standalone(TestHandler::UdpEcho)).await });
 		tokio::time::sleep(Duration::from_millis(50)).await;
 
 		let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();

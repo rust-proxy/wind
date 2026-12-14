@@ -405,7 +405,8 @@ struct TestConfig {
 #[cfg(test)]
 async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> eyre::Result<()> {
 	use wind_core::{
-		Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, inbound::AbstractInbound, tcp::AbstractTcpStream,
+		Dispatcher, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, inbound::AbstractInbound,
+		tcp::AbstractTcpStream,
 	};
 
 	let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -484,15 +485,15 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 	let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
 	dispatcher.add_handler("default", Arc::new(TestManager) as Arc<dyn Outbound>);
 
-	let dispatcher_for_tuic = dispatcher.clone();
+	let callback = dispatcher.into_callback();
+	let tuic_callback = callback.clone();
 	ctx.tasks.spawn(async move {
-		tuic_inbound.listen(&dispatcher_for_tuic).await?;
+		tuic_inbound.listen(InboundStart::standalone(tuic_callback)).await?;
 		eyre::Ok(())
 	});
 
-	let dispatcher_for_socks = dispatcher.clone();
 	ctx.tasks.spawn(async move {
-		socks_inbound.listen(&dispatcher_for_socks).await?;
+		socks_inbound.listen(InboundStart::standalone(callback)).await?;
 		eyre::Ok(())
 	});
 

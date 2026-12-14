@@ -11,8 +11,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 use wind_core::{
-	AbstractInbound, Dispatcher, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, tcp::AbstractTcpStream,
-	udp::UdpStream,
+	AbstractInbound, Dispatcher, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
+	tcp::AbstractTcpStream, udp::UdpStream,
 };
 use wind_socks::inbound::{SocksInbound, SocksInboundOpt};
 
@@ -64,7 +64,7 @@ async fn spawn_inbound(cancel: CancellationToken) -> (SocketAddr, tokio::task::J
 	let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
 	dispatcher.add_handler("default", Arc::new(ParkOutbound));
 	let inbound = SocksInbound::new(opts, cancel);
-	let handle = tokio::spawn(async move { inbound.listen(&dispatcher).await });
+	let handle = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
 
 	// Let the loop bind and reach `accept()`.
 	tokio::time::sleep(Duration::from_millis(200)).await;

@@ -1,0 +1,201 @@
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use tokio::{
+	io::{AsyncReadExt, AsyncWriteExt, duplex},
+	sync::{Notify, mpsc},
+	time::timeout,
+};
+use wind_core::{
+	AbstractInbound, App, AppContext, BoxTcpStream, Dispatcher, FlowContext, InboundStart, Outbound, Plugin, Protocol,
+	RouteDecision, RouteRequest, RoutedFlow, Router,
+	rule::NetworkType,
+	types::TargetAddr,
+	udp::{UdpPacket, UdpStream},
+};
+
+fn flow(network: NetworkType, port: u16) -> FlowContext {
+	FlowContext {
+		target: TargetAddr::IPv4(Ipv4Addr::LOCALHOST, port),
+		network,
+		source: None,
+		inbound_tag: "probe".into(),
+		protocol: Protocol::Socks5,
+		user: Some("alice".into()),
+		inbound_port: None,
+		inbound_type: None,
+	}
+}
+
+struct Probe {
+	ctx: Arc<AppContext>,
+	ready: Arc<Notify>,
+}
+
+#[async_trait]
+impl AbstractInbound for Probe {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+		let callback = start.ready();
+		self.ready.notified().await;
+		let tcp = callback.clone();
+		let (mut client, stream) = duplex(8);
+		let (input, rx) = mpsc::channel(1);
+		let (tx, mut replies) = mpsc::channel(1);
+		let tcp_task = self
+			.ctx
+			.tasks
+			.spawn(async move { tcp.handle_tcpstream(flow(NetworkType::Tcp, 80), stream).await });
+		let udp_task = self.ctx.tasks.spawn(async move {
+			callback
+				.handle_udpstream(flow(NetworkType::Udp, 0), UdpStream { tx, rx })
+				.await
+		});
+
+		client.write_all(b"tcp").await?;
+		let target = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 53);
+		input
+			.send(UdpPacket {
+				source: None,
+				target: target.clone(),
+				payload: "udp".into(),
+			})
+			.await?;
+		let mut reply = [0; 3];
+		client.read_exact(&mut reply).await?;
+		assert_eq!(&reply, b"tcp");
+		let packet = replies.recv().await.unwrap();
+		assert_eq!(packet.target, target);
+		assert_eq!(packet.payload, "udp");
+		tcp_task.await??;
+		udp_task.await??;
+		self.ctx.token.cancel();
+		Ok(())
+	}
+}
+
+struct Idle(Arc<AppContext>);
+
+#[async_trait]
+impl AbstractInbound for Idle {
+	async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+		start.ready();
+		self.0.token.cancelled().await;
+		Ok(())
+	}
+}
+
+struct Listeners(Arc<Notify>);
+
+impl Plugin for Listeners {
+	async fn build(self, app: App) -> eyre::Result<App> {
+		Ok(app
+			.add_inbound_with_outbound("echo", |_, ctx| Idle(ctx))
+			.add_inbound_with(move |_, ctx| Probe { ctx, ready: self.0 }))
+	}
+}
+
+struct Policy;
+
+impl Router for Policy {
+	async fn route(&self, request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		let ctx = request.context();
+		assert_eq!(ctx.inbound_tag.as_ref(), "probe");
+		assert_eq!(ctx.user, Some("alice".into()));
+		let port = if ctx.is_tcp() { 80 } else { 53 };
+		assert_eq!(ctx.target, TargetAddr::IPv4(Ipv4Addr::LOCALHOST, port));
+		Ok(RouteDecision::forward("echo"))
+	}
+}
+
+struct Echo;
+
+#[async_trait]
+impl Outbound for Echo {
+	async fn handle_tcp(&self, _: RoutedFlow, mut stream: BoxTcpStream) -> eyre::Result<()> {
+		let mut data = [0; 3];
+		stream.read_exact(&mut data).await?;
+		stream.write_all(&data).await?;
+		Ok(())
+	}
+
+	async fn handle_udp(&self, flow: RoutedFlow, mut stream: UdpStream) -> eyre::Result<()> {
+		let packet = stream.rx.recv().await.unwrap();
+		assert_eq!(flow.forward_target(), &packet.target);
+		stream.tx.send(packet).await?;
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn heterogeneous_listeners_submit_tcp_and_udp_from_cloned_callbacks() -> eyre::Result<()> {
+	let ready = Arc::new(Notify::new());
+	let app = App::new()
+		.add_plugin(Listeners(ready.clone()))
+		.await?
+		.set_router(Policy)
+		.add_outbound("echo", Arc::new(Echo));
+	let ctx = app.context().clone();
+	timeout(Duration::from_secs(3), app.run_with_ready(|| ready.notify_one())).await??;
+	assert!(ctx.tasks.is_empty());
+	Ok(())
+}
+
+#[tokio::test]
+async fn dropping_start_without_reporting_readiness_rolls_back_the_group() {
+	struct MissingReady;
+
+	#[async_trait]
+	impl AbstractInbound for MissingReady {
+		fn tag(&self) -> &str {
+			"missing-ready"
+		}
+
+		async fn listen(&self, start: InboundStart) -> eyre::Result<()> {
+			drop(start);
+			std::future::pending().await
+		}
+	}
+
+	let app = App::new()
+		.set_router(Policy)
+		.add_inbound_with(|_, ctx| Idle(ctx))
+		.add_inbound_with(|_, _| MissingReady)
+		.add_inbound_with(|_, _| -> Idle { panic!("started another listener after failed startup") });
+	let ctx = app.context().clone();
+	let run = app.run_with_ready(|| panic!("a listener never reported readiness"));
+	let error = timeout(Duration::from_secs(3), run).await.unwrap().unwrap_err();
+	assert!(
+		error.to_string().contains("inbound 'missing-ready' failed to start"),
+		"{error:#}"
+	);
+	assert!(error.root_cause().to_string().contains("without reporting readiness"));
+	assert!(ctx.token.is_cancelled() && ctx.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_binding_fails_before_any_factory_runs() {
+	let app = App::new()
+		.set_router(Policy)
+		.add_inbound_with(|_, _| -> Idle { panic!("factory ran before validation") })
+		.add_inbound_with_outbound("missing", |_, ctx| Idle(ctx));
+	let error = app.run().await.unwrap_err();
+	assert!(error.to_string().contains("unknown fixed outbound 'missing'"));
+}
+
+#[tokio::test]
+async fn early_listener_only_keeps_registered_outbounds_until_shutdown() -> eyre::Result<()> {
+	let handler = Arc::new(Echo);
+	let weak = Arc::downgrade(&handler);
+	let app = App::new().set_router(Policy).add_outbound("echo", handler);
+	let ctx = app.context().clone();
+	let scope = ctx.child();
+	let early = Dispatcher::new(Policy, scope.clone()).start_inbound(Idle(scope));
+	let run = app.own_running_inbound(early).run_with_ready(|| {
+		assert!(weak.upgrade().is_some());
+		ctx.token.cancel();
+	});
+	timeout(Duration::from_secs(3), run).await??;
+	assert!(weak.upgrade().is_none());
+	assert!(ctx.tasks.is_empty());
+	Ok(())
+}

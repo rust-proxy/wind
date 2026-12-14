@@ -161,6 +161,7 @@ async fn acceptor_loop<A, AccFut, HFut, AccFn, HFn>(
 }
 
 struct InboundCtx<C: QuicConnection> {
+	callback: InboundCallback,
 	fragment_budget: Arc<tokio::sync::Semaphore>,
 	fragment_gc: FragmentGc,
 	conn: C,
@@ -432,12 +433,12 @@ fn route_non_tuic<C: QuicConnection>(ctx: &InboundCtx<C>, h3: Option<&Arc<H3Send
 /// `cancel` fires. Backend-agnostic — both backends call this after their
 /// handshake.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_connection<C, CB>(
+pub async fn serve_connection<C>(
 	conn: C,
 	remote_addr: SocketAddr,
 	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
-	callback: CB,
+	callback: InboundCallback,
 	cancel: CancellationToken,
 	masq: Option<MasqueradeConfig>,
 	hooks: InboundHooks,
@@ -445,7 +446,6 @@ pub async fn serve_connection<C, CB>(
 	inbound_tag: Arc<str>,
 ) where
 	C: QuicConnection,
-	CB: InboundCallback + Clone,
 {
 	serve_connection_with_gc(
 		conn,
@@ -465,12 +465,12 @@ pub async fn serve_connection<C, CB>(
 
 /// Serve a TUIC connection with explicit fragment reassembly timing.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_connection_with_gc<C, CB>(
+pub async fn serve_connection_with_gc<C>(
 	conn: C,
 	remote_addr: SocketAddr,
 	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
-	callback: CB,
+	callback: InboundCallback,
 	cancel: CancellationToken,
 	masq: Option<MasqueradeConfig>,
 	hooks: InboundHooks,
@@ -479,7 +479,6 @@ pub async fn serve_connection_with_gc<C, CB>(
 	fragment_gc: FragmentGc,
 ) where
 	C: QuicConnection,
-	CB: InboundCallback + Clone,
 {
 	if fragment_gc.validate().is_err() {
 		conn.close(0, b"invalid GC configuration");
@@ -525,6 +524,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 		.build();
 
 	let connection = Arc::new(InboundCtx {
+		callback,
 		fragment_budget: crate::udp::connection_budget(),
 		fragment_gc,
 		conn,
@@ -589,7 +589,6 @@ pub async fn serve_connection_with_gc<C, CB>(
 	// the masquerade serves no QUIC datagrams.
 	{
 		let conn = connection.clone();
-		let cb = callback.clone();
 		let dg_cancel = acceptor_cancel.clone();
 		let dg_task_cancel = dg_cancel.clone();
 		let children = requests.clone();
@@ -601,7 +600,6 @@ pub async fn serve_connection_with_gc<C, CB>(
 					|| conn.conn.read_datagram(),
 					|datagram| {
 						let conn = conn.clone();
-						let cb = cb.clone();
 						let children = &children;
 						let task_cancel = dg_task_cancel.clone();
 						async move {
@@ -612,9 +610,9 @@ pub async fn serve_connection_with_gc<C, CB>(
 								spawn_connection_child(
 									children,
 									task_cancel,
-									spawn_logged("Datagram", handle_datagram(conn, datagram, cb)),
+									spawn_logged("Datagram", handle_datagram(conn, datagram)),
 								);
-							} else if let Err(e) = handle_datagram(conn, datagram, cb).await {
+							} else if let Err(e) = handle_datagram(conn, datagram).await {
 								error!("Datagram error: {e:?}");
 							}
 						}
@@ -632,7 +630,6 @@ pub async fn serve_connection_with_gc<C, CB>(
 	// `PrefixedRecv` so the chosen handler reads from byte 0.
 	{
 		let conn = connection.clone();
-		let cb = callback.clone();
 		let uni_cancel = acceptor_cancel.clone();
 		let uni_task_cancel = uni_cancel.clone();
 		let h3 = h3.clone();
@@ -645,7 +642,6 @@ pub async fn serve_connection_with_gc<C, CB>(
 					|| conn.conn.accept_uni(),
 					|recv| {
 						let conn = conn.clone();
-						let cb = cb.clone();
 						let h3 = h3.clone();
 						let children = &children;
 						let task_cancel = uni_task_cancel.clone();
@@ -655,7 +651,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 								let Some(prefix) = read_prefix(&mut recv).await else { return };
 								let recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
 								if is_tuic_prefix(prefix) {
-									if let Err(e) = handle_uni_stream(conn, recv, cb).await {
+									if let Err(e) = handle_uni_stream(conn, recv).await {
 										error!("Uni stream error: {e:?}");
 									}
 								} else {
@@ -674,7 +670,6 @@ pub async fn serve_connection_with_gc<C, CB>(
 	// Bi stream acceptor — same per-stream classify + route.
 	{
 		let conn = connection.clone();
-		let cb = callback.clone();
 		let bi_cancel = acceptor_cancel.clone();
 		let bi_task_cancel = bi_cancel.clone();
 		let h3 = h3.clone();
@@ -687,7 +682,6 @@ pub async fn serve_connection_with_gc<C, CB>(
 					|| conn.conn.accept_bi(),
 					|(send, recv)| {
 						let conn = conn.clone();
-						let cb = cb.clone();
 						let h3 = h3.clone();
 						let children = &children;
 						let task_cancel = bi_task_cancel.clone();
@@ -703,7 +697,7 @@ pub async fn serve_connection_with_gc<C, CB>(
 									{
 										let _ = CONNECT_PREFIX.send((peer, std::time::Instant::now()));
 									}
-									if let Err(e) = handle_bi_stream(conn, send, recv, cb).await {
+									if let Err(e) = handle_bi_stream(conn, send, recv).await {
 										error!("Bi stream error: {e:?}");
 									}
 								} else {
@@ -790,10 +784,9 @@ async fn sample_once<C: QuicConnection>(ctx: &InboundCtx<C>, stats: &StatsCollec
 	}
 }
 
-async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
+async fn handle_uni_stream<C: QuicConnection>(
 	ctx: Arc<InboundCtx<C>>,
 	mut recv: impl AsyncRead + Unpin + Send + 'static,
-	callback: CB,
 ) -> eyre::Result<()> {
 	let header = read_header_exact(&mut recv, "uni stream").await?;
 
@@ -821,7 +814,7 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 			match cmd_type {
 				CommandTag::Packet => {
 					let (packet, addr, payload) = read_packet_exact(&mut recv).await?;
-					handle_udp_packet(&ctx, packet, addr, payload, &callback).await?;
+					handle_udp_packet(&ctx, packet, addr, payload).await?;
 				}
 				CommandTag::Dissociate => {
 					let mut body = [0u8; 2];
@@ -851,11 +844,10 @@ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 pub(crate) static CONNECT_PREFIX: std::sync::LazyLock<tokio::sync::broadcast::Sender<(SocketAddr, std::time::Instant)>> =
 	std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
 
-async fn handle_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
+async fn handle_bi_stream<C: QuicConnection>(
 	connection: Arc<InboundCtx<C>>,
 	send: C::SendStream,
 	mut recv: impl AsyncRead + Unpin + Send + 'static,
-	callback: CB,
 ) -> eyre::Result<()> {
 	if !ensure_authed(&connection).await {
 		warn!("Bi stream rejected: not authenticated within {:?}", connection.auth_timeout);
@@ -892,7 +884,7 @@ async fn handle_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 
 			let stream = tokio::io::join(recv, send);
 
-			callback.handle_tcpstream(ctx, stream).await?;
+			connection.callback.handle_tcpstream(ctx, stream).await?;
 		}
 		_ => {
 			warn!("Unexpected command on bi stream: {:?}", header);
@@ -902,11 +894,7 @@ async fn handle_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
 	Ok(())
 }
 
-async fn handle_datagram<C: QuicConnection, CB: InboundCallback + Clone>(
-	connection: Arc<InboundCtx<C>>,
-	data: bytes::Bytes,
-	callback: CB,
-) -> eyre::Result<()> {
+async fn handle_datagram<C: QuicConnection>(connection: Arc<InboundCtx<C>>, data: bytes::Bytes) -> eyre::Result<()> {
 	if !ensure_authed(&connection).await {
 		warn!("Datagram rejected: not authenticated within {:?}", connection.auth_timeout);
 		return Ok(());
@@ -924,7 +912,7 @@ async fn handle_datagram<C: QuicConnection, CB: InboundCallback + Clone>(
 				frag = format_args!("{}/{}", packet.frag_id, packet.frag_total),
 				target = ?addr, payload_len = payload.len(), "UDP datagram received",
 			);
-			handle_udp_packet(&connection, packet, addr, payload, &callback).await?;
+			handle_udp_packet(&connection, packet, addr, payload).await?;
 		}
 		CommandTag::Heartbeat => {
 			tracing::trace!("UDP heartbeat received");
@@ -1029,12 +1017,11 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid, 
 	Ok(())
 }
 
-async fn handle_udp_packet<C: QuicConnection, CB: InboundCallback + Clone>(
+async fn handle_udp_packet<C: QuicConnection>(
 	ctx: &Arc<InboundCtx<C>>,
 	packet: wire::Packet,
 	addr: Option<wind_core::types::TargetAddr>,
 	payload: bytes::Bytes,
-	callback: &CB,
 ) -> eyre::Result<()> {
 	let wire::Packet {
 		assoc_id,
@@ -1049,7 +1036,7 @@ async fn handle_udp_packet<C: QuicConnection, CB: InboundCallback + Clone>(
 		return Ok(());
 	}
 
-	let tuic_stream = get_or_create_session(ctx, assoc_id, callback).await?;
+	let tuic_stream = get_or_create_session(ctx, assoc_id).await?;
 
 	if frag_total == 1 {
 		tracing::trace!(assoc_id, pkt_id, target = %target_addr, len = payload.len(), "UDP packet → outbound");
@@ -1104,11 +1091,7 @@ async fn run_udp_fragment_gc<C: QuicConnection>(
 }
 
 /// Get an existing UDP session for `assoc_id` or create a new one.
-async fn get_or_create_session<C: QuicConnection, CB: InboundCallback + Clone>(
-	ctx: &Arc<InboundCtx<C>>,
-	assoc_id: u16,
-	callback: &CB,
-) -> eyre::Result<Arc<UdpStream<C>>> {
+async fn get_or_create_session<C: QuicConnection>(ctx: &Arc<InboundCtx<C>>, assoc_id: u16) -> eyre::Result<Arc<UdpStream<C>>> {
 	if let Some(session) = ctx.udp_sessions.get(&assoc_id).await {
 		return Ok(session.tuic_stream.clone());
 	}
@@ -1134,7 +1117,6 @@ async fn get_or_create_session<C: QuicConnection, CB: InboundCallback + Clone>(
 		inbound_type: None,
 	};
 
-	let cb = callback.clone();
 	let conn = ctx.conn.clone();
 	let session_cancel = ctx.udp_root_cancel.child_token();
 	let session = ctx
@@ -1230,6 +1212,7 @@ async fn get_or_create_session<C: QuicConnection, CB: InboundCallback + Clone>(
 
 			{
 				let cancel_c = session_cancel.clone();
+				let cb = ctx.callback.clone();
 				tokio::spawn(
 					async move {
 						// `handle_udpstream` typically runs forever; race the
@@ -1288,7 +1271,10 @@ pub(super) mod tests {
 		sync::Notify,
 	};
 	use uuid::Uuid;
-	use wind_core::{ConnectionHooks, InboundCallback, UserId, udp::UdpStream as CoreUdpStream};
+	use wind_core::{
+		BoxTcpStream, ConnectionHooks, Dispatcher, InboundCallback, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
+		UserId, udp::UdpStream as CoreUdpStream,
+	};
 	use wind_quic::{QuicRecvStream, QuicSendStream};
 
 	// Brings in Arc, Duration, Ordering, CancellationToken, QuicError,
@@ -1519,11 +1505,7 @@ pub(super) mod tests {
 				"127.0.0.1:12345".parse().unwrap(),
 				Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),
 				Duration::from_secs(5),
-				HangingUdpCallback {
-					started: Arc::default(),
-					dropped: Arc::default(),
-					was_dropped: Arc::default(),
-				},
+				Dispatcher::new(TestRouter, Default::default()).into_callback(),
 				cancel.clone(),
 				None,
 				InboundHooks {
@@ -1553,8 +1535,21 @@ pub(super) mod tests {
 		}
 	}
 
-	#[derive(Clone)]
-	struct HangingUdpCallback {
+	struct TestRouter;
+
+	impl Router for TestRouter {
+		async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+			Ok(RouteDecision::forward("test"))
+		}
+	}
+
+	fn callback(handler: impl Outbound) -> InboundCallback {
+		let mut dispatcher = Dispatcher::new(TestRouter, Default::default());
+		dispatcher.add_handler("test", Arc::new(handler));
+		dispatcher.into_callback()
+	}
+
+	struct HangingUdp {
 		started: Arc<Notify>,
 		dropped: Arc<Notify>,
 		was_dropped: Arc<AtomicBool>,
@@ -1601,30 +1596,19 @@ pub(super) mod tests {
 		assert!(was_dropped.load(Ordering::SeqCst));
 	}
 
-	impl InboundCallback for HangingUdpCallback {
-		#[allow(clippy::manual_async_fn)]
-		fn handle_tcpstream(
-			&self,
-			_ctx: FlowContext,
-			_stream: impl wind_core::tcp::AbstractTcpStream + 'static,
-		) -> impl std::future::Future<Output = eyre::Result<()>> + Send {
-			async { Ok(()) }
+	#[async_trait::async_trait]
+	impl Outbound for HangingUdp {
+		async fn handle_tcp(&self, _: RoutedFlow, _: BoxTcpStream) -> eyre::Result<()> {
+			unreachable!()
 		}
 
-		fn handle_udpstream(
-			&self,
-			_ctx: FlowContext,
-			_udp_stream: CoreUdpStream,
-		) -> impl std::future::Future<Output = eyre::Result<()>> + Send {
+		async fn handle_udp(&self, _: RoutedFlow, _stream: CoreUdpStream) -> eyre::Result<()> {
 			let _guard = NotifyOnDrop {
 				dropped: self.dropped.clone(),
 				was_dropped: self.was_dropped.clone(),
 			};
-			self.started.notify_waiters();
-			async move {
-				let _g = _guard;
-				future::pending().await
-			}
+			self.started.notify_one();
+			future::pending().await
 		}
 	}
 
@@ -1634,11 +1618,11 @@ pub(super) mod tests {
 		let started = Arc::new(Notify::new());
 		let dropped = Arc::new(Notify::new());
 		let was_dropped = Arc::new(AtomicBool::new(false));
-		let cb = HangingUdpCallback {
+		let cb = callback(HangingUdp {
 			started: started.clone(),
 			dropped: dropped.clone(),
 			was_dropped: was_dropped.clone(),
-		};
+		});
 
 		let eviction_cancel = move |_k: Arc<u16>, v: UdpSession<DummyConn>, _cause| -> moka::notification::ListenerFuture {
 			Box::pin(async move {
@@ -1646,6 +1630,7 @@ pub(super) mod tests {
 			})
 		};
 		let ctx = Arc::new(InboundCtx {
+			callback: cb,
 			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc {
 				interval: Duration::from_millis(10),
@@ -1673,7 +1658,18 @@ pub(super) mod tests {
 			conn_cancel: CancellationToken::new(),
 		});
 
-		let stream = get_or_create_session(&ctx, 7, &cb).await.unwrap();
+		let stream = get_or_create_session(&ctx, 7).await.unwrap();
+		let target = wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 9);
+		// The dispatcher starts the outbound only after the first complete
+		// packet.
+		stream
+			.receive_packet(UdpPacket {
+				source: None,
+				target: target.clone(),
+				payload: "first".into(),
+			})
+			.await
+			.unwrap();
 		tokio::time::timeout(Duration::from_secs(1), started.notified())
 			.await
 			.expect("UDP callback did not start");
@@ -1681,7 +1677,6 @@ pub(super) mod tests {
 
 		// Exercise the configured lifetime and interval through session
 		// creation.
-		let target = wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 9);
 		assert!(
 			stream
 				.process_fragment(7, 1, 2, 0, Bytes::from_static(b"fragment"), None, target)
@@ -1697,11 +1692,12 @@ pub(super) mod tests {
 		.await
 		.expect("configured server fragment GC must run");
 
+		let dropped_notified = dropped.notified();
 		udp_root_cancel.cancel();
 		ctx.udp_sessions.invalidate_all();
 		ctx.udp_sessions.run_pending_tasks().await;
 
-		tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+		tokio::time::timeout(Duration::from_secs(1), dropped_notified)
 			.await
 			.expect("UDP callback future was not dropped after teardown");
 		assert!(was_dropped.load(Ordering::SeqCst));
@@ -1993,38 +1989,23 @@ pub(super) mod tests {
 
 	/// [`UdpPacket`] sink that records what the uni-stream packet path handed
 	/// to the callback's outbound stream.
-	#[derive(Clone)]
-	struct RecordingUdpCallback {
+	struct RecordingUdp {
 		tx: tokio::sync::mpsc::UnboundedSender<UdpPacket>,
 	}
 
-	impl InboundCallback for RecordingUdpCallback {
-		#[allow(clippy::manual_async_fn)]
-		fn handle_tcpstream(
-			&self,
-			_ctx: FlowContext,
-			_stream: impl wind_core::tcp::AbstractTcpStream + 'static,
-		) -> impl std::future::Future<Output = eyre::Result<()>> + Send {
-			async { Ok(()) }
+	#[async_trait::async_trait]
+	impl Outbound for RecordingUdp {
+		async fn handle_tcp(&self, _: RoutedFlow, _: BoxTcpStream) -> eyre::Result<()> {
+			unreachable!()
 		}
 
-		fn handle_udpstream(
-			&self,
-			_ctx: FlowContext,
-			mut udp_stream: CoreUdpStream,
-		) -> impl std::future::Future<Output = eyre::Result<()>> + Send {
-			let tx = self.tx.clone();
-			async move {
-				loop {
-					let Some(packet) = udp_stream.rx.recv().await else {
-						break;
-					};
-					if tx.send(packet).is_err() {
-						break;
-					}
+		async fn handle_udp(&self, _: RoutedFlow, mut stream: CoreUdpStream) -> eyre::Result<()> {
+			while let Some(packet) = stream.rx.recv().await {
+				if self.tx.send(packet).is_err() {
+					break;
 				}
-				Ok(())
 			}
+			Ok(())
 		}
 	}
 
@@ -2033,11 +2014,11 @@ pub(super) mod tests {
 	#[tokio::test]
 	async fn uni_stream_packet_command_forwards_the_datagram_instead_of_panicking() {
 		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UdpPacket>();
-		let cb = RecordingUdpCallback { tx };
+		let cb = callback(RecordingUdp { tx });
 
 		// Pre-authenticated context: the packet path requires it, and the fix
 		// must not disturb the forwarding itself.
-		let ctx = unauthenticated_test_ctx(
+		let mut ctx = unauthenticated_test_ctx(
 			DummyConn::default(),
 			Arc::new(CountingAuth {
 				known: None,
@@ -2045,6 +2026,7 @@ pub(super) mod tests {
 				lookups: AtomicUsize::new(0),
 			}),
 		);
+		ctx.callback = cb;
 		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
 		let ctx = Arc::new(ctx);
 
@@ -2066,7 +2048,7 @@ pub(super) mod tests {
 			.expect("the duplex fixture must accept the frame");
 		drop(writer);
 
-		handle_uni_stream(ctx.clone(), recv, cb)
+		handle_uni_stream(ctx.clone(), recv)
 			.await
 			.expect("a well-formed Packet command must be forwarded, not panic");
 
@@ -2125,6 +2107,7 @@ pub(super) mod tests {
 	/// the auth state before sharing it.
 	fn unauthenticated_test_ctx(conn: DummyConn, auth: Arc<dyn TuicAuthenticator>) -> InboundCtx<DummyConn> {
 		InboundCtx {
+			callback: Dispatcher::new(TestRouter, Default::default()).into_callback(),
 			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc::default(),
 			conn,

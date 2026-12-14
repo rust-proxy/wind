@@ -764,7 +764,7 @@ mod tests {
 		};
 		use uuid::Uuid;
 		use wind_core::{
-			AbstractInbound, Dispatcher, FlowContext, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
+			AbstractInbound, Dispatcher, FlowContext, InboundStart, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
 			hooks::Protocol,
 			rule::NetworkType,
 			tcp::AbstractTcpStream,
@@ -861,7 +861,7 @@ mod tests {
 			let mut dispatcher = Dispatcher::new(ForwardRouter, Default::default());
 			dispatcher.add_handler("default", Arc::new(EchoOutbound) as Arc<dyn Outbound>);
 			tokio::spawn(async move {
-				let _ = inbound.listen(&dispatcher).await;
+				let _ = inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await;
 			});
 
 			let addr = addr_rx

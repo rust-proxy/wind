@@ -94,7 +94,7 @@ enum HttpPhase {
 
 pub(super) async fn serve(
 	stream: TcpStream,
-	cb: impl InboundCallback,
+	cb: InboundCallback,
 	ctx: FlowContext,
 	opts: &SocksInboundOpt,
 	record_auth: impl Fn(&UserId) + Sync,

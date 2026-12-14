@@ -18,8 +18,8 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use wind_base::tunnel::TunnelTcpInbound;
 use wind_core::{
-	AbstractInbound, Dispatcher, FlowContext, Outbound, Protocol as WindProtocol, RouteDecision, RouteRequest, RoutedFlow,
-	Router, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
+	AbstractInbound, Dispatcher, FlowContext, InboundStart, Outbound, Protocol as WindProtocol, RouteDecision, RouteRequest,
+	RoutedFlow, Router, rule::NetworkType, tcp::AbstractTcpStream, types::TargetAddr, udp::UdpStream,
 };
 
 struct InspectRouter(mpsc::UnboundedSender<FlowContext>);
@@ -87,7 +87,9 @@ async fn prebound_forward_relays_bytes_preserves_context_and_drains_active_conne
 		let active = Arc::new(AtomicUsize::new(0));
 		let mut dispatcher = Dispatcher::new(InspectRouter(context_tx), Default::default());
 		dispatcher.add_handler("default", Arc::new(LoopbackOutbound(active.clone())));
-		let inbound_task = AbortOnDropHandle::new(tokio::spawn(async move { inbound.listen(&dispatcher).await }));
+		let inbound_task = AbortOnDropHandle::new(tokio::spawn(async move {
+			inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await
+		}));
 		let mut client = TcpStream::connect(listen).await?;
 		let peer = client.local_addr()?;
 		client.write_all(b"forwarded").await?;
