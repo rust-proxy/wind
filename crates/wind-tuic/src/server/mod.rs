@@ -178,9 +178,7 @@ struct InboundCtx<C: QuicConnection> {
 	authenticator: Arc<dyn TuicAuthenticator>,
 	auth_timeout: Duration,
 	udp_sessions: Cache<u16, UdpSession<C>>,
-	/// Parent of every per-UDP-session cancel token. Cancelling this tears down
-	/// all live bridge tasks at once (used when the parent connection
-	/// terminates).
+	/// Cancelling this on connection teardown stops all UDP sessions.
 	udp_root_cancel: CancellationToken,
 	/// Capture the baseline before publishing the identity. A short-lived
 	/// connection can close before the sampler observes authentication.
@@ -322,11 +320,8 @@ impl<C: QuicConnection> AuthAttempt<'_, C> {
 
 /// Per-UDP-session state stored in the LRU cache.
 ///
-/// `cancel` is a child of `InboundCtx::udp_root_cancel` and is wired into the
-/// three bridge tasks via `tokio::select!`. When the session is evicted —
-/// either by an explicit `Dissociate` or by LRU/capacity pressure — the moka
-/// `async_eviction_listener` cancels it, so the bridge tasks exit promptly
-/// instead of forming a self-sustaining cycle that outlives the cache entry.
+/// The eviction listener cancels this child of `InboundCtx::udp_root_cancel`
+/// to stop session tasks and any packets waiting for dispatch capacity.
 struct UdpSession<C: QuicConnection> {
 	tuic_stream: Arc<UdpStream<C>>,
 	cancel: CancellationToken,
@@ -342,9 +337,12 @@ impl<C: QuicConnection> Clone for UdpSession<C> {
 }
 
 /// Per-connection ceiling on concurrent UDP associations. Bounds per-connection
-/// memory: each session spawns four tasks plus channels, so an unbounded space
+/// memory: each session spawns tasks and owns channels, so an unbounded space
 /// would let one authenticated peer pin a large amount of background work.
 const MAX_UDP_SESSIONS_PER_CONN: u64 = 1024;
+
+/// Keep the combined capacity of the former reassembly and dispatch queues.
+const UDP_DISPATCH_CAPACITY: usize = 128 + 100;
 
 /// Bound pending native UDP work even when an association's queues are full.
 const MAX_DATAGRAM_TASKS_PER_CONN: usize = 256;
@@ -561,7 +559,7 @@ pub async fn serve_connection_with_gc<C>(
 	let udp_root_cancel = cancel.child_token();
 
 	// Eviction listener fires for both explicit `remove()` (via Dissociate) and
-	// capacity/LRU pressure. Cancel the session's token so the bridge tasks
+	// capacity/LRU pressure. Cancel the session's token so the session tasks
 	// unstick from their channel waits and shut down promptly.
 	let eviction_cancel = move |_k: Arc<u16>, v: UdpSession<C>, _cause| -> moka::notification::ListenerFuture {
 		Box::pin(async move {
@@ -1104,26 +1102,38 @@ async fn handle_udp_packet<C: QuicConnection>(
 		return Ok(());
 	}
 
-	let tuic_stream = get_or_create_session(ctx, dispatcher, assoc_id).await?;
+	let session = get_or_create_session(ctx, dispatcher, assoc_id).await?;
 
-	if frag_total == 1 {
+	let complete = if frag_total == 1 {
 		tracing::trace!(assoc_id, pkt_id, target = %target_addr, len = payload.len(), "UDP packet → outbound");
-		tuic_stream
-			.receive_packet(UdpPacket {
-				source: None,
-				target: target_addr,
-				payload,
-			})
-			.await?;
-	} else if let Some(complete) = tuic_stream
-		.process_fragment(assoc_id, pkt_id, frag_total, frag_id, payload, None, target_addr)
-		.await
-	{
+		UdpPacket {
+			source: None,
+			target: target_addr,
+			payload,
+		}
+	} else {
+		let Some(complete) = session
+			.tuic_stream
+			.process_fragment(assoc_id, pkt_id, frag_total, frag_id, payload, None, target_addr)
+			.await
+		else {
+			return Ok(());
+		};
 		tracing::debug!(assoc_id, pkt_id, frag_total, target = %complete.target, len = complete.payload.len(), "UDP packet reassembled → outbound");
-		tuic_stream.receive_packet(complete).await?;
-	}
+		complete
+	};
 
-	Ok(())
+	tokio::select! {
+		biased;
+		_ = session.cancel.cancelled() => Ok(()),
+		result = tokio::time::timeout(Duration::from_secs(5), session.tuic_stream.receive_packet(complete)) => match result {
+			Ok(sent) => sent,
+			Err(_) => {
+				warn!("UDP outbound queue full (assoc {}), dropping packet after 5s", assoc_id);
+				Ok(())
+			}
+		},
+	}
 }
 
 /// Drive one UDP session's fragment-reassembly GC.
@@ -1163,9 +1173,9 @@ async fn get_or_create_session<C: QuicConnection>(
 	ctx: &InboundCtx<C>,
 	dispatcher: &impl SessionDispatch,
 	assoc_id: u16,
-) -> eyre::Result<Arc<UdpStream<C>>> {
+) -> eyre::Result<UdpSession<C>> {
 	if let Some(session) = ctx.udp_sessions.get(&assoc_id).await {
-		return Ok(session.tuic_stream.clone());
+		return Ok(session);
 	}
 
 	// New UDP association ≈ one request.
@@ -1197,9 +1207,7 @@ async fn get_or_create_session<C: QuicConnection>(
 		.or_insert_with(async {
 			info!("Creating new UDP session for assoc_id {}", assoc_id);
 
-			let (reassembled_tx, mut reassembled_rx) = mpsc::channel::<UdpPacket>(128);
-
-			let (to_outbound_tx, to_outbound_rx) = mpsc::channel::<UdpPacket>(100);
+			let (to_outbound_tx, to_outbound_rx) = mpsc::channel::<UdpPacket>(UDP_DISPATCH_CAPACITY);
 			let (from_outbound_tx, mut from_outbound_rx) = mpsc::channel::<UdpPacket>(100);
 
 			// The reply transport is not negotiated on the wire: `UdpStream`
@@ -1208,7 +1216,7 @@ async fn get_or_create_session<C: QuicConnection>(
 			// a client on stream relay (`udp_relay_mode = "quic"`) still
 			// receives its replies.
 			let tuic_stream = Arc::new(
-				UdpStream::new(conn, assoc_id, reassembled_tx)
+				UdpStream::new(conn, assoc_id, to_outbound_tx)
 					.with_gc_lifetime(ctx.fragment_gc.lifetime)
 					.with_fragment_budget(ctx.fragment_budget.clone()),
 			);
@@ -1217,38 +1225,6 @@ async fn get_or_create_session<C: QuicConnection>(
 				tx: from_outbound_tx,
 				rx: to_outbound_rx,
 			};
-
-			// Bridge reassembled packets -> outbound with backpressure.
-			let cancel_a = session_cancel.clone();
-			ctx.tasks.spawn(
-				async move {
-					loop {
-						tokio::select! {
-							biased;
-							_ = cancel_a.cancelled() => break,
-							res = reassembled_rx.recv() => {
-								let packet = match res {
-									Some(p) => p,
-									None => break,
-								};
-								tokio::select! {
-									_ = cancel_a.cancelled() => break,
-									send_res = tokio::time::timeout(Duration::from_secs(5), to_outbound_tx.send(packet)) => {
-										match send_res {
-											Ok(Ok(())) => {}
-											Ok(Err(mpsc::error::SendError(_))) => break,
-											Err(_) => {
-												warn!("UDP outbound queue full (assoc {}), dropping packet after 5s", assoc_id);
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-				.in_current_span(),
-			);
 
 			// Fragment-reassembly GC for this session. Without it the buffer
 			// only ever shrinks under capacity pressure, so an incomplete group
@@ -1288,7 +1264,7 @@ async fn get_or_create_session<C: QuicConnection>(
 		})
 		.await;
 
-	Ok(session.into_value().tuic_stream.clone())
+	Ok(session.into_value())
 }
 
 async fn handle_dissociate<C: QuicConnection>(connection: &InboundCtx<C>, assoc_id: u16) -> eyre::Result<()> {
@@ -1751,7 +1727,7 @@ pub(super) mod tests {
 			conn_cancel: CancellationToken::new(),
 		};
 
-		let stream = get_or_create_session(&ctx, &cb, 7).await.unwrap();
+		let stream = get_or_create_session(&ctx, &cb, 7).await.unwrap().tuic_stream;
 		let target = wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 9);
 		// The dispatcher starts the outbound only after the first complete
 		// packet.
@@ -2196,6 +2172,60 @@ pub(super) mod tests {
 			tokio::time::timeout(limit, task).await.unwrap().unwrap();
 			assert_eq!(*probe.releases.lock().unwrap(), [true, true]);
 		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn udp_dispatch_queue_times_out_only_the_excess_packet() {
+		let ctx = unauthenticated_test_ctx(DummyConn::default(), Arc::new(crate::StaticTuicAuth::default()));
+		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
+		let (tx, mut output) = mpsc::channel(1);
+		let stalled = tx.clone().reserve_owned().await.unwrap();
+		let cb = callback(RecordingUdp { tx });
+		let send = |frag_total, frag_id, value| {
+			handle_udp_packet(
+				&ctx,
+				&cb,
+				wire::Packet {
+					assoc_id: 1,
+					pkt_id: 1,
+					frag_total,
+					frag_id,
+					size: 1,
+				},
+				(frag_id == 0).then_some(wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 8080)),
+				Bytes::copy_from_slice(&[value]),
+			)
+		};
+
+		// RecordingUdp holds the first packet. The rest fill the dispatch
+		// queue.
+		let limit = Duration::from_secs(1);
+		tokio::time::timeout(limit, async {
+			for _ in 0..=UDP_DISPATCH_CAPACITY {
+				send(1, 0, 1).await.unwrap();
+			}
+			send(2, 0, 2).await.unwrap();
+		})
+		.await
+		.unwrap();
+		let start = tokio::time::Instant::now();
+		tokio::time::timeout(Duration::from_secs(6), send(2, 1, 3))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(start.elapsed(), Duration::from_secs(5));
+
+		drop(stalled);
+		tokio::time::timeout(limit, async {
+			send(1, 0, 4).await.unwrap();
+			for _ in 0..=UDP_DISPATCH_CAPACITY {
+				assert_eq!(output.recv().await.unwrap().payload.as_ref(), &[1]);
+			}
+			assert_eq!(output.recv().await.unwrap().payload.as_ref(), &[4]);
+		})
+		.await
+		.unwrap();
+		ctx.udp_root_cancel.cancel();
 	}
 
 	#[tokio::test(start_paused = true)]
