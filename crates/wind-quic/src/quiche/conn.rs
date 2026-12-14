@@ -1,8 +1,8 @@
 //! The cloneable [`QuicConnection`] handle for the quiche backend.
 //!
-//! Control commands go to the [`BridgeDriver`](crate::quiche::driver::BridgeDriver)
-//! over an unbounded channel. All clones share one bounded outbound DATAGRAM
-//! queue. Stream data uses separate bounded channels per stream.
+//! The [`BridgeDriver`](crate::quiche::driver::BridgeDriver) receives RESET and
+//! close separately from ordinary control commands. All clones share one
+//! bounded outbound DATAGRAM queue. Each stream has bounded data channels.
 
 use std::{
 	net::SocketAddr,
@@ -171,7 +171,7 @@ impl QuicConnection for QuicheConnection {
 	}
 
 	fn close(&self, code: u32, reason: &[u8]) {
-		let _ = self.0.cmd_tx.send(DriverCommand::Close {
+		let _ = self.0.shared.terminal_tx.send(DriverCommand::Close {
 			code,
 			reason: reason.to_vec(),
 		});
