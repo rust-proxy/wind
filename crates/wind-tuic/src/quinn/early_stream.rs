@@ -12,20 +12,22 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join, ReadBuf, join};
-use wind_core::{tcp::AbstractTcpStream, types::TargetAddr};
+use tokio_util::either::Either;
+use wind_core::types::TargetAddr;
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
 
 use crate::proto::{encode_connect, open_connect_stream};
 
 pub(super) const EARLY_LIMIT: usize = 16 * 1024;
 type Stream = Join<QuinnRecv, QuinnSend>;
+pub type ConnectorStream<'a> = Either<Stream, EarlyTcpStream<'a>>;
 type Raw = (quinn::SendStream, quinn::RecvStream);
 type Confirmation<'a> = Pin<Box<dyn Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a>>;
 
 /// Poll once. A server-first protocol must get its CONNECT even when the
 /// downstream has nothing to send yet. None records an observed FIN, while
 /// an empty buffer leaves the first read to the relay.
-pub(super) async fn read_initial(stream: &mut dyn AbstractTcpStream) -> io::Result<Option<BytesMut>> {
+pub(super) async fn read_initial<R: AsyncRead + Unpin + ?Sized>(stream: &mut R) -> io::Result<Option<BytesMut>> {
 	let mut buf = BytesMut::with_capacity(EARLY_LIMIT);
 	tokio::select! {
 		biased;
@@ -127,14 +129,10 @@ impl<'a> Opening<'a> {
 		}
 	}
 
-	pub(super) fn into_stream(self) -> Box<dyn AbstractTcpStream + 'a> {
+	pub(super) fn into_stream(self) -> ConnectorStream<'a> {
 		match self {
-			Self::Established(stream) => Box::new(stream),
-			Self::Pending(pending) => Box::new(EarlyTcpStream {
-				state: State::Early(pending),
-				waiters: Waiters::default(),
-				shutdown: Shutdown::Open,
-			}),
+			Self::Established(stream) => Either::Left(stream),
+			Self::Pending(pending) => Either::Right(pending.into_stream()),
 		}
 	}
 }
@@ -147,7 +145,15 @@ fn check_connection(pending: &QuinnConnection, conn: &QuinnConnection) -> eyre::
 	Ok(())
 }
 
-impl Pending<'_> {
+impl<'a> Pending<'a> {
+	pub(super) fn into_stream(self) -> EarlyTcpStream<'a> {
+		EarlyTcpStream {
+			state: State::Early(self),
+			waiters: Waiters::default(),
+			shutdown: Shutdown::Open,
+		}
+	}
+
 	async fn established(self) -> eyre::Result<Stream> {
 		let conn = self.confirm.await?;
 		check_connection(&self.connection, &conn)?;
@@ -235,7 +241,7 @@ impl Wake for Waiters {
 	}
 }
 
-struct EarlyTcpStream<'a> {
+pub struct EarlyTcpStream<'a> {
 	state: State<'a>,
 	waiters: Waiters,
 	shutdown: Shutdown,
@@ -366,7 +372,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn initial_read_never_waits_and_leaves_the_tail_for_relay() {
-		let (mut app, mut local) = tokio::io::duplex(EARLY_LIMIT + 1);
+		let (mut app, local) = tokio::io::duplex(EARLY_LIMIT + 1);
+		let (mut local, _) = tokio::io::split(local);
 		let ready = futures_util::poll!(std::pin::pin!(read_initial(&mut local)));
 		assert!(matches!(ready, Poll::Ready(Ok(Some(buf))) if buf.is_empty()));
 		app.write_all(&vec![42; EARLY_LIMIT + 1]).await.unwrap();

@@ -20,6 +20,7 @@ use wind_core::{
 };
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
 
+use super::early_stream::{ConnectorStream, EARLY_LIMIT, Opening, read_initial};
 use crate::{
 	Error,
 	client::{
@@ -571,9 +572,7 @@ impl Resumption {
 		&self,
 		request: &ConnectRequest<'_>,
 		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a,
-	) -> eyre::Result<super::early_stream::Opening<'a>> {
-		use super::early_stream::{EARLY_LIMIT, Opening};
-
+	) -> eyre::Result<Opening<'a>> {
 		let target = request.target();
 		if self.offer.is_none() {
 			let conn = ready.await?;
@@ -605,7 +604,7 @@ impl Resumption {
 		&self,
 		request: &ConnectRequest<'_>,
 		ready: impl Future<Output = eyre::Result<Arc<QuinnConnection>>> + Send + 'a,
-	) -> eyre::Result<Box<dyn AbstractTcpStream + 'a>> {
+	) -> eyre::Result<ConnectorStream<'a>> {
 		Ok(self.open(request, ready).await?.into_stream())
 	}
 }
@@ -781,17 +780,34 @@ async fn reconnect_loop(
 }
 
 
-pub struct TuicTcpStream;
+/// Owned Quinn stream returned by the TUIC connector. A pending 0-RTT stream
+/// drives authentication and any required replay on subsequent I/O.
+pub type TuicTcpStream = ConnectorStream<'static>;
 
 #[async_trait]
 impl TcpConnector for TuicOutbound {
 	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
 		let demand = self.demand.clone();
 		let connection = self.connection.clone();
-		self.resumption
+		let stream = self
+			.resumption
 			.connect(request, async move { demand.current(&connection).await })
-			.await
+			.await?;
+		Ok(Box::new(stream))
 	}
+}
+
+async fn relay_tcp<S: AbstractTcpStream + ?Sized>(stream: &mut S, opening: Opening<'_>) -> eyre::Result<()> {
+	// Select once so the established relay polls the joined Quinn halves
+	// directly.
+	let (_, _, err) = match opening {
+		Opening::Established(mut tcp) => wind_core::io::copy_io(stream, &mut tcp).await,
+		Opening::Pending(pending) => wind_core::io::copy_io(stream, &mut pending.into_stream()).await,
+	};
+	if let Some(e) = err {
+		return Err(e.into());
+	}
+	Ok(())
 }
 
 #[async_trait]
@@ -801,24 +817,22 @@ impl Outbound for TuicOutbound {
 	}
 
 	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
-		let mut tcp = {
-			let initial = super::early_stream::read_initial(stream.as_mut()).await?;
-			if initial.is_none() {
-				// Preserve the downstream write half without polling past EOF.
-				stream = Box::new(tokio::io::join(tokio::io::empty(), stream));
-			}
+		let (opening, eof) = {
+			let initial = read_initial(stream.as_mut()).await?;
 			let request = ConnectRequest {
 				destination: wind_core::ConnectTarget::Routed(&ctx),
 				mode: ConnectMode::AllowEarlyData,
 				initial_data: initial.as_deref().unwrap_or_default(),
 			};
-			TcpConnector::connect_tcp(self, &request).await?
+			let opening = self.resumption.open(&request, self.demand.current(&self.connection)).await?;
+			(opening, initial.is_none())
 		};
-		let (_, _, err) = wind_core::io::copy_io(stream.as_mut(), tcp.as_mut()).await;
-		if let Some(e) = err {
-			return Err(e.into());
+		if eof {
+			// Preserve the downstream write half without polling past EOF.
+			relay_tcp(&mut tokio::io::join(tokio::io::empty(), stream), opening).await
+		} else {
+			relay_tcp(stream.as_mut(), opening).await
 		}
-		Ok(())
 	}
 
 	async fn handle_udp(&self, _ctx: RoutedFlow, client_stream: wind_core::udp::UdpStream) -> eyre::Result<()> {
