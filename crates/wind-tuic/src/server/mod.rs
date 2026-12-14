@@ -317,14 +317,8 @@ impl<C: QuicConnection> AuthAttempt<'_, C> {
 /// Bound pending native UDP work even when an association's queues are full.
 const MAX_DATAGRAM_TASKS_PER_CONN: usize = 256;
 
-/// How often a UDP session sweeps its fragment reassembly buffer.
-///
-/// The server has no GC configuration knob (unlike both client outbounds), so
-/// this is a fixed period; the lifetime that actually decides eviction is
-/// [`DEFAULT_FRAGMENT_TIMEOUT`](crate::udp::DEFAULT_FRAGMENT_TIMEOUT) (30 s),
-/// measured per group from its last fragment. Without a tick the buffer would
-/// only ever shrink under capacity pressure, so an incomplete group would stay
-/// pinned for the association's lifetime.
+/// Default [`FragmentGc::interval`] for sweeping all UDP sessions on a
+/// connection.
 const UDP_FRAGMENT_GC_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1117,12 +1111,11 @@ pub(super) mod tests {
 	};
 	use wind_quic::{QuicRecvStream, QuicSendStream};
 
-	use super::association::{UDP_DISPATCH_CAPACITY, run_udp_fragment_gc};
+	use super::association::UDP_DISPATCH_CAPACITY;
 	// Brings in Arc, Duration, Ordering, CancellationToken, QuicError,
 	// CommandTag, and the private helpers under test (`acceptor_loop`,
 	// `is_tuic_prefix`, `read_prefix`).
 	use super::*;
-	use crate::proto::UdpStream;
 
 	/// Visible to the sibling `server::masquerade` test module as well.
 	pub(crate) struct DummyQuicStream(tokio::io::DuplexStream);
@@ -1567,51 +1560,6 @@ pub(super) mod tests {
 			.await
 			.expect("UDP callback future was not dropped after teardown");
 		assert!(was_dropped.load(Ordering::SeqCst));
-	}
-
-	/// F17/W10: the session GC task must actually evict a group that outlived
-	/// the fragment lifetime. Before this, the server never ticked
-	/// `collect_garbage` at all, so `DEFAULT_FRAGMENT_TIMEOUT` was dead on the
-	/// server side and an incomplete group stayed pinned until the association
-	/// was dissociated.
-	#[tokio::test]
-	async fn udp_fragment_gc_evicts_groups_past_the_fragment_lifetime() {
-		let lifetime = Duration::from_millis(50);
-		let (tx, _rx) = mpsc::channel::<UdpPacket>(8);
-		let stream = Arc::new(UdpStream::new(DummyConn::default(), 7, tx).with_gc_lifetime(lifetime));
-		let target = wind_core::types::TargetAddr::IPv4(Ipv4Addr::new(127, 0, 0, 1), 8080);
-
-		// One fragment of two: tracked, but never completed.
-		let incomplete = stream
-			.process_fragment(7, 1, 2, 0, Bytes::from_static(b"AA"), None, target)
-			.await;
-		assert!(incomplete.is_none());
-		assert_eq!(
-			stream.incomplete_group_count_without_cleanup(),
-			1,
-			"the incomplete group must be tracked"
-		);
-
-		// Only the periodic task may evict it: the polling below never calls
-		// cleanup itself, so an expired group can only disappear if the tick
-		// fired.
-		let cancel = CancellationToken::new();
-		let gc = tokio::spawn(run_udp_fragment_gc(
-			Arc::downgrade(&stream),
-			cancel.clone(),
-			Duration::from_millis(10),
-		));
-
-		let evicted = tokio::time::timeout(Duration::from_secs(5), async {
-			while stream.incomplete_group_count_without_cleanup() != 0 {
-				tokio::time::sleep(Duration::from_millis(10)).await;
-			}
-		})
-		.await;
-		cancel.cancel();
-		gc.await.expect("GC task panicked");
-
-		evicted.expect("the server-side GC never evicted a stale fragment group");
 	}
 
 	/// Cancellation must interrupt an accept that is parked forever. This is

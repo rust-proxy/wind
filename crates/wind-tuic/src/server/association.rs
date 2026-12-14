@@ -1,12 +1,15 @@
-//! One connection owns the cache. Each cached generation owns its task
-//! lifetime.
+//! One connection owns the cache and its fragment GC. Each cached generation
+//! owns its dispatcher and reply loop.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+	sync::{Arc, Once},
+	time::Duration,
+};
 
 use moka::future::Cache;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, error, info, warn};
+use tracing::{error, info, warn};
 use wind_core::{
 	FlowContext, Protocol, SessionDispatch,
 	rule::NetworkType,
@@ -17,7 +20,7 @@ use wind_quic::QuicConnection;
 use super::{FragmentGc, InboundCtx, spawn_connection_child};
 use crate::proto::UdpStream;
 
-/// Each association owns channels, a dispatcher, a reply loop and a GC task.
+/// Each association owns channels, a dispatcher and a reply loop.
 const MAX_UDP_SESSIONS_PER_CONN: u64 = 1024;
 
 /// Keep the combined capacity of the former reassembly and dispatch queues.
@@ -28,6 +31,14 @@ pub(super) struct UdpAssociations<C: QuicConnection> {
 	root: CancellationToken,
 	fragment_budget: Arc<Semaphore>,
 	fragment_gc: FragmentGc,
+	gc_started: Once,
+}
+
+impl<C: QuicConnection> Drop for UdpAssociations<C> {
+	fn drop(&mut self) {
+		// The collector has a cache handle of its own.
+		self.cancel();
+	}
 }
 
 pub(super) struct UdpSession<C: QuicConnection> {
@@ -38,7 +49,7 @@ pub(super) struct UdpSession<C: QuicConnection> {
 impl<C: QuicConnection> Drop for UdpSession<C> {
 	fn drop(&mut self) {
 		// An interrupted insert can lose its last owner before eviction.
-		// Tasks hold the stream and token, never this session or its cache.
+		// Session workers retain only the stream and token.
 		self.cancel.cancel();
 	}
 }
@@ -59,6 +70,7 @@ impl<C: QuicConnection> UdpAssociations<C> {
 			root: parent.child_token(),
 			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc,
+			gc_started: Once::new(),
 		}
 	}
 
@@ -83,9 +95,19 @@ impl<C: QuicConnection> UdpAssociations<C> {
 		assoc_id: u16,
 	) -> Arc<UdpSession<C>> {
 		// Only the winning initializer counts and starts a new association.
-		self.cache
+		let session = self
+			.cache
 			.get_with_by_ref(&assoc_id, async { self.start(ctx, dispatcher, assoc_id) })
-			.await
+			.await;
+		// Start only after publication. TCP-only connections need no timer.
+		self.gc_started.call_once(|| {
+			spawn_connection_child(
+				&ctx.tasks,
+				self.root.clone(),
+				run_udp_fragment_gc(self.cache.clone(), self.fragment_gc.interval),
+			);
+		});
+		session
 	}
 
 	fn start(&self, ctx: &InboundCtx<C>, dispatcher: &impl SessionDispatch, assoc_id: u16) -> Arc<UdpSession<C>> {
@@ -123,15 +145,6 @@ impl<C: QuicConnection> UdpAssociations<C> {
 			),
 			cancel: self.root.child_token(),
 		});
-		ctx.tasks.spawn(
-			run_udp_fragment_gc(
-				Arc::downgrade(&session.tuic_stream),
-				session.cancel.clone(),
-				self.fragment_gc.interval,
-			)
-			.in_current_span(),
-		);
-
 		let response_stream = session.tuic_stream.clone();
 		// Flow control can stall a send as well as the channel read.
 		spawn_connection_child(&ctx.tasks, session.cancel.clone(), async move {
@@ -153,25 +166,18 @@ impl<C: QuicConnection> UdpAssociations<C> {
 	}
 }
 
-/// Sweep incomplete groups without pinning the stream between ticks.
-pub(super) async fn run_udp_fragment_gc<C: QuicConnection>(
-	stream: std::sync::Weak<UdpStream<C>>,
-	cancel: CancellationToken,
-	interval: Duration,
-) {
+/// Iterate the live cache afresh so a removed generation cannot be pinned
+/// between ticks, even when the same association ID is reused.
+async fn run_udp_fragment_gc<C: QuicConnection>(cache: Cache<u16, Arc<UdpSession<C>>>, interval: Duration) {
 	let mut gc_interval = tokio::time::interval(interval);
 	gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	gc_interval.tick().await; // The first tick resolves immediately.
 	loop {
-		tokio::select! {
-			biased;
-			_ = cancel.cancelled() => break,
-			_ = gc_interval.tick() => {
-				match stream.upgrade() {
-					Some(stream) => stream.collect_garbage().await,
-					None => break,
-				}
-			},
+		gc_interval.tick().await;
+		for (_, session) in &cache {
+			session.tuic_stream.collect_garbage().await;
+			// A buffer sweep may complete without yielding.
+			tokio::task::consume_budget().await;
 		}
 	}
 }
@@ -181,6 +187,76 @@ mod tests {
 	use wind_core::StatsCollector;
 
 	use super::{super::tests::udp_session_fixture, *};
+
+	// The buffer uses std::time. Zero expires groups on the first explicit
+	// sweep, so only the Tokio interval needs to advance.
+	const TEST_GC: FragmentGc = FragmentGc {
+		interval: Duration::from_secs(10),
+		lifetime: Duration::ZERO,
+	};
+
+	async fn leave_incomplete_group<C: QuicConnection>(session: &UdpSession<C>, id: u16) {
+		let target = wind_core::types::TargetAddr::IPv4(std::net::Ipv4Addr::LOCALHOST, 9);
+		let stream = &session.tuic_stream;
+		assert!(
+			stream
+				.process_fragment(id, 1, 2, 0, "part".into(), None, target)
+				.await
+				.is_none()
+		);
+		assert_eq!(stream.incomplete_group_count_without_cleanup(), 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn udp_fragment_gc_sweeps_all_live_sessions_on_one_connection_timer() {
+		let (mut ctx, cb) = udp_session_fixture();
+		ctx.udp_sessions.fragment_gc = TEST_GC;
+		let interval = TEST_GC.interval;
+		let sessions = &ctx.udp_sessions;
+		let budget = sessions.fragment_budget.available_permits();
+		assert!(ctx.tasks.is_empty());
+		let first = sessions.get_or_create(&ctx, &cb, 1).await;
+		tokio::time::sleep(interval / 2).await;
+		let second = sessions.get_or_create(&ctx, &cb, 2).await;
+		assert_eq!(ctx.tasks.len(), 2 * 2 + 1, "two workers per session and one shared GC");
+
+		leave_incomplete_group(&first, 1).await;
+		leave_incomplete_group(&second, 2).await;
+		assert!(sessions.fragment_budget.available_permits() < budget);
+		tokio::time::sleep(interval / 4).await;
+		for session in [&first, &second] {
+			assert_eq!(session.tuic_stream.incomplete_group_count_without_cleanup(), 1);
+		}
+		// Past the first tick, before a timer started by session 2 could fire.
+		tokio::time::sleep(interval / 2).await;
+		for session in [&first, &second] {
+			assert_eq!(session.tuic_stream.incomplete_group_count_without_cleanup(), 0);
+		}
+		assert_eq!(sessions.fragment_budget.available_permits(), budget);
+
+		ctx.conn_cancel.cancel();
+		ctx.tasks.close();
+		tokio::time::timeout(Duration::from_secs(1), ctx.tasks.wait()).await.unwrap();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn udp_fragment_gc_follows_id_reuse_and_stops_on_owner_drop() {
+		let (mut ctx, cb) = udp_session_fixture();
+		ctx.udp_sessions.fragment_gc = TEST_GC;
+		let interval = TEST_GC.interval;
+		let old = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		leave_incomplete_group(&old, 7).await;
+		tokio::time::sleep(interval / 2).await;
+		ctx.udp_sessions.dissociate(7).await;
+		let replacement = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		leave_incomplete_group(&replacement, 7).await;
+		tokio::time::sleep(interval * 3 / 4).await;
+		assert_eq!(old.tuic_stream.incomplete_group_count_without_cleanup(), 1);
+		assert_eq!(replacement.tuic_stream.incomplete_group_count_without_cleanup(), 0);
+		drop(ctx.udp_sessions);
+		ctx.tasks.close();
+		tokio::time::timeout(Duration::from_secs(1), ctx.tasks.wait()).await.unwrap();
+	}
 
 	#[tokio::test]
 	async fn concurrent_udp_session_misses_count_one_request_per_generation() {
