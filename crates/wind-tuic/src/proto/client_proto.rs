@@ -158,8 +158,13 @@ impl<C: QuicConnection> ClientProtoExt for C {
 
 	async fn send_heartbeat(&self) -> Result<()> {
 		let mut scratch = [0; 2];
-		self.send_datagram(Bytes::copy_from_slice(encode(FrameBody::Heartbeat(()), &mut scratch)?))?;
-		Ok(())
+		let frame = encode(FrameBody::Heartbeat(()), &mut scratch)?;
+		if self.max_datagram_size().is_some_and(|limit| limit >= frame.len()) {
+			self.send_datagram(Bytes::copy_from_slice(frame))?;
+			Ok(())
+		} else {
+			send_uni(self, frame, &[]).await
+		}
 	}
 }
 
@@ -327,6 +332,21 @@ mod tests {
 
 		fn peer_addr(&self) -> Option<SocketAddr> {
 			Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+		}
+	}
+
+	#[tokio::test]
+	async fn heartbeat_uses_a_stream_when_the_datagram_cannot_fit() {
+		let datagram = RecordingUdpConn::new(Some(2));
+		datagram.send_heartbeat().await.unwrap();
+		assert_eq!(datagram.datagrams(), [Bytes::from_static(&[5, 4])]);
+		assert!(datagram.uni_streams().is_empty());
+
+		for limit in [None, Some(1)] {
+			let stream = RecordingUdpConn::new(limit);
+			stream.send_heartbeat().await.unwrap();
+			assert_eq!(stream.uni_streams(), [vec![5, 4]]);
+			assert!(stream.datagrams().is_empty());
 		}
 	}
 

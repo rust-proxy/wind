@@ -40,6 +40,85 @@ fn configs(cert: &str, key: &str) -> (ServerTlsConfig, ClientTlsConfig, Transpor
 	(server_tls, client_tls, transport)
 }
 
+fn datagram_configs() -> impl Iterator<Item = (TransportConfig, TransportConfig)> {
+	let config = |enable_datagram| TransportConfig {
+		enable_datagram,
+		..Default::default()
+	};
+	[(true, true), (false, false), (true, false), (false, true)]
+		.into_iter()
+		.map(move |(server, client)| (config(server), config(client)))
+}
+
+async fn check_datagram<C: QuicConnection>(sender: &C, receiver: &C, available: bool) {
+	let payload = Bytes::from_static(b"probe");
+	let limit = sender.max_datagram_size();
+	let sent = sender.send_datagram(payload.clone());
+	assert_eq!(limit.is_some(), available, "limit={limit:?}, send={sent:?}");
+	if available {
+		sent.unwrap();
+		assert_eq!(receiver.read_datagram().await.unwrap(), payload);
+	} else {
+		assert!(matches!(sent, Err(wind_quic::QuicError::Datagram(_))), "send={sent:?}");
+	}
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn quinn_datagram_settings() {
+	use wind_quic::quinn;
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, _) = configs(&cert, &key);
+	tokio::time::timeout(Duration::from_secs(10), async {
+		for (server_cfg, client_cfg) in datagram_configs() {
+			let acceptor = quinn::bind_server(([127, 0, 0, 1], 0).into(), &server_tls, &server_cfg).unwrap();
+			let addr = acceptor.local_addr().unwrap();
+			let reusable = quinn::QuinnClient::new(&client_tls, &client_cfg).await.unwrap();
+			for reuse in [false, true] {
+				let (server, client) = tokio::join!(acceptor.accept(), async {
+					if reuse {
+						reusable.connect(addr).await
+					} else {
+						quinn::connect(addr, &client_tls, &client_cfg).await
+					}
+				});
+				let (server, client) = (server.unwrap().unwrap(), client.unwrap());
+				let available = server_cfg.enable_datagram && client_cfg.enable_datagram;
+				check_datagram(&client, &server, available).await;
+				check_datagram(&server, &client, available).await;
+				client.close(0, b"done");
+			}
+		}
+	})
+	.await
+	.unwrap();
+}
+
+#[cfg(feature = "quiche")]
+#[tokio::test]
+async fn quiche_datagram_settings() {
+	use wind_quic::quiche;
+
+	let (_dir, cert, key) = write_self_signed();
+	let (server_tls, client_tls, _) = configs(&cert, &key);
+	tokio::time::timeout(Duration::from_secs(10), async {
+		for (server_cfg, client_cfg) in datagram_configs() {
+			let mut acceptor = quiche::bind_server(([127, 0, 0, 1], 0).into(), &server_tls, &server_cfg, None)
+				.await
+				.unwrap();
+			let addr = acceptor.local_addr();
+			let (server, client) = tokio::join!(acceptor.accept(), quiche::connect(addr, &client_tls, &client_cfg));
+			let (server, client) = (server.unwrap(), client.unwrap());
+			check_datagram(&client, &server, server_cfg.enable_datagram).await;
+			check_datagram(&server, &client, client_cfg.enable_datagram).await;
+			client.close(0, b"done");
+		}
+	})
+	.await
+	.unwrap();
+}
+
 /// The shared exercise. `server` is a freshly-accepted server connection;
 /// `client` is the matching client connection.
 async fn run_case<C: QuicConnection>(server: C, client: C) {

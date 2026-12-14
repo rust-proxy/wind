@@ -1217,6 +1217,19 @@ pub(super) mod tests {
 			}
 		}
 
+		#[cfg(all(feature = "client", any(feature = "quinn", feature = "quiche")))]
+		pub(crate) fn with_blocked_heartbeat(
+			datagrams: mpsc::UnboundedReceiver<Bytes>,
+			started: CancellationToken,
+			dropped: CancellationToken,
+		) -> Self {
+			Self {
+				blocked_uni: Some(started),
+				stream_reply_dropped: Some(dropped),
+				..Self::with_datagrams(datagrams)
+			}
+		}
+
 		/// A connection whose `close`/`export_keying_material` calls are
 		/// recorded. The exporter yields a fixed `0xAB` token so a test can
 		/// present the value the server expects.

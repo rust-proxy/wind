@@ -222,6 +222,23 @@ async fn heartbeat_tick(timer: &mut Option<tokio::time::Interval>) {
 	}
 }
 
+async fn drive_heartbeats<C: QuicConnection>(conn: &C, interval: Option<Duration>) {
+	let mut timer = interval.map(tokio::time::interval);
+	if let Some(timer) = &mut timer {
+		timer.tick().await;
+		// A stream heartbeat can wait for credit across several ticks.
+		timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	}
+	let mut heartbeat = Heartbeat::initial();
+	loop {
+		heartbeat_tick(&mut timer).await;
+		heartbeat = heartbeat.observe(conn.send_heartbeat().await);
+		if heartbeat == Heartbeat::Lost {
+			return;
+		}
+	}
+}
+
 /// Drive one connection's heartbeat and incoming-stream handling until the
 /// connection drops, heartbeats fail repeatedly, or shutdown fires.
 async fn poll_session<C: QuicConnection>(
@@ -234,11 +251,9 @@ async fn poll_session<C: QuicConnection>(
 ) -> eyre::Result<SessionEnd> {
 	let (mut datagram_rx, mut bi_rx, mut uni_rx) = conn.handle_incoming(ctx.clone(), session_cancel.clone()).await?;
 
-	let mut hb_interval = heartbeat_interval.map(tokio::time::interval);
-	let mut heartbeat = Heartbeat::initial();
-	if let Some(timer) = &mut hb_interval {
-		timer.tick().await;
-	}
+	// Keep one in-flight heartbeat across incoming replies. Dropping the
+	// session cancels a pending stream open or write along with the timer.
+	let mut heartbeats = std::pin::pin!(drive_heartbeats(conn, heartbeat_interval));
 
 	loop {
 		tokio::select! {
@@ -250,12 +265,7 @@ async fn poll_session<C: QuicConnection>(
 				info!(target: "tuic_out", "Connection closed");
 				return Ok(SessionEnd::Lost);
 			}
-			_ = heartbeat_tick(&mut hb_interval) => {
-				heartbeat = heartbeat.observe(conn.send_heartbeat().await);
-				if heartbeat == Heartbeat::Lost {
-					return Ok(SessionEnd::Lost);
-				}
-			}
+			_ = &mut heartbeats => return Ok(SessionEnd::Lost),
 			Some(_) = bi_rx.recv() => {
 				warn!(target: "tuic_out", "Received bi-directional stream on Outbound");
 			}
@@ -402,6 +412,36 @@ mod tests {
 		assert_eq!(rx.try_recv().unwrap().payload.as_ref(), &[0]);
 		pending.await;
 		assert_eq!(rx.try_recv().unwrap().payload.as_ref(), &[1]);
+	}
+
+	#[cfg(feature = "server")]
+	#[tokio::test(start_paused = true)]
+	async fn pending_stream_heartbeat_does_not_block_replies_or_shutdown() {
+		let app = wind_core::AppHandle::new();
+		let ctx = app.context();
+		let shutdown = CancellationToken::new();
+		let started = CancellationToken::new();
+		let dropped = CancellationToken::new();
+		let (input, datagrams) = tokio::sync::mpsc::unbounded_channel();
+		let conn = DummyConn::with_blocked_heartbeat(datagrams, started.clone(), dropped.clone());
+		let sessions = Cache::new(1);
+		let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+		sessions.insert(1, Arc::new(TuicUdpStream::new(conn.clone(), 1, tx))).await;
+		let peer = SocketAddr::from(([127, 0, 0, 1], 443));
+		let session = run_session(&ctx, &conn, &sessions, Some(Duration::from_millis(50)), &shutdown, true, peer);
+		let drive = async {
+			started.cancelled().await;
+			input.send(frame(1, 0, 1, 0, 42)).unwrap();
+			assert_eq!(rx.recv().await.unwrap().payload.as_ref(), &[42]);
+			assert!(!dropped.is_cancelled());
+			shutdown.cancel();
+		};
+		let (transition, ()) = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(session, drive) })
+			.await
+			.expect("stream credit blocked the session");
+		assert_eq!(transition, SessionTransition::Shutdown);
+		assert!(dropped.is_cancelled());
+		tokio::time::timeout(Duration::from_secs(1), app.wait()).await.unwrap();
 	}
 
 	#[cfg(feature = "server")]

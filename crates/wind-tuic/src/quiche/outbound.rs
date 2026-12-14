@@ -764,23 +764,31 @@ mod tests {
 			start_echo_server_with(server_opts, |builder| builder.authenticator(Arc::new(auth))).await
 		}
 
-		async fn start_echo_server_with(
-			server_opts: ConnectionOpts,
-			configure: impl FnOnce(TuicheInboundBuilder) -> TuicheInboundBuilder,
-		) -> eyre::Result<(std::net::SocketAddr, tempfile::TempDir)> {
+		fn test_certificate() -> eyre::Result<(tempfile::TempDir, String, String)> {
 			let dir = tempfile::tempdir()?;
 			let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
 			let cert_path = dir.path().join("cert.pem");
 			let key_path = dir.path().join("key.pem");
 			std::fs::write(&cert_path, generated.cert.pem())?;
 			std::fs::write(&key_path, generated.signing_key.serialize_pem())?;
+			Ok((
+				dir,
+				cert_path.to_string_lossy().into_owned(),
+				key_path.to_string_lossy().into_owned(),
+			))
+		}
 
+		async fn start_echo_server_with(
+			server_opts: ConnectionOpts,
+			configure: impl FnOnce(TuicheInboundBuilder) -> TuicheInboundBuilder,
+		) -> eyre::Result<(std::net::SocketAddr, tempfile::TempDir)> {
+			let (dir, cert_path, key_path) = test_certificate()?;
 			let (addr_tx, mut addr_rx) = tokio::sync::watch::channel(None::<std::net::SocketAddr>);
 			let builder = TuicheInboundBuilder::new()
 				.listen_addr("127.0.0.1:0".parse()?)
 				.bound_addr(addr_tx)
-				.certificate_path(cert_path.to_string_lossy().into_owned())
-				.private_key_path(key_path.to_string_lossy().into_owned())
+				.certificate_path(cert_path)
+				.private_key_path(key_path)
 				.connection_opts(server_opts);
 			let inbound = configure(builder).build().await?;
 
@@ -1281,6 +1289,45 @@ mod tests {
 
 			outbound.close();
 			Ok(())
+		}
+
+		#[tokio::test]
+		async fn quiche_heartbeat_survives_a_stream_only_server() -> eyre::Result<()> {
+			let (_dir, cert, key) = test_certificate()?;
+			let tls = wind_quic::ServerTlsConfig::from_pem_paths(cert, key);
+			let transport = ConnectionOpts {
+				udp_relay_mode: TransportUdpRelayMode::Stream,
+				..Default::default()
+			}
+			.to_transport();
+			let mut listener = wind_quic::quiche::bind_server(([127, 0, 0, 1], 0).into(), &tls, &transport, None).await?;
+			tokio::time::timeout(Duration::from_secs(5), async {
+				let outbound = client_builder(
+					listener.local_addr(),
+					Uuid::new_v4(),
+					"test-password",
+					TransportUdpRelayMode::Datagram,
+				)
+				.heartbeat(Duration::from_millis(20))
+				.reconnect(no_reconnect())
+				.build()
+				.await?;
+				let server = listener.accept().await.unwrap();
+				let mut auth = Vec::new();
+				server.accept_uni().await?.read_to_end(&mut auth).await?;
+				assert_eq!(auth.len(), 50);
+				outbound.start_poll().await?;
+				// The supervisor closes the connection after three failed
+				// sends.
+				for _ in 0..4 {
+					let mut frame = Vec::new();
+					server.accept_uni().await?.read_to_end(&mut frame).await?;
+					assert_eq!(frame, [5, 4]);
+				}
+				outbound.close();
+				Ok(())
+			})
+			.await?
 		}
 
 		/// The mirror image: the server transport has DATAGRAM disabled while

@@ -71,13 +71,17 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
 	fn accept_uni(&self) -> impl QuicFuture<Self::RecvStream>;
 
 	/// Send an unreliable datagram (RFC 9221).
+	/// A peer that has not advertised support causes a synchronous
+	/// [`QuicError::Datagram`] error on a live connection.
 	fn send_datagram(&self, data: Bytes) -> Result<(), QuicError>;
 
 	/// Receive the next unreliable datagram.
 	fn read_datagram(&self) -> impl QuicFuture<Bytes>;
 
-	/// The maximum datagram payload the peer will currently accept, or `None`
-	/// if datagrams are not available.
+	/// The maximum datagram payload that can currently be sent, or `None`
+	/// if the peer does not accept datagrams. Disabling local reception via
+	/// [`TransportConfig::enable_datagram`](crate::TransportConfig::enable_datagram)
+	/// also returns `None` on quinn. Quiche permits one-way sends.
 	fn max_datagram_size(&self) -> Option<usize>;
 
 	/// Derive replayable TLS 1.3 early material, if available. A successful

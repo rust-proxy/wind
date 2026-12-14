@@ -108,16 +108,22 @@ pub struct QuinnConnection {
 	conn: quinn::Connection,
 	_endpoint: Option<Arc<Endpoint>>,
 	early_exporter: bool,
+	datagrams_enabled: bool,
 }
 
 impl QuinnConnection {
 	/// Wrap an existing quinn connection (its endpoint is kept alive elsewhere,
 	/// e.g. by a [`QuinnAcceptor`]).
 	pub fn new(conn: quinn::Connection) -> Self {
+		Self::configured(conn, None, true)
+	}
+
+	fn configured(conn: quinn::Connection, endpoint: Option<Endpoint>, datagrams_enabled: bool) -> Self {
 		Self {
 			conn,
-			_endpoint: None,
+			_endpoint: endpoint.map(Arc::new),
 			early_exporter: true,
+			datagrams_enabled,
 		}
 	}
 
@@ -129,10 +135,7 @@ impl QuinnConnection {
 
 	/// Wrap a client connection and retain its dialing endpoint.
 	pub fn with_endpoint(conn: quinn::Connection, endpoint: Endpoint) -> Self {
-		Self {
-			_endpoint: Some(Arc::new(endpoint)),
-			..Self::new(conn)
-		}
+		Self::configured(conn, Some(endpoint), true)
 	}
 
 	/// The underlying quinn connection.
@@ -174,7 +177,13 @@ impl QuicConnection for QuinnConnection {
 	}
 
 	fn max_datagram_size(&self) -> Option<usize> {
-		self.conn.max_datagram_size()
+		// Quinn's size query only checks the peer, but send also checks
+		// whether the local datagram receive buffer is enabled.
+		if self.datagrams_enabled {
+			self.conn.max_datagram_size()
+		} else {
+			None
+		}
 	}
 
 	fn early_keying_material<const N: usize>(&self, label: &[u8], context: &[u8]) -> Result<Option<[u8; N]>, QuicError> {
@@ -227,6 +236,7 @@ impl QuicConnection for QuinnConnection {
 /// A quinn server endpoint that yields [`QuinnConnection`]s.
 pub struct QuinnAcceptor {
 	endpoint: Endpoint,
+	datagrams_enabled: bool,
 }
 
 impl QuinnAcceptor {
@@ -241,7 +251,10 @@ impl QuinnAcceptor {
 	pub async fn accept(&self) -> Option<Result<QuinnConnection, QuicError>> {
 		let incoming = self.endpoint.accept().await?;
 		Some(match incoming.accept() {
-			Ok(connecting) => connecting.await.map(QuinnConnection::new).map_err(Into::into),
+			Ok(connecting) => connecting
+				.await
+				.map(|conn| QuinnConnection::configured(conn, None, self.datagrams_enabled))
+				.map_err(Into::into),
 			Err(e) => Err(QuicError::ConnectionLost(e.to_string())),
 		})
 	}
@@ -267,7 +280,10 @@ pub fn bind_server(
 	let endpoint =
 		Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(server_config), socket, Arc::new(TokioRuntime))
 			.map_err(|e| QuicError::Endpoint(format!("create endpoint: {e}")))?;
-	Ok(QuinnAcceptor { endpoint })
+	Ok(QuinnAcceptor {
+		endpoint,
+		datagrams_enabled: transport.enable_datagram,
+	})
 }
 
 /// The local address a client socket binds before dialing `peer`.
@@ -317,7 +333,11 @@ pub async fn connect(
 	// Keep the endpoint alive alongside the connection: quinn drives connection
 	// I/O from the endpoint's task, so dropping it here would tear the
 	// connection down.
-	Ok(QuinnConnection::with_endpoint(connection, endpoint))
+	Ok(QuinnConnection::configured(
+		connection,
+		Some(endpoint),
+		transport.enable_datagram,
+	))
 }
 
 /// A quinn client endpoint that reuses the same TLS [`ClientConfig`] across
@@ -339,6 +359,7 @@ pub struct QuinnClient {
 	endpoint: Endpoint,
 	client_config: ClientConfig,
 	server_name: String,
+	datagrams_enabled: bool,
 }
 
 impl QuinnClient {
@@ -376,6 +397,7 @@ impl QuinnClient {
 			quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
 				.map_err(|e| QuicError::Tls(format!("quinn client config: {e}")))?,
 		));
+		let datagrams_enabled = transport.enable_datagram;
 		let mut transport = build_transport(transport)?;
 		if let Some(factory) = controller {
 			transport.congestion_controller_factory(factory);
@@ -391,6 +413,7 @@ impl QuinnClient {
 			endpoint,
 			client_config,
 			server_name: tls_cfg.server_name.clone(),
+			datagrams_enabled,
 		})
 	}
 
@@ -420,7 +443,11 @@ impl QuinnClient {
 	/// Connect to `peer` and wait for the handshake to complete.
 	pub async fn connect(&self, peer: SocketAddr) -> Result<QuinnConnection, QuicError> {
 		let conn = self.connecting(peer)?.await?;
-		Ok(QuinnConnection::with_endpoint(conn, self.endpoint.clone()))
+		Ok(QuinnConnection::configured(
+			conn,
+			Some(self.endpoint.clone()),
+			self.datagrams_enabled,
+		))
 	}
 
 	/// The underlying quinn endpoint.
@@ -457,9 +484,14 @@ fn build_transport(t: &TransportConfig) -> Result<QuinnTransport, QuicError> {
 		tr.receive_window(conn_window);
 	}
 
-	if let Some(idle) = t.max_idle_timeout {
-		let idle = IdleTimeout::try_from(idle).map_err(|_| QuicError::Other("max_idle_timeout out of range".into()))?;
-		tr.max_idle_timeout(Some(idle));
+	let idle = t
+		.max_idle_timeout
+		.map(IdleTimeout::try_from)
+		.transpose()
+		.map_err(|_| QuicError::Other("max_idle_timeout out of range".into()))?;
+	tr.max_idle_timeout(idle);
+	if !t.enable_datagram {
+		tr.datagram_receive_buffer_size(None);
 	}
 
 	if let Some(factory) = congestion_factory(t) {
@@ -506,6 +538,16 @@ mod tests {
 	use super::*;
 
 	const MIB: u64 = 1024 * 1024;
+
+	#[test]
+	fn disables_the_default_idle_timeout() {
+		let t = TransportConfig {
+			max_idle_timeout: None,
+			..Default::default()
+		};
+		let tr = build_transport(&t).unwrap();
+		assert!(format!("{tr:?}").contains(" max_idle_timeout: None,"), "{tr:?}");
+	}
 
 	/// Read one numeric field out of quinn's `TransportConfig` debug rendering.
 	///

@@ -136,7 +136,7 @@ pub struct TransportConfig {
 	pub max_concurrent_bidi_streams: u64 = 100,
 	/// Maximum number of concurrent peer-initiated unidirectional streams.
 	pub max_concurrent_uni_streams: u64 = 100,
-	/// Connection-level send window, in bytes.
+	/// Connection-level send window, in bytes (quinn only).
 	pub send_window: u64 = 8 * 1024 * 1024,
 	/// Connection / per-stream receive window, in bytes. Legacy single knob;
 	/// the per-direction overrides below take precedence when set. The quinn
@@ -161,11 +161,11 @@ pub struct TransportConfig {
 	/// ceiling (`max_connection_window`); quinn's fixed connection
 	/// `receive_window`. `None` leaves the backend default.
 	pub max_conn_receive_window: Option<u64> = None,
-	/// Idle timeout. `None` disables it.
+	/// Idle timeout. `None` disables the local limit. The peer can still set one.
 	pub max_idle_timeout: Option<Duration> = Some(Duration::from_secs(30)),
-	/// Initial MTU guess.
+	/// Initial MTU guess (quinn only).
 	pub initial_mtu: u16 = 1200,
-	/// Lower bound on the MTU.
+	/// Lower bound on the MTU (quinn only).
 	pub min_mtu: u16 = 1200,
 	/// Enable generic segmentation offload (quinn only; ignored by quiche).
 	pub gso: bool = false,
@@ -178,11 +178,14 @@ pub struct TransportConfig {
 	/// Per-algorithm congestion-control tuning. Each backend applies the subset
 	/// it supports.
 	pub cc: CongestionTuning,
-	/// Advertise QUIC DATAGRAM (RFC 9221) support.
+	/// Advertise support for receiving QUIC DATAGRAM frames (RFC 9221).
+	/// Disabling this also disables sending on quinn. On quiche, sending
+	/// remains available if the peer advertises support.
 	pub enable_datagram: bool = true,
-	/// Allow 0-RTT early data (resumption).
+	/// Allow 0-RTT early data on servers and quiche clients. Quinn clients
+	/// use [`ClientTlsConfig::enable_early_data`].
 	pub enable_0rtt: bool = false,
-	/// ALPN protocols to advertise, most-preferred first.
+	/// Server ALPN protocols, most-preferred first. Clients use [`ClientTlsConfig::alpn`].
 	pub alpn: Vec<Vec<u8>>,
 }
 
@@ -253,8 +256,9 @@ pub struct ClientTlsConfig {
 	pub verify_certificate: bool,
 	/// ALPN protocols to advertise, most-preferred first.
 	pub alpn: Vec<Vec<u8>>,
-	/// Allow 0-RTT early data on resumed sessions. Requires the server to
-	/// accept it (`TransportConfig::enable_0rtt`) and a cached session ticket.
+	/// Allow 0-RTT early data on resumed quinn sessions. Requires server
+	/// support and a cached ticket. Quiche clients use
+	/// [`TransportConfig::enable_0rtt`].
 	pub enable_early_data: bool,
 }
 

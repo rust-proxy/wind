@@ -120,9 +120,13 @@ impl QuicConnection for QuicheConnection {
 	}
 
 	fn send_datagram(&self, data: Bytes) -> Result<(), QuicError> {
-		if let Some(max) = self.max_datagram_size()
-			&& data.len() > max
-		{
+		if self.0.shared.closed.is_cancelled() {
+			return Err(self.0.shared.close_reason());
+		}
+		let max = self
+			.max_datagram_size()
+			.ok_or_else(|| QuicError::Datagram("peer does not support datagrams".into()))?;
+		if data.len() > max {
 			return Err(QuicError::Datagram(format!("datagram {} bytes > max {}", data.len(), max)));
 		}
 		self.0
