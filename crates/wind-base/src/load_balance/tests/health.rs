@@ -1,6 +1,6 @@
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use wind_core::{BoxTcpStream, ConnectTarget, TcpConnector};
+use wind_core::{BoxTcpStream, ConnectTarget, TcpConnector, connector};
 
 use super::*;
 
@@ -10,6 +10,8 @@ const GET: &[u8] = b"GET /check HTTP/1.1\r\nHost: probe.test\r\nConnection: clos
 enum Behavior {
 	Dial,
 	DialError,
+	EmptyResponse,
+	SlowDial(OnceLock<tokio::io::DuplexStream>),
 	BlockedDial,
 	Relay,
 	BlockedRelay,
@@ -45,9 +47,10 @@ impl Probe {
 	}
 }
 
-#[async_trait]
 impl TcpConnector for Probe {
-	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+	type Stream = tokio::io::DuplexStream;
+
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<Self::Stream> {
 		self.dials.fetch_add(1, Ordering::Relaxed);
 		if matches!(self.behavior, Behavior::BlockedDial) {
 			return self.block().await;
@@ -59,20 +62,25 @@ impl TcpConnector for Probe {
 		if matches!(self.behavior, Behavior::DialError) {
 			eyre::bail!("dial failed");
 		}
-		// Dropping the peer leaves one response byte and rejects any duplicate
-		// GET.
 		let (client, mut peer) = tokio::io::duplex(1);
-		peer.write_all(b"H").await?;
-		Ok(Box::new(client))
+		if let Behavior::SlowDial(held) = &self.behavior {
+			tokio::time::sleep(Duration::from_secs(4)).await;
+			held.set(peer).unwrap();
+		} else if !matches!(self.behavior, Behavior::EmptyResponse) {
+			// Dropping the peer leaves one response byte and rejects any
+			// duplicate GET.
+			peer.write_all(b"H").await?;
+		}
+		Ok(client)
 	}
 }
 
 #[async_trait]
 impl Outbound for Probe {
-	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
+	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
 		match self.behavior {
 			Behavior::Relay | Behavior::BlockedRelay => None,
-			_ => Some(self),
+			_ => Some(connector::probe_tcp(self, request, response).await),
 		}
 	}
 
@@ -100,12 +108,23 @@ async fn probes_use_the_connector_and_only_bridge_when_it_is_absent() {
 	for (behavior, alive, expected) in [
 		(Behavior::Dial, true, (1, 0)),
 		(Behavior::DialError, false, (1, 0)),
+		(Behavior::EmptyResponse, false, (1, 0)),
 		(Behavior::Relay, true, (0, 1)),
 	] {
 		let proxy = Probe::new(behavior);
 		assert_eq!(check_proxy_health(proxy.clone(), URL).await, alive);
 		assert_eq!(proxy.calls(), expected);
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn dial_and_first_read_share_one_deadline() {
+	let proxy = Probe::new(Behavior::SlowDial(OnceLock::new()));
+	let started = tokio::time::Instant::now();
+	let probe = check_proxy_health(proxy.clone(), URL);
+	assert!(!timeout(Duration::from_secs(6), probe).await.unwrap());
+	assert!(started.elapsed() >= Duration::from_secs(5));
+	assert_eq!(proxy.calls(), (1, 0));
 }
 
 #[tokio::test(start_paused = true)]

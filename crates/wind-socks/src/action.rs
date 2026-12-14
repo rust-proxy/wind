@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tracing::Instrument;
 use wind_core::{
-	BoxTcpStream, ConnectRequest, Outbound, RoutedFlow, TcpConnector,
+	ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
 	udp::UdpStream,
@@ -60,19 +60,20 @@ impl SocksOutbound {
 	}
 }
 
-#[async_trait]
 impl TcpConnector for SocksOutbound {
-	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+	type Stream = TcpStream;
+
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<Self::Stream> {
 		let mut stream = connect_socks5_tcp(request.target(), &self.opts).await?;
 		stream.write_all(request.initial_data).await?;
-		Ok(Box::new(stream))
+		Ok(stream)
 	}
 }
 
 #[async_trait]
 impl Outbound for SocksOutbound {
-	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
-		Some(self)
+	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
+		Some(connector::probe_tcp(self, request, response).await)
 	}
 
 	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {

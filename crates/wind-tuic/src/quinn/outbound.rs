@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use uuid::Uuid;
 use wind_core::{
-	AppContext, BoxTcpStream, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, tcp::AbstractTcpStream,
+	AppContext, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector, tcp::AbstractTcpStream,
 	types::TargetAddr,
 };
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
@@ -784,16 +784,15 @@ async fn reconnect_loop(
 /// drives authentication and any required replay on subsequent I/O.
 pub type TuicTcpStream = ConnectorStream<'static>;
 
-#[async_trait]
 impl TcpConnector for TuicOutbound {
-	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+	type Stream = TuicTcpStream;
+
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<Self::Stream> {
 		let demand = self.demand.clone();
 		let connection = self.connection.clone();
-		let stream = self
-			.resumption
+		self.resumption
 			.connect(request, async move { demand.current(&connection).await })
-			.await?;
-		Ok(Box::new(stream))
+			.await
 	}
 }
 
@@ -812,8 +811,8 @@ async fn relay_tcp<S: AbstractTcpStream + ?Sized>(stream: &mut S, opening: Openi
 
 #[async_trait]
 impl Outbound for TuicOutbound {
-	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
-		Some(self)
+	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
+		Some(connector::probe_tcp(self, request, response).await)
 	}
 
 	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {

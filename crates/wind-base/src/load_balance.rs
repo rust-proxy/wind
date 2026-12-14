@@ -367,18 +367,15 @@ async fn check_proxy_health(proxy: Arc<dyn Outbound>, url: &str) -> bool {
 
 async fn probe_http(proxy: Arc<dyn Outbound>, target: TargetAddr, request: &[u8]) -> eyre::Result<usize> {
 	let mut buf = [0u8; 256];
-	if let Some(connector) = proxy.tcp_connector() {
-		// The periodic GET can be replayed. Let the transport coalesce it with
-		// connection setup, and never retry a failed dial through handle_tcp.
-		let mut client = connector
-			.connect_tcp(&ConnectRequest {
-				mode: ConnectMode::AllowEarlyData,
-				initial_data: request,
-				..ConnectRequest::new(&target)
-			})
-			.await?;
-		client.flush().await?;
-		return Ok(client.read(&mut buf).await?);
+	// The periodic GET can be replayed. Let the transport coalesce it with
+	// connection setup, and never retry a failed dial through handle_tcp.
+	let dial = ConnectRequest {
+		mode: ConnectMode::AllowEarlyData,
+		initial_data: request,
+		..ConnectRequest::new(&target)
+	};
+	if let Some(result) = proxy.probe_tcp(&dial, &mut buf).await {
+		return result;
 	}
 
 	// Relay-only outbounds need a synthetic inbound and a bridge.

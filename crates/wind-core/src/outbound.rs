@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::{flow::RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
+use crate::{ConnectRequest, flow::RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
 
 /// Object-safe outbound handler.
 ///
@@ -9,8 +9,11 @@ use crate::{flow::RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
 /// handlers can be stored in a `HashMap` and shared behind `Arc<dyn Outbound>`.
 #[async_trait]
 pub trait Outbound: Send + Sync + 'static {
-	/// Independent dialing, when supported by this outbound.
-	fn tcp_connector(&self) -> Option<&dyn crate::TcpConnector> {
+	/// Probe through the concrete connector with
+	/// [`crate::connector::probe_tcp`]. Only return `None` when the caller must
+	/// use a relay. A failed probe returns `Some(Err(_))` so the request is
+	/// never sent twice.
+	async fn probe_tcp(&self, _request: &ConnectRequest<'_>, _response: &mut [u8]) -> Option<eyre::Result<usize>> {
 		None
 	}
 

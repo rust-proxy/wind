@@ -12,7 +12,7 @@ use tokio::{
 };
 use tracing::Instrument;
 use wind_core::{
-	BoxTcpStream, ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector,
+	ConnectMode, ConnectRequest, Outbound, RoutedFlow, TcpConnector, connector,
 	resolve::Resolver,
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
@@ -84,19 +84,20 @@ impl DirectOutbound {
 	}
 }
 
-#[async_trait]
 impl TcpConnector for DirectOutbound {
-	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream> {
+	type Stream = TcpStream;
+
+	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<Self::Stream> {
 		let mut stream = self.dial_tcp(request.target(), request.mode).await?;
 		stream.write_all(request.initial_data).await?;
-		Ok(Box::new(stream))
+		Ok(stream)
 	}
 }
 
 #[async_trait]
 impl Outbound for DirectOutbound {
-	fn tcp_connector(&self) -> Option<&dyn TcpConnector> {
-		Some(self)
+	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
+		Some(connector::probe_tcp(self, request, response).await)
 	}
 
 	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
@@ -519,11 +520,10 @@ mod tests {
 			},
 			Arc::new(DualStack),
 		);
-		let connector = outbound.tcp_connector().unwrap();
 		tokio::time::timeout(Duration::from_secs(5), async {
 			let initial = vec![0x5a; 128 * 1024];
 			let send = async {
-				let mut client = connector
+				let mut client: TcpStream = outbound
 					.connect_tcp(&ConnectRequest {
 						mode: ConnectMode::AllowEarlyData,
 						initial_data: &initial,
@@ -548,7 +548,7 @@ mod tests {
 
 			// With TFO configured, an established-only caller can still read
 			// first without a write to trigger the handshake.
-			let mut client = connector.connect_tcp(&ConnectRequest::new(&target)).await?;
+			let mut client = outbound.connect_tcp(&ConnectRequest::new(&target)).await?;
 			let (mut peer, _) = listener.accept().await?;
 			peer.write_all(b"S").await?;
 			assert_eq!(client.read_u8().await?, b'S');

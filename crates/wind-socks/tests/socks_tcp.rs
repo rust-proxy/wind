@@ -316,7 +316,7 @@ async fn socks4_and_4a_relay_pipelined_payload_in_both_modes() {
 
 #[tokio::test]
 async fn connector_authenticates_then_delivers_the_initial_data_once_before_later_writes() -> eyre::Result<()> {
-	use wind_core::{ConnectMode, ConnectRequest};
+	use wind_core::{ConnectMode, ConnectRequest, TcpConnector};
 	use wind_socks::action::{SocksOutbound, SocksOutboundOpts};
 
 	let echo = spawn_echo().await;
@@ -339,15 +339,8 @@ async fn connector_authenticates_then_delivers_the_initial_data_once_before_late
 		..ConnectRequest::new(&target)
 	};
 	tokio::time::timeout(Duration::from_secs(5), async {
-		assert!(
-			outbound("wrong")
-				.tcp_connector()
-				.unwrap()
-				.connect_tcp(&request)
-				.await
-				.is_err()
-		);
-		let mut stream = outbound("demo").tcp_connector().unwrap().connect_tcp(&request).await?;
+		assert!(outbound("wrong").connect_tcp(&request).await.is_err());
+		let mut stream: TcpStream = outbound("demo").connect_tcp(&request).await?;
 		stream.write_all(b"tail").await?;
 		stream.shutdown().await?;
 		let mut echoed = Vec::new();

@@ -1,7 +1,7 @@
 // Real QUIC, including the production TUIC dialer, decoder and admission hooks.
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 use uuid::Uuid;
-use wind_core::{ConnInfo, ConnectionPermit, ConnectMode, ConnectRequest, ConnectionHooks, UserId};
+use wind_core::{ConnInfo, ConnectionPermit, ConnectMode, ConnectRequest, ConnectionHooks, TcpConnector, UserId};
 
 use super::*;
 use crate::{
@@ -384,7 +384,7 @@ async fn check_live_relay(client: &TuicOutbound, echo: &tokio::net::TcpListener)
 		initial_data: &data,
 		..ConnectRequest::new(&target)
 	};
-	let mut conn = client.tcp_connector().unwrap().connect_tcp(&request).await.unwrap();
+	let mut conn = TcpConnector::connect_tcp(client, &request).await.unwrap();
 	conn.write_all(b"tail").await.unwrap();
 	conn.shutdown().await.unwrap();
 	let (mut peer, _) = echo.accept().await.unwrap();
@@ -472,15 +472,13 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 		let endpoint = SocketAddr::new(local.ip(), client.endpoint.local_addr().unwrap().port());
 		check_live_relay(&client, &echo).await;
 		old.inner().close(0u32.into(), b"reconnect");
-		let connector = client.tcp_connector().unwrap();
 		let request = ConnectRequest {
 			mode: ConnectMode::AllowEarlyData,
 			..ConnectRequest::new(&target)
 		};
 		let run = async {
-			// Start with the production Outbound -> TcpConnector -> copy_io
-			// path. Even FIN on the downstream side must leave the early bytes
-			// readable.
+			// Even FIN on the downstream side must leave the early bytes
+			// readable through the production relay.
 			let (mut app, local) = tokio::io::duplex(64);
 			app.write_all(b"hello").await.unwrap();
 			app.shutdown().await.unwrap();
@@ -502,7 +500,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 			// Join an existing offer, then drop the original waiter. Without
 			// its own demand subscription the second stream loses the
 			// connection.
-			let second = connector.connect_tcp(&request).await.unwrap();
+			let second = TcpConnector::connect_tcp(&client, &request).await.unwrap();
 			let (mut greeting, _) = echo.accept().await.unwrap();
 			// A default request must still wait for publication on the same
 			// offer.
@@ -510,12 +508,12 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 				initial_data: b"held",
 				..ConnectRequest::new(&target)
 			};
-			let mut held = connector.connect_tcp(&default);
-			assert!(futures_util::poll!(&mut held).is_pending());
-			let (mut other, _) = echo.accept().await.unwrap();
-			assert!(futures_util::poll!(std::pin::pin!(other.read_u8())).is_pending());
-			drop(held);
-			drop(other);
+			{
+				let mut held = std::pin::pin!(TcpConnector::connect_tcp(&client, &default));
+				assert!(futures_util::poll!(&mut held).is_pending());
+				let (mut other, _) = echo.accept().await.unwrap();
+				assert!(futures_util::poll!(std::pin::pin!(other.read_u8())).is_pending());
+			}
 			drop(first);
 			drop(peer);
 			greeting.write_all(b"ready").await.unwrap();

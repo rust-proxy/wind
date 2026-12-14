@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use async_trait::async_trait;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{RoutedFlow, tcp::AbstractTcpStream, types::TargetAddr};
 
@@ -69,13 +69,26 @@ impl<'a> ConnectRequest<'a> {
 /// Opens an owned stream without taking ownership of the downstream connection.
 ///
 /// ```
-/// use wind_core::{BoxTcpStream, ConnectRequest, TcpConnector, types::TargetAddr};
+/// use wind_core::{ConnectRequest, TcpConnector, types::TargetAddr};
 ///
-/// async fn dial(connector: &dyn TcpConnector, target: &TargetAddr) -> eyre::Result<BoxTcpStream> {
+/// async fn dial<C: TcpConnector>(connector: &C, target: &TargetAddr) -> eyre::Result<C::Stream> {
 /// 	connector.connect_tcp(&ConnectRequest::new(target)).await
 /// }
 /// ```
-#[async_trait]
 pub trait TcpConnector: Send + Sync + 'static {
-	async fn connect_tcp(&self, request: &ConnectRequest<'_>) -> eyre::Result<BoxTcpStream>;
+	type Stream: AbstractTcpStream + 'static;
+
+	fn connect_tcp(&self, request: &ConnectRequest<'_>) -> impl Future<Output = eyre::Result<Self::Stream>> + Send;
+}
+
+/// Dial, flush the request's initial data and read the first response bytes.
+/// The caller owns the deadline for the whole exchange.
+pub async fn probe_tcp(
+	connector: &impl TcpConnector,
+	request: &ConnectRequest<'_>,
+	response: &mut [u8],
+) -> eyre::Result<usize> {
+	let mut stream = connector.connect_tcp(request).await?;
+	stream.flush().await?;
+	Ok(stream.read(response).await?)
 }
