@@ -8,7 +8,6 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
 	sync::Mutex,
@@ -59,12 +58,21 @@ pub struct LoadBalanceOpts {
 
 /// A shared outbound graph. Build children before their parents so that
 /// nested groups keep their own selection state and health-check workers.
-pub enum Node<O: ?Sized> {
+pub enum Node<O> {
 	Leaf(Arc<O>),
 	Group(Arc<LoadBalanceOutbound<O>>),
 }
 
-impl<O: Outbound + ?Sized> Node<O> {
+impl<O> Clone for Node<O> {
+	fn clone(&self) -> Self {
+		match self {
+			Self::Leaf(outbound) => Self::Leaf(outbound.clone()),
+			Self::Group(group) => Self::Group(group.clone()),
+		}
+	}
+}
+
+impl<O: Outbound> Node<O> {
 	async fn select_leaf(&self, target: &TargetAddr) -> &Arc<O> {
 		let mut node = self;
 		loop {
@@ -80,12 +88,12 @@ impl<O: Outbound + ?Sized> Node<O> {
 	}
 }
 
-struct ProxyState<O: ?Sized> {
+struct ProxyState<O> {
 	outbound: Node<O>,
 	alive: AtomicBool,
 }
 
-impl<O: ?Sized> ProxyState<O> {
+impl<O> ProxyState<O> {
 	fn is_alive(&self) -> bool {
 		self.alive.load(Ordering::Relaxed)
 	}
@@ -167,7 +175,7 @@ enum HealthChecks {
 ///
 /// When `lazy`, no health checking happens at all: [`Self::start_health_check`]
 /// is a no-op and every child counts as alive.
-pub struct LoadBalanceOutbound<O: ?Sized> {
+pub struct LoadBalanceOutbound<O> {
 	proxies: Arc<[ProxyState<O>]>,
 	strategy: LoadBalanceStrategy,
 	health_checks: HealthChecks,
@@ -178,7 +186,7 @@ pub struct LoadBalanceOutbound<O: ?Sized> {
 	sticky_cache: Mutex<HashMap<TargetAddr, (Instant, usize)>>,
 }
 
-impl<O: Outbound + ?Sized> LoadBalanceOutbound<O> {
+impl<O: Outbound> LoadBalanceOutbound<O> {
 	/// Create a new load-balance outbound.
 	///
 	/// # Panics
@@ -304,9 +312,8 @@ impl<O: Outbound + ?Sized> LoadBalanceOutbound<O> {
 	}
 }
 
-#[async_trait]
-impl<O: Outbound + ?Sized> Outbound for Node<O> {
-	async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+impl<O: Outbound> Outbound for Node<O> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, stream: S) -> eyre::Result<()> {
 		let span = tracing::debug_span!("lb_tcp", target = %ctx.forward_target());
 		async move { self.select_leaf(ctx.forward_target()).await.handle_tcp(ctx, stream).await }
 			.instrument(span)
@@ -326,7 +333,7 @@ impl<O: Outbound + ?Sized> Outbound for Node<O> {
 // ---------------------------------------------------------------------------
 
 /// Background loop that probes every child proxy at `interval`.
-async fn health_check_loop<O: Outbound + ?Sized>(proxies: Arc<[ProxyState<O>]>, url: String, interval: Duration) {
+async fn health_check_loop<O: Outbound>(proxies: Arc<[ProxyState<O>]>, url: String, interval: Duration) {
 	// Stagger the first probe so we don't hammer all proxies simultaneously.
 	let stagger = interval.max(Duration::from_secs(10)) / proxies.len().max(1) as u32;
 
@@ -351,7 +358,7 @@ async fn health_check_loop<O: Outbound + ?Sized>(proxies: Arc<[ProxyState<O>]>, 
 /// Check whether `proxy` can reach the URL host by tunnelling an HTTP GET
 /// through it.  Returns `true` if we receive any HTTP response bytes within
 /// the timeout.
-async fn check_proxy_health<O: Outbound + ?Sized>(proxy: &Node<O>, url: &str) -> bool {
+async fn check_proxy_health<O: Outbound>(proxy: &Node<O>, url: &str) -> bool {
 	let (host, port, path) = match parse_http_url(url) {
 		Some(v) => v,
 		None => {
@@ -380,7 +387,7 @@ async fn check_proxy_health<O: Outbound + ?Sized>(proxy: &Node<O>, url: &str) ->
 	}
 }
 
-async fn probe_http<O: Outbound + ?Sized>(proxy: &Node<O>, target: TargetAddr, request: &[u8]) -> eyre::Result<usize> {
+async fn probe_http<O: Outbound>(proxy: &Node<O>, target: TargetAddr, request: &[u8]) -> eyre::Result<usize> {
 	// Select inside the deadline and keep the same leaf for the relay fallback.
 	let proxy = proxy.select_leaf(&target).await;
 	let mut buf = [0u8; 256];
@@ -413,7 +420,7 @@ async fn probe_http<O: Outbound + ?Sized>(proxy: &Node<O>, target: TargetAddr, r
 	// stopped.
 	let proxy = proxy.clone();
 	let _handler = AbortOnDropHandle::new(tokio::spawn(async move {
-		let _ = proxy.handle_tcp(RoutedFlow::direct(health_ctx), Box::new(server)).await;
+		let _ = proxy.handle_tcp(RoutedFlow::direct(health_ctx), server).await;
 	}));
 
 	client.write_all(request).await?;
@@ -469,9 +476,8 @@ mod tests {
 		}
 	}
 
-	#[async_trait]
 	impl Outbound for DummyOutbound {
-		async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, _stream: S) -> eyre::Result<()> {
 			Ok(())
 		}
 
@@ -550,9 +556,8 @@ mod tests {
 			stopped: tokio_util::sync::CancellationToken,
 		}
 
-		#[async_trait]
 		impl Outbound for HangingProbe {
-			async fn handle_tcp(&self, _: RoutedFlow, _stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+			async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _stream: S) -> eyre::Result<()> {
 				let _exit = self.stopped.clone().drop_guard();
 				self.entered.send(())?;
 				std::future::pending().await

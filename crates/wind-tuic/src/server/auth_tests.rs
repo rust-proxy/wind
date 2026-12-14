@@ -89,7 +89,7 @@ async fn cancelling_a_blocked_authentication_releases_both_stages() {
 		"127.0.0.1:12345".parse().unwrap(),
 		Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),
 		Duration::from_secs(5),
-		Dispatcher::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
+		Dispatcher::<_, std::convert::Infallible>::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
 		cancel.clone(),
 		None,
 		InboundHooks {
@@ -123,7 +123,7 @@ async fn stalled_connect_hook_is_bounded_by_the_auth_timeout() {
 		"127.0.0.1:12345".parse().unwrap(),
 		Arc::new(crate::StaticTuicAuth::new(Default::default())),
 		Duration::from_secs(1),
-		Dispatcher::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
+		Dispatcher::<_, std::convert::Infallible>::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
 		CancellationToken::new(),
 		None,
 		InboundHooks {

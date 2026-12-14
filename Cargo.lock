@@ -6065,7 +6065,6 @@ dependencies = [
 name = "wind-hysteria2"
 version = "0.3.1"
 dependencies = [
- "async-trait",
  "bytes",
  "eyre",
  "h3",
@@ -6084,7 +6083,6 @@ dependencies = [
 name = "wind-naive"
 version = "0.3.1"
 dependencies = [
- "async-trait",
  "bollard",
  "eyre",
  "futures-util",

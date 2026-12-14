@@ -7,9 +7,10 @@ use tokio::{
 	time::timeout,
 };
 use wind_core::{
-	AbstractInbound, App, AppContext, BoxTcpStream, ConnInfo, ConnectionHooks, ConnectionPermit, FlowContext, InboundStart,
-	Outbound, Plugin, Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, Startup,
+	AbstractInbound, App, AppContext, ConnInfo, ConnectionHooks, ConnectionPermit, FlowContext, InboundStart, Outbound, Plugin,
+	Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, Startup,
 	rule::NetworkType,
+	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{UdpChannels, UdpPacket, UdpStream},
 };
@@ -106,8 +107,8 @@ impl AbstractInbound for Idle {
 
 struct Listeners(Arc<Notify>, Arc<Notify>);
 
-impl Plugin for Listeners {
-	async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+impl Plugin<Echo> for Listeners {
+	async fn build(self, app: &mut Startup<Echo>) -> eyre::Result<()> {
 		app.add_inbound_with_outbound("echo", |_, ctx| Idle(ctx));
 		app.add_inbound_with(move |hooks, ctx| Probe {
 			hooks: hooks.connection.unwrap(),
@@ -136,9 +137,8 @@ impl Router for Policy {
 
 struct Echo;
 
-#[async_trait]
 impl Outbound for Echo {
-	async fn handle_tcp(&self, flow: RoutedFlow, mut stream: BoxTcpStream) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, flow: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		assert_eq!(flow.routing_context().protocol, PROTOCOL);
 		let mut data = [0; 3];
 		stream.read_exact(&mut data).await?;
@@ -191,7 +191,7 @@ async fn dropping_start_without_reporting_readiness_rolls_back_the_group() {
 		}
 	}
 
-	let app = App::new()
+	let app = App::<Echo>::new()
 		.set_router(Policy)
 		.add_inbound_with(|_, ctx| Idle(ctx))
 		.add_inbound_with(|_, _| MissingReady)
@@ -209,7 +209,7 @@ async fn dropping_start_without_reporting_readiness_rolls_back_the_group() {
 
 #[tokio::test]
 async fn invalid_binding_fails_before_any_factory_runs() {
-	let app = App::new()
+	let app = App::<Echo>::new()
 		.set_router(Policy)
 		.add_inbound_with(|_, _| -> Idle { panic!("factory ran before validation") })
 		.add_inbound_with_outbound("missing", |_, ctx| Idle(ctx));
@@ -221,8 +221,8 @@ async fn invalid_binding_fails_before_any_factory_runs() {
 async fn duplicate_outbounds_fail_startup_in_registration_order() -> eyre::Result<()> {
 	struct RegisterEcho;
 
-	impl Plugin for RegisterEcho {
-		async fn build(self, startup: &mut Startup) -> eyre::Result<()> {
+	impl Plugin<Echo> for RegisterEcho {
+		async fn build(self, startup: &mut Startup<Echo>) -> eyre::Result<()> {
 			let original = startup.outbound("echo").cloned();
 			let result = startup.add_outbound("echo", Arc::new(Echo));
 			if let Some(original) = original {
@@ -257,8 +257,8 @@ async fn early_listener_only_keeps_registered_outbounds_until_shutdown() -> eyre
 	let handler = Arc::new(Echo);
 	let weak = Arc::downgrade(&handler);
 	struct Early;
-	impl Plugin for Early {
-		async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+	impl Plugin<Echo> for Early {
+		async fn build(self, app: &mut Startup<Echo>) -> eyre::Result<()> {
 			app.start_dependency(None, |scope| Ok(Idle(scope)))
 		}
 	}

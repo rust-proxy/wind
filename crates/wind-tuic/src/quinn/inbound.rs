@@ -697,7 +697,7 @@ mod tests {
 			..Default::default()
 		};
 		let inbound = TuicInbound::new(ctx.clone(), opts);
-		let dispatcher = Dispatcher::new(TestRouter, ctx.clone());
+		let dispatcher = Dispatcher::<_, std::convert::Infallible>::new(TestRouter, ctx.clone());
 		let listener = tokio::spawn(async move { inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await });
 
 

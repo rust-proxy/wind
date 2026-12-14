@@ -40,9 +40,8 @@ impl Router for ForwardRouter {
 /// target and copies bytes bidirectionally.
 struct RelayOutbound;
 
-#[async_trait::async_trait]
 impl Outbound for RelayOutbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let mut upstream = match ctx.forward_target() {
 			TargetAddr::Domain(host, port) if host == "echo.test" => TcpStream::connect((Ipv4Addr::LOCALHOST, *port)).await?,
 			target => TcpStream::connect(target.to_string()).await?,
@@ -89,7 +88,7 @@ async fn spawn_socks(auth: Option<Arc<dyn UserPassAuthenticator>>) -> (SocketAdd
 async fn spawn_listener(
 	mode: InboundMode,
 	auth: Option<Arc<dyn UserPassAuthenticator>>,
-	outbound: Arc<dyn Outbound>,
+	outbound: Arc<impl Outbound>,
 ) -> (SocketAddr, CancellationToken) {
 	spawn_limited(
 		mode,
@@ -104,7 +103,7 @@ async fn spawn_listener(
 async fn spawn_limited(
 	mode: InboundMode,
 	auth: Option<Arc<dyn UserPassAuthenticator>>,
-	outbound: Arc<dyn Outbound>,
+	outbound: Arc<impl Outbound>,
 	admission: wind_core::TcpAdmission,
 	timeout: Duration,
 ) -> (SocketAddr, CancellationToken) {

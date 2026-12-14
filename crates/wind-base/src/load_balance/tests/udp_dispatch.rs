@@ -38,9 +38,8 @@ struct Child {
 	sessions: mpsc::UnboundedSender<Session>,
 }
 
-#[async_trait]
 impl Outbound for Child {
-	async fn handle_tcp(&self, _: RoutedFlow, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
 		unreachable!("UDP only")
 	}
 

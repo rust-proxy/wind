@@ -39,7 +39,6 @@ wind-core.workspace = true
 wind-quic.workspace = true
 
 # Async runtime
-async-trait = "0.1"
 tokio = { version = "1", default-features = false, features = ["net", "sync", "io-util", "rt", "macros", "time"] }
 
 # Error handling

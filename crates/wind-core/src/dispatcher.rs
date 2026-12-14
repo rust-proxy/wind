@@ -9,8 +9,8 @@
 //! * [`Router`] – an **async** trait that inspects the destination and returns
 //!   a [`RouteDecision`].  Implementations live in the application crate (e.g.
 //!   `tuic-server`) where ACL rules and outbound configs are known.
-//! * [`Outbound`] – an **object-safe** trait representing a concrete outbound
-//!   handler (direct, socks5, …).  Handlers are keyed by name string.
+//! * [`Outbound`] – a statically dispatched handler. A host can use an enum for
+//!   a heterogeneous set of named protocols.
 //! * [`Dispatcher`] – wraps a router and a map of named handlers, and supplies
 //!   a cloneable [`InboundCallback`] to listeners.
 
@@ -139,14 +139,31 @@ pub trait Router: Send + Sync + 'static {
 
 /// Keep the first registration and the name table in the same snapshot
 /// when an eager listener starts before registration finishes.
-#[derive(Clone, Default)]
-pub(crate) struct OutboundRegistry {
+pub(crate) struct OutboundRegistry<O> {
 	first: Option<String>,
-	by_name: HashMap<String, Arc<dyn Outbound>>,
+	by_name: HashMap<String, Arc<O>>,
 }
 
-impl OutboundRegistry {
-	pub(crate) fn insert(&mut self, name: String, handler: Arc<dyn Outbound>) -> eyre::Result<()> {
+impl<O> Default for OutboundRegistry<O> {
+	fn default() -> Self {
+		Self {
+			first: None,
+			by_name: HashMap::new(),
+		}
+	}
+}
+
+impl<O> Clone for OutboundRegistry<O> {
+	fn clone(&self) -> Self {
+		Self {
+			first: self.first.clone(),
+			by_name: self.by_name.clone(),
+		}
+	}
+}
+
+impl<O> OutboundRegistry<O> {
+	pub(crate) fn insert(&mut self, name: String, handler: Arc<O>) -> eyre::Result<()> {
 		match self.by_name.entry(name) {
 			Entry::Occupied(entry) => eyre::bail!("duplicate outbound '{}'", entry.key()),
 			Entry::Vacant(entry) => {
@@ -157,7 +174,7 @@ impl OutboundRegistry {
 		}
 	}
 
-	pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn Outbound>> {
+	pub(crate) fn get(&self, name: &str) -> Option<&Arc<O>> {
 		self.by_name.get(name)
 	}
 }
@@ -170,7 +187,7 @@ impl OutboundRegistry {
 /// # use std::sync::Arc;
 /// # use wind_core::{AbstractInbound, AppContext, Outbound, Router};
 /// # async fn serve(inbound: &dyn AbstractInbound, ctx: Arc<AppContext>,
-/// #     router: impl Router, outbound: Arc<dyn Outbound>) -> eyre::Result<()> {
+/// #     router: impl Router, outbound: Arc<impl Outbound>) -> eyre::Result<()> {
 /// use wind_core::{Dispatcher, InboundStart};
 ///
 /// let mut dispatcher = Dispatcher::new(router, ctx);
@@ -179,15 +196,15 @@ impl OutboundRegistry {
 /// inbound.listen(start).await
 /// # }
 /// ```
-pub struct Dispatcher<R: Router> {
+pub struct Dispatcher<R: Router, O: Outbound> {
 	router: Arc<R>,
-	handlers: Arc<OutboundRegistry>,
+	handlers: Arc<OutboundRegistry<O>>,
 	fixed_outbound: Option<String>,
 	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 	context: Arc<AppContext>,
 }
 
-impl<R: Router> Dispatcher<R> {
+impl<R: Router, O: Outbound> Dispatcher<R, O> {
 	/// Use the listener's task tracker and cancellation token for all flows.
 	/// An independent host supplies [`crate::AppHandle::context`].
 	pub fn new(router: R, context: Arc<AppContext>) -> Self {
@@ -196,7 +213,7 @@ impl<R: Router> Dispatcher<R> {
 
 	pub(crate) fn from_registry(
 		router: Arc<R>,
-		handlers: Arc<OutboundRegistry>,
+		handlers: Arc<OutboundRegistry<O>>,
 		sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 		context: Arc<AppContext>,
 	) -> Self {
@@ -217,7 +234,7 @@ impl<R: Router> Dispatcher<R> {
 	/// Register an outbound before [`Self::into_callback`]. The first handler
 	/// serves [`RouteAction::Default`]. Duplicate names leave the original
 	/// intact.
-	pub fn add_handler(&mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> eyre::Result<()> {
+	pub fn add_handler(&mut self, name: impl Into<String>, handler: Arc<O>) -> eyre::Result<()> {
 		Arc::make_mut(&mut self.handlers).insert(name.into(), handler)
 	}
 
@@ -238,7 +255,7 @@ impl<R: Router> Dispatcher<R> {
 		Ok(dispatcher)
 	}
 
-	async fn route(&self, request: InspectedFlow) -> eyre::Result<(Arc<dyn Outbound>, RoutedFlow)> {
+	async fn route(&self, request: InspectedFlow) -> eyre::Result<(Arc<O>, RoutedFlow)> {
 		let ctx = &request.context;
 		let RouteDecision { action, checked_target } = if let Some(name) = &self.fixed_outbound {
 			RouteDecision::forward(name.as_str())
@@ -272,7 +289,7 @@ impl<R: Router> Dispatcher<R> {
 	}
 }
 
-impl<R: Router> Clone for Dispatcher<R> {
+impl<R: Router, O: Outbound> Clone for Dispatcher<R, O> {
 	fn clone(&self) -> Self {
 		Self {
 			router: self.router.clone(),
@@ -339,7 +356,7 @@ impl InboundCallback {
 }
 
 #[async_trait]
-impl<R: Router> Dispatch for Dispatcher<R> {
+impl<R: Router, O: Outbound> Dispatch for Dispatcher<R, O> {
 	fn inspection(&self) -> Option<(&crate::sniff::TlsSniffer, &AppContext)> {
 		let sniffer = self.sniffer.as_deref()?;
 		(self.fixed_outbound.is_none() || sniffer.overrides_destination()).then_some((sniffer, &self.context))
@@ -426,7 +443,6 @@ mod tests {
 		time::Duration,
 	};
 
-	use async_trait::async_trait;
 	use tokio::{sync::Notify, time::timeout};
 
 	use super::*;
@@ -487,9 +503,8 @@ mod tests {
 		}
 	}
 
-	#[async_trait]
 	impl Outbound for MockHandler {
-		async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, _stream: S) -> eyre::Result<()> {
 			self.tcp_called.store(true, Ordering::Relaxed);
 			Ok(())
 		}
@@ -638,7 +653,7 @@ mod tests {
 			(RouteAction::Default, "no default outbound registered"),
 			(RouteAction::Forward("missing".into()), "unknown outbound 'missing'"),
 		] {
-			let dispatcher = Dispatcher::new(StubRouter::new(action), crate::AppHandle::new().context());
+			let dispatcher = Dispatcher::<_, MockHandler>::new(StubRouter::new(action), crate::AppHandle::new().context());
 			let (client, _server) = tokio::io::duplex(8);
 			let result = dispatcher
 				.into_callback()
@@ -651,9 +666,8 @@ mod tests {
 	/// Keep the outbound channels alive independently of the dispatch future.
 	struct Handoff(tokio::sync::mpsc::UnboundedSender<UdpStream>);
 
-	#[async_trait]
 	impl Outbound for Handoff {
-		async fn handle_tcp(&self, _: RoutedFlow, _: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
 			unreachable!()
 		}
 
@@ -760,7 +774,7 @@ mod tests {
 				lookups: lookups.clone(),
 				release: Arc::new(Notify::new()),
 			};
-			let callback = Dispatcher::new(router, ctx.context()).into_callback();
+			let callback = Dispatcher::<_, MockHandler>::new(router, ctx.context()).into_callback();
 			let (tx, _replies) = mpsc::channel(1);
 			let (input, rx) = mpsc::channel(1);
 			if queued {

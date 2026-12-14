@@ -9,7 +9,6 @@ use std::{
 	time::Duration,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use support::LoggingRouter;
 use tokio::{
@@ -163,9 +162,8 @@ impl ResolvingOutbound {
 	}
 }
 
-#[async_trait]
 impl Outbound for ResolvingOutbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, _stream: S) -> eyre::Result<()> {
 		Self::check_metadata(ctx.routing_context(), NetworkType::Tcp);
 		let addr =
 			resolve_target_with_preference(ctx.forward_target(), self.resolver.as_ref(), Some(StackPrefer::V6first)).await?;
@@ -523,7 +521,7 @@ impl Router for PacketRouter {
 #[tokio::test]
 async fn udp_close_before_first_packet_never_routes_the_placeholder() -> eyre::Result<()> {
 	let calls = Arc::new(Mutex::new(Vec::new()));
-	let dispatcher = Dispatcher::new(
+	let dispatcher = Dispatcher::<_, ResolvingOutbound>::new(
 		LoggingRouter(PacketRouter(calls.clone())),
 		wind_core::AppHandle::new().context(),
 	);
@@ -599,9 +597,8 @@ struct CloseAfterLookupStarted {
 	started: Arc<Notify>,
 }
 
-#[async_trait]
 impl Outbound for CloseAfterLookupStarted {
-	async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, _stream: S) -> eyre::Result<()> {
 		Ok(())
 	}
 

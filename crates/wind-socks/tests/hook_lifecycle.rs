@@ -137,9 +137,8 @@ impl Router for ForwardRouter {
 
 struct HttpOrigin;
 
-#[async_trait::async_trait]
 impl Outbound for HttpOrigin {
-	async fn handle_tcp(&self, _ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let mut request = Vec::new();
 		while !request.ends_with(b"\r\n\r\n") {
 			request.push(stream.read_u8().await?);

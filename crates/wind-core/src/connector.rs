@@ -71,9 +71,10 @@ impl<'a> ConnectRequest<'a> {
 /// ```
 /// use wind_core::{ConnectRequest, TcpConnector, types::TargetAddr};
 ///
-/// async fn dial<C: TcpConnector>(connector: &C, target: &TargetAddr) -> eyre::Result<C::Stream> {
-/// 	connector.connect_tcp(&ConnectRequest::new(target)).await
-/// }
+/// # async fn dial<C: TcpConnector>(connector: &C, target: &TargetAddr) -> eyre::Result<()> {
+/// let stream: C::Stream = connector.connect_tcp(&ConnectRequest::new(target)).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub trait TcpConnector: Send + Sync + 'static {
 	type Stream: AbstractTcpStream + 'static;

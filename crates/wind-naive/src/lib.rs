@@ -9,7 +9,6 @@
 
 use std::{io, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use eyre::Context as _;
 use libcronet::{
 	AsyncNaiveConn,
@@ -229,9 +228,8 @@ impl NaiveOutbound {
 	}
 }
 
-#[async_trait]
 impl Outbound for NaiveOutbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let target_str = ctx.forward_target().to_string();
 
 		info!(target: "naive_tcp", "connecting to {target_str}");

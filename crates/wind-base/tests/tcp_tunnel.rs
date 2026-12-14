@@ -9,7 +9,6 @@ use std::{
 	time::Duration,
 };
 
-use async_trait::async_trait;
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
 	net::{TcpListener, TcpStream},
@@ -42,9 +41,8 @@ impl Drop for ActiveRelay {
 
 struct LoopbackOutbound(Arc<AtomicUsize>);
 
-#[async_trait]
 impl Outbound for LoopbackOutbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		self.0.fetch_add(1, Ordering::SeqCst);
 		let _active = ActiveRelay(self.0.clone());
 		let mut remote = TcpStream::connect(ctx.forward_target().to_string()).await?;

@@ -1324,8 +1324,8 @@ pub(super) mod tests {
 	};
 	use uuid::Uuid;
 	use wind_core::{
-		BoxTcpStream, ConnectionHooks, Dispatcher, InboundCallback, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router,
-		UserId, udp::UdpStream as CoreUdpStream,
+		ConnectionHooks, Dispatcher, InboundCallback, Outbound, RouteDecision, RouteRequest, RoutedFlow, Router, UserId,
+		tcp::AbstractTcpStream, udp::UdpStream as CoreUdpStream,
 	};
 	use wind_quic::{QuicRecvStream, QuicSendStream};
 
@@ -1576,7 +1576,8 @@ pub(super) mod tests {
 				"127.0.0.1:12345".parse().unwrap(),
 				Arc::new(crate::StaticTuicAuth::new([(traffic.user, Arc::from([]))].into())),
 				Duration::from_secs(5),
-				Dispatcher::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
+				Dispatcher::<_, std::convert::Infallible>::new(TestRouter, wind_core::AppHandle::new().context())
+					.into_callback(),
 				cancel.clone(),
 				None,
 				InboundHooks {
@@ -1674,9 +1675,8 @@ pub(super) mod tests {
 		assert!(was_dropped.load(Ordering::SeqCst));
 	}
 
-	#[async_trait::async_trait]
 	impl Outbound for HangingUdp {
-		async fn handle_tcp(&self, _: RoutedFlow, _: BoxTcpStream) -> eyre::Result<()> {
+		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
 			unreachable!()
 		}
 
@@ -2072,9 +2072,8 @@ pub(super) mod tests {
 		tx: tokio::sync::mpsc::UnboundedSender<UdpPacket>,
 	}
 
-	#[async_trait::async_trait]
 	impl Outbound for RecordingUdp {
-		async fn handle_tcp(&self, _: RoutedFlow, _: BoxTcpStream) -> eyre::Result<()> {
+		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
 			unreachable!()
 		}
 
@@ -2186,7 +2185,8 @@ pub(super) mod tests {
 	/// the auth state before sharing it.
 	fn unauthenticated_test_ctx(conn: DummyConn, auth: Arc<dyn TuicAuthenticator>) -> InboundCtx<DummyConn> {
 		InboundCtx {
-			callback: Dispatcher::new(TestRouter, wind_core::AppHandle::new().context()).into_callback(),
+			callback: Dispatcher::<_, std::convert::Infallible>::new(TestRouter, wind_core::AppHandle::new().context())
+				.into_callback(),
 			fragment_budget: crate::udp::connection_budget(),
 			fragment_gc: FragmentGc::default(),
 			conn,

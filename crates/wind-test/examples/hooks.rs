@@ -99,9 +99,8 @@ impl ConnectionHooks for PerUserLimit {
 /// A no-op outbound so the example assembles a complete dispatcher.
 struct NoopOutbound;
 
-#[async_trait]
 impl Outbound for NoopOutbound {
-	async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, _stream: S) -> eyre::Result<()> {
 		Ok(())
 	}
 

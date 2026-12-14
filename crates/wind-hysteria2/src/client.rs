@@ -1,6 +1,5 @@
 use std::{future::poll_fn, net::SocketAddr, num::NonZeroU64, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use eyre::WrapErr;
 use http::{HeaderValue, Request};
@@ -268,9 +267,8 @@ fn server_rx(header: Option<&HeaderValue>) -> Option<u64> {
 	}
 }
 
-#[async_trait]
 impl Outbound for Hysteria2Outbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut local: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut local: S) -> eyre::Result<()> {
 		let relay = async {
 			let session = self.session().await?;
 			let mut remote = session.open_tcp(ctx.forward_target()).await?;

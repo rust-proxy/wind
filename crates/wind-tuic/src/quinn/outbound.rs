@@ -7,7 +7,6 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
 use moka::future::Cache;
 use quinn::TokioRuntime;
 use tokio::{io::AsyncWriteExt as _, net::UdpSocket};
@@ -809,15 +808,14 @@ async fn relay_tcp<S: AbstractTcpStream + ?Sized>(stream: &mut S, opening: Openi
 	Ok(())
 }
 
-#[async_trait]
 impl Outbound for TuicOutbound {
 	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
 		Some(connector::probe_tcp(self, request, response).await)
 	}
 
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let (opening, eof) = {
-			let initial = read_initial(stream.as_mut()).await?;
+			let initial = read_initial(&mut stream).await?;
 			let request = ConnectRequest {
 				destination: wind_core::ConnectTarget::Routed(&ctx),
 				mode: ConnectMode::AllowEarlyData,
@@ -830,7 +828,7 @@ impl Outbound for TuicOutbound {
 			// Preserve the downstream write half without polling past EOF.
 			relay_tcp(&mut tokio::io::join(tokio::io::empty(), stream), opening).await
 		} else {
-			relay_tcp(stream.as_mut(), opening).await
+			relay_tcp(&mut stream, opening).await
 		}
 	}
 

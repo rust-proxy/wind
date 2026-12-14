@@ -11,16 +11,15 @@ use std::{
 	},
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt, duplex},
 	sync::mpsc,
 };
 use wind_core::{
-	AppHandle, BoxTcpStream, Dispatcher, FlowContext, InboundCallback, Outbound, Protocol, RouteDecision, RouteRequest,
-	RoutedFlow, Router,
+	AppHandle, Dispatcher, FlowContext, InboundCallback, Outbound, Protocol, RouteDecision, RouteRequest, RoutedFlow, Router,
 	rule::NetworkType,
+	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{UdpChannels, UdpPacket, UdpStream},
 };
@@ -61,9 +60,8 @@ impl Router for Echo {
 	}
 }
 
-#[async_trait]
 impl Outbound for Echo {
-	async fn handle_tcp(&self, _: RoutedFlow, mut stream: BoxTcpStream) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let byte = stream.read_u8().await?;
 		stream.write_u8(byte).await?;
 		Ok(())

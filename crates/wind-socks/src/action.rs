@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use async_trait::async_trait;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tracing::Instrument;
 use wind_core::{
@@ -31,7 +30,7 @@ pub struct SocksOutboundOpts {
 	pub tcp_keepalive: Option<TcpKeepalive>,
 }
 
-/// SOCKS5 outbound handler implementing the object-safe [`Outbound`] trait.
+/// SOCKS5 outbound handler implementing the [`Outbound`] trait.
 pub struct SocksOutbound {
 	opts: SocksOutboundOpts,
 	udp: crate::udp_outbound::SocksUdpOptions,
@@ -70,13 +69,12 @@ impl TcpConnector for SocksOutbound {
 	}
 }
 
-#[async_trait]
 impl Outbound for SocksOutbound {
 	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
 		Some(connector::probe_tcp(self, request, response).await)
 	}
 
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let target = ctx.into_forward_target();
 		let span = tracing::debug_span!("socks5_tcp", target = %target, addr = %self.opts.addr);
 		async move {

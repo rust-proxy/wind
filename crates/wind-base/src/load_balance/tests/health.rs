@@ -1,6 +1,6 @@
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use wind_core::{BoxTcpStream, ConnectTarget, TcpConnector, connector};
+use wind_core::{ConnectTarget, TcpConnector, connector};
 
 use super::*;
 
@@ -75,7 +75,6 @@ impl TcpConnector for Probe {
 	}
 }
 
-#[async_trait]
 impl Outbound for Probe {
 	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
 		match self.behavior {
@@ -84,7 +83,7 @@ impl Outbound for Probe {
 		}
 	}
 
-	async fn handle_tcp(&self, flow: RoutedFlow, mut stream: BoxTcpStream) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, flow: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		self.relays.fetch_add(1, Ordering::Relaxed);
 		if matches!(self.behavior, Behavior::BlockedRelay) {
 			return self.block().await;

@@ -4,7 +4,6 @@ use std::{
 	time::Duration,
 };
 
-use async_trait::async_trait;
 use socket2::{Domain, Socket, Type};
 use tokio::{
 	io::AsyncWriteExt,
@@ -94,13 +93,12 @@ impl TcpConnector for DirectOutbound {
 	}
 }
 
-#[async_trait]
 impl Outbound for DirectOutbound {
 	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
 		Some(connector::probe_tcp(self, request, response).await)
 	}
 
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let target = ctx.into_forward_target();
 		let span = tracing::debug_span!("direct_tcp", target = %target);
 		async move {

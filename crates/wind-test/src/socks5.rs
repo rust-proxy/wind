@@ -4,8 +4,6 @@ use std::net::SocketAddr;
 #[cfg(test)]
 use std::{sync::Arc, time::Duration};
 
-#[cfg(test)]
-use async_trait::async_trait;
 use eyre::Context;
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
@@ -438,9 +436,8 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 		}
 	}
 
-	#[async_trait]
 	impl Outbound for TestManager {
-		async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, stream: S) -> eyre::Result<()> {
 			handle_tcp_direct(ctx, stream).await?;
 			Ok(())
 		}
@@ -480,7 +477,7 @@ async fn run_test_proxy(ctx: Arc<wind_core::AppContext>, config: TestConfig) -> 
 	let socks_inbound = Arc::new(wind_socks::inbound::SocksInbound::new(config.socks_opt, ctx.child_token()));
 
 	let mut dispatcher = Dispatcher::new(TestRouter, ctx.clone());
-	dispatcher.add_handler("default", Arc::new(TestManager) as Arc<dyn Outbound>)?;
+	dispatcher.add_handler("default", Arc::new(TestManager))?;
 
 	let callback = dispatcher.into_callback();
 	let tuic_callback = callback.clone();

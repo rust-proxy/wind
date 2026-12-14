@@ -32,14 +32,13 @@ use crate::{
 
 type InboundFactory = Box<dyn FnOnce(InboundHooks, Arc<AppContext>) -> Box<dyn AbstractInbound> + Send>;
 
-#[derive(Default)]
-struct Registry {
-	outbounds: Arc<OutboundRegistry>,
+struct Registry<O> {
+	outbounds: Arc<OutboundRegistry<O>>,
 	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
 	factories: Vec<(Option<String>, InboundFactory)>,
 }
 
-type BindInbound = Box<dyn Fn(&Registry, Arc<AppContext>, Option<&str>) -> eyre::Result<InboundCallback> + Send>;
+type BindInbound<O> = Box<dyn Fn(&Registry<O>, Arc<AppContext>, Option<&str>) -> eyre::Result<InboundCallback> + Send>;
 
 /// How long [`App::run`] waits for in-flight tasks after cancelling the context
 /// token, unless overridden with [`App::set_shutdown_timeout`].
@@ -48,14 +47,14 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A startup step registered with [`App::add_plugin`]. The application keeps
 /// ownership of resources while this future performs asynchronous setup.
-pub trait Plugin: Send + 'static {
-	fn build(self, startup: &mut Startup) -> impl Future<Output = eyre::Result<()>> + Send;
+pub trait Plugin<O: Outbound>: Send + 'static {
+	fn build(self, startup: &mut Startup<O>) -> impl Future<Output = eyre::Result<()>> + Send;
 }
 
 type BuildFuture<'a> = Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>>;
-type Configure = Box<dyn FnOnce(&mut Startup) -> eyre::Result<()> + Send>;
+type Configure<O> = Box<dyn FnOnce(&mut Startup<O>) -> eyre::Result<()> + Send>;
 
-type Build = Box<dyn for<'a> FnOnce(&'a mut Startup) -> BuildFuture<'a> + Send>;
+type Build<O> = Box<dyn for<'a> FnOnce(&'a mut Startup<O>) -> BuildFuture<'a> + Send>;
 
 #[derive(Clone, Copy)]
 enum Interval {
@@ -76,27 +75,27 @@ impl Interval {
 	}
 }
 
-enum Step {
-	Configure(Configure),
+enum Step<O> {
+	Configure(Configure<O>),
 	Interval(Interval, Duration),
-	Plugin { name: &'static str, build: Build },
+	Plugin { name: &'static str, build: Build<O> },
 }
 
 /// An ordered plan. Registration does not start listeners or poll plugins.
-pub struct App {
+pub struct App<O> {
 	handle: AppHandle,
 	_cancel: tokio_util::sync::DropGuard,
-	steps: Vec<Step>,
+	steps: Vec<Step<O>>,
 	startup_timeout: Duration,
 	tcp_admission: TcpAdmission,
 }
 
 /// Registration state borrowed by plugins while starting the application.
 /// The runtime retains the latest settings even if a plugin fails.
-pub struct Startup {
+pub struct Startup<O> {
 	ctx: Arc<AppContext>,
 	tcp_admission: TcpAdmission,
-	bind_inbound: Option<BindInbound>,
+	bind_inbound: Option<BindInbound<O>>,
 	conn_hooks: Vec<Arc<dyn ConnectionHooks>>,
 	traffic_sink: Option<Arc<dyn TrafficSink>>,
 	/// Externally-owned collector shared with e.g. a REST API. When set, the
@@ -106,17 +105,17 @@ pub struct Startup {
 	flush_interval: Duration,
 	sample_interval: Duration,
 	shutdown_timeout: Duration,
-	registry: Registry,
+	registry: Registry<O>,
 	early: mpsc::UnboundedSender<RunningInbound>,
 }
 
-impl Default for App {
+impl<O: Outbound> Default for App<O> {
 	fn default() -> Self {
 		Self::new()
 	}
 }
 
-impl App {
+impl<O: Outbound> App<O> {
 	pub fn new() -> Self {
 		let handle = AppHandle::new();
 		Self {
@@ -135,7 +134,7 @@ impl App {
 
 	/// Register an asynchronous startup step. Its errors surface from
 	/// [`Self::run`].
-	pub fn add_plugin<P: Plugin>(mut self, plugin: P) -> Self {
+	pub fn add_plugin<P: Plugin<O>>(mut self, plugin: P) -> Self {
 		self.steps.push(Step::Plugin {
 			name: std::any::type_name::<P>(),
 			build: Box::new(move |startup| Box::pin(plugin.build(startup))),
@@ -143,14 +142,14 @@ impl App {
 		self
 	}
 
-	fn configure(self, configure: impl FnOnce(&mut Startup) + Send + 'static) -> Self {
+	fn configure(self, configure: impl FnOnce(&mut Startup<O>) + Send + 'static) -> Self {
 		self.try_configure(move |startup| {
 			configure(startup);
 			Ok(())
 		})
 	}
 
-	fn try_configure(mut self, configure: impl FnOnce(&mut Startup) -> eyre::Result<()> + Send + 'static) -> Self {
+	fn try_configure(mut self, configure: impl FnOnce(&mut Startup<O>) -> eyre::Result<()> + Send + 'static) -> Self {
 		self.steps.push(Step::Configure(Box::new(configure)));
 		self
 	}
@@ -158,7 +157,7 @@ impl App {
 	/// Register [`Startup::add_outbound`] in declaration order.
 	/// Duplicate names, including those registered by plugins, fail
 	/// [`Self::run`].
-	pub fn add_outbound(self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> Self {
+	pub fn add_outbound(self, name: impl Into<String>, handler: Arc<O>) -> Self {
 		let name = name.into();
 		self.try_configure(move |startup| startup.add_outbound(name, handler))
 	}
@@ -353,7 +352,7 @@ impl App {
 	}
 }
 
-impl Startup {
+impl<O: Outbound> Startup<O> {
 	fn new(ctx: Arc<AppContext>, early: mpsc::UnboundedSender<RunningInbound>, tcp_admission: TcpAdmission) -> Self {
 		Self {
 			ctx,
@@ -365,7 +364,11 @@ impl Startup {
 			flush_interval: Duration::from_secs(60),
 			sample_interval: InboundHooks::default().sample_interval,
 			shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
-			registry: Registry::default(),
+			registry: Registry {
+				outbounds: Arc::default(),
+				sniffer: None,
+				factories: Vec::new(),
+			},
 			early,
 		}
 	}
@@ -378,12 +381,12 @@ impl Startup {
 	/// Register a unique name. The first outbound serves
 	/// [`crate::RouteAction::Default`]. A duplicate returns an error without
 	/// replacing the original handler.
-	pub fn add_outbound(&mut self, name: impl Into<String>, handler: Arc<dyn Outbound>) -> eyre::Result<()> {
+	pub fn add_outbound(&mut self, name: impl Into<String>, handler: Arc<O>) -> eyre::Result<()> {
 		Arc::make_mut(&mut self.registry.outbounds).insert(name.into(), handler)
 	}
 
 	/// A previously registered outbound, for resolving plugin dependencies.
-	pub fn outbound(&self, name: &str) -> Option<&Arc<dyn Outbound>> {
+	pub fn outbound(&self, name: &str) -> Option<&Arc<O>> {
 		self.registry.outbounds.get(name)
 	}
 
@@ -772,6 +775,7 @@ async fn flush_final(sink: &dyn TrafficSink, stats: &StatsCollector, deadline: I
 #[cfg(test)]
 mod tests {
 	use std::{
+		convert::Infallible,
 		sync::{
 			Arc, Mutex,
 			atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -785,6 +789,8 @@ mod tests {
 
 	use super::*;
 	use crate::{InboundStart, RouteDecision, RouteRequest, UserId, UserTraffic};
+
+	type TestApp = App<Infallible>;
 
 	/// Minimal router for unit tests — rejects everything.
 	struct StubRouter;
@@ -906,7 +912,7 @@ mod tests {
 			});
 			let release = Arc::new(Notify::new());
 			let gate = release.clone();
-			let app = App::new()
+			let app = TestApp::new()
 				.set_router(StubRouter)
 				.set_stats_collector(stats.clone())
 				.set_traffic_sink(sink.clone())
@@ -1011,8 +1017,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn plugin_rollback_flushes_after_early_writers_exit() {
 		struct BrokenPlugin(Arc<StatsCollector>, Option<Arc<FlakySink>>);
-		impl Plugin for BrokenPlugin {
-			async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+		impl Plugin<Infallible> for BrokenPlugin {
+			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 				if let Some(sink) = self.1 {
 					app.set_traffic_sink(sink);
 					app.set_stats_collector(self.0.clone());
@@ -1029,7 +1035,7 @@ mod tests {
 			let stats = Arc::new(StatsCollector::new());
 			let sink = Arc::new(FlakySink::failing(0));
 			let app = if inside {
-				App::new()
+				TestApp::new()
 			} else {
 				app_with_traffic(stats.clone(), sink.clone())
 			};
@@ -1043,8 +1049,8 @@ mod tests {
 
 	struct PendingPlugin(Arc<Notify>);
 
-	impl Plugin for PendingPlugin {
-		async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+	impl Plugin<Infallible> for PendingPlugin {
+		async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 			let token = app.context().child_token();
 			app.context().spawn(async move {
 				self.0.notify_one();
@@ -1058,7 +1064,7 @@ mod tests {
 	async fn dropping_and_cancelling_startup_stop_registered_tasks() {
 		for drop_future in [true, false] {
 			let started = Arc::new(Notify::new());
-			let app = App::new().add_plugin(PendingPlugin(started.clone()));
+			let app = TestApp::new().add_plugin(PendingPlugin(started.clone()));
 			let ctx = app.handle();
 			assert!(ctx.task_count() == 0);
 			let signal_dropped = tokio_util::sync::CancellationToken::new();
@@ -1107,8 +1113,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn early_failure_interrupts_a_pending_plugin() {
 		struct Early;
-		impl Plugin for Early {
-			async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+		impl Plugin<Infallible> for Early {
+			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 				let trigger = tokio_util::sync::CancellationToken::new();
 				trigger.cancel();
 				app.set_router(StubRouter);
@@ -1121,7 +1127,7 @@ mod tests {
 				std::future::pending().await
 			}
 		}
-		let app = App::new().add_plugin(Early);
+		let app = TestApp::new().add_plugin(Early);
 		let ctx = app.handle();
 		let error = tokio::time::timeout(Duration::from_secs(1), app.run())
 			.await
@@ -1146,12 +1152,12 @@ mod tests {
 			}
 		}
 		struct Early;
-		impl Plugin for Early {
-			async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+		impl Plugin<Infallible> for Early {
+			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 				app.start_dependency(None, |_| Ok(Failed))
 			}
 		}
-		let app = App::new().set_router(StubRouter).add_plugin(Early);
+		let app = TestApp::new().set_router(StubRouter).add_plugin(Early);
 		let err = app.run().await.unwrap_err();
 		assert_eq!(err.to_string(), "inbound 'early' failed to start");
 		assert_eq!(err.root_cause().to_string(), "synthetic bind failure");
@@ -1160,8 +1166,8 @@ mod tests {
 	#[tokio::test]
 	async fn failed_dependency_factory_releases_its_private_workers() {
 		struct Factory;
-		impl Plugin for Factory {
-			async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+		impl Plugin<Infallible> for Factory {
+			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 				let (done, stopped) = tokio::sync::oneshot::channel();
 				let err = app
 					.start_dependency(None, |scope| -> eyre::Result<CaptureInbound> {
@@ -1179,7 +1185,7 @@ mod tests {
 				Ok(())
 			}
 		}
-		let app = App::new().set_router(StubRouter).add_plugin(Factory);
+		let app = TestApp::new().set_router(StubRouter).add_plugin(Factory);
 		let handle = app.handle();
 		app.run_with_ready(|| handle.cancel()).await.unwrap();
 		assert_eq!(handle.task_count(), 0);
@@ -1187,7 +1193,7 @@ mod tests {
 
 	#[test]
 	fn unstarted_apps_cancel_their_context_without_building_plugins() {
-		let app = App::new().add_plugin(PendingPlugin(Arc::new(Notify::new())));
+		let app = TestApp::new().add_plugin(PendingPlugin(Arc::new(Notify::new())));
 		let ctx = app.handle();
 		drop(app);
 		assert!(ctx.is_cancelled() && ctx.task_count() == 0);
@@ -1230,7 +1236,7 @@ mod tests {
 		stats.record_upload(&user, 11);
 		let sink = Arc::new(GatedSink::default());
 		let timeout = Duration::from_secs(5);
-		let app = App::new()
+		let app = TestApp::new()
 			.set_router(StubRouter)
 			.set_stats_collector(stats.clone())
 			.set_traffic_sink(sink.clone())
@@ -1264,7 +1270,7 @@ mod tests {
 			let sink = Arc::new(GatedSink::default());
 			let user = UserId::from("alice");
 			let timeout = Duration::from_secs(5);
-			let app = App::new()
+			let app = TestApp::new()
 				.set_router(StubRouter)
 				.set_stats_collector(stats.clone())
 				.set_traffic_sink(sink.clone())
@@ -1353,7 +1359,7 @@ mod tests {
 		for fail in [false, true] {
 			let exit = tokio_util::sync::CancellationToken::new();
 			let trigger = exit.clone();
-			let app = App::new()
+			let app = TestApp::new()
 				.set_router(StubRouter)
 				.add_inbound_with(move |_, _| ExitingInbound { exit, fail });
 			let ctx = app.handle();
@@ -1387,8 +1393,8 @@ mod tests {
 		}
 
 		struct Early(tokio_util::sync::CancellationToken);
-		impl Plugin for Early {
-			async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+		impl Plugin<Infallible> for Early {
+			async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 				app.start_dependency(None, |_| {
 					Ok(ExitingInbound {
 						exit: self.0,
@@ -1398,7 +1404,7 @@ mod tests {
 			}
 		}
 		let trigger = tokio_util::sync::CancellationToken::new();
-		let app = App::new()
+		let app = TestApp::new()
 			.set_router(StubRouter)
 			.add_plugin(Early(trigger.clone()))
 			.add_inbound_with(move |_, ctx| StartingInbound { trigger, ctx });
@@ -1417,7 +1423,7 @@ mod tests {
 	async fn unknown_fixed_outbound_fails_before_materializing_any_inbound() {
 		let materialized = Arc::new(AtomicBool::new(false));
 		let observed = materialized.clone();
-		let app = App::new()
+		let app = TestApp::new()
 			.set_router(StubRouter)
 			.add_inbound_with_outbound("missing", move |_, ctx| {
 				observed.store(true, Ordering::SeqCst);
@@ -1434,7 +1440,7 @@ mod tests {
 	/// Run an `App` in a spawned task, wait until its inbound factory ran (so
 	/// the finalized hooks are captured), then cancel the context token to
 	/// unwind `run`. Returns the captured hooks.
-	async fn run_and_capture_hooks(app: App) -> InboundHooks {
+	async fn run_and_capture_hooks(app: TestApp) -> InboundHooks {
 		let captured: Arc<Mutex<Option<InboundHooks>>> = Arc::new(Mutex::new(None));
 		let captured_for_factory = captured.clone();
 		let app = app.add_inbound_with(move |hooks, ctx| {
@@ -1461,7 +1467,7 @@ mod tests {
 	#[tokio::test]
 	async fn injected_stats_collector_reaches_inbound_hooks() {
 		let injected = Arc::new(StatsCollector::new());
-		let hooks = run_and_capture_hooks(App::new().set_router(StubRouter).set_stats_collector(injected.clone())).await;
+		let hooks = run_and_capture_hooks(TestApp::new().set_router(StubRouter).set_stats_collector(injected.clone())).await;
 
 		let stats = hooks.stats.expect("inbound hooks must carry a stats collector");
 		assert!(
@@ -1472,7 +1478,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn no_sink_and_no_injection_keeps_stats_disabled() {
-		let hooks = run_and_capture_hooks(App::new().set_router(StubRouter)).await;
+		let hooks = run_and_capture_hooks(TestApp::new().set_router(StubRouter)).await;
 
 		assert!(
 			hooks.stats.is_none(),
@@ -1482,14 +1488,19 @@ mod tests {
 
 	#[tokio::test]
 	async fn changing_report_frequency_keeps_the_default_sample_interval() {
-		let hooks = run_and_capture_hooks(App::new().set_router(StubRouter).set_flush_interval(Duration::from_secs(7))).await;
+		let hooks = run_and_capture_hooks(
+			TestApp::new()
+				.set_router(StubRouter)
+				.set_flush_interval(Duration::from_secs(7)),
+		)
+		.await;
 		assert_eq!(hooks.sample_interval, Duration::from_secs(60));
 	}
 
 	#[tokio::test]
 	async fn sample_interval_is_independent_of_the_flush_interval() {
 		let hooks = run_and_capture_hooks(
-			App::new()
+			TestApp::new()
 				.set_router(StubRouter)
 				.set_sample_interval(Duration::from_secs(5))
 				.set_flush_interval(Duration::from_secs(3600)),
@@ -1505,7 +1516,7 @@ mod tests {
 
 	#[test]
 	fn default_intervals_and_timeout() {
-		let app = Startup::new(
+		let app = Startup::<Infallible>::new(
 			AppHandle::new().context(),
 			mpsc::unbounded_channel().0,
 			TcpAdmission::default(),
@@ -1521,7 +1532,7 @@ mod tests {
 	async fn configured_shutdown_timeout_bounds_the_final_drain() {
 		let started_task = Arc::new(AtomicBool::new(false));
 		let started_task_in_factory = started_task.clone();
-		let app = App::new()
+		let app = TestApp::new()
 			.set_router(StubRouter)
 			.set_shutdown_timeout(Duration::from_millis(250))
 			.add_inbound_with(move |_hooks, ctx| {
@@ -1558,7 +1569,7 @@ mod tests {
 	async fn a_drained_app_does_not_wait_for_the_shutdown_timeout() {
 		let started_at = std::time::Instant::now();
 		run_and_capture_hooks(
-			App::new()
+			TestApp::new()
 				.set_router(StubRouter)
 				.set_shutdown_timeout(Duration::from_secs(30)),
 		)
@@ -1573,8 +1584,8 @@ mod tests {
 
 	/// An app whose traffic is collected into `stats` and reported to `sink`,
 	/// with the periodic flush pushed far out so only the shutdown flush runs.
-	fn app_with_traffic(stats: Arc<StatsCollector>, sink: Arc<FlakySink>) -> App {
-		App::new()
+	fn app_with_traffic(stats: Arc<StatsCollector>, sink: Arc<FlakySink>) -> TestApp {
+		TestApp::new()
 			.set_router(StubRouter)
 			.set_stats_collector(stats)
 			.set_traffic_sink(sink)

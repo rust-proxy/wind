@@ -2,17 +2,16 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use async_trait::async_trait;
-use eyre;
 use tokio::sync::Mutex;
 use wind_core::{Outbound, RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
 
 /// Boxed future that produces the initialised [`Outbound`] handler.
-type OutboundFactory = Pin<Box<dyn Future<Output = eyre::Result<Arc<dyn Outbound>>> + Send>>;
+type OutboundFactory<O> = Pin<Box<dyn Future<Output = eyre::Result<Arc<O>>> + Send>>;
 
 /// Wraps a future that produces an [`Outbound`] and only executes it
-/// once, on the first call to [`handle_tcp`] or [`handle_udp`].  Subsequent
-/// calls delegate to the already-initialised handler.
+/// once, on the first call to [`Outbound::handle_tcp`] or
+/// [`Outbound::handle_udp`].  Subsequent calls delegate to the
+/// already-initialised handler.
 ///
 /// Concurrent first-use callers are serialised by the state lock: the caller
 /// that finds the factory still pending polls it while holding that lock, and
@@ -21,27 +20,27 @@ type OutboundFactory = Pin<Box<dyn Future<Output = eyre::Result<Arc<dyn Outbound
 /// releases the lock — the state stays `Uninit` with the partially advanced
 /// factory, and the next caller resumes it instead of finding the outbound
 /// permanently wedged.
-pub struct LazyOutbound {
+pub struct LazyOutbound<O> {
 	/// Tri-state: the not-yet-finished factory, the ready handler, or a
 	/// permanent error.
-	state: Mutex<LazyState>,
+	state: Mutex<LazyState<O>>,
 }
 
-enum LazyState {
+enum LazyState<O> {
 	/// Factory has not completed.  It may already have been polled (and left
 	/// pending) by a caller that was later cancelled; awaiting it again
 	/// resumes it from where it stopped.
-	Uninit(OutboundFactory),
+	Uninit(OutboundFactory<O>),
 	/// The handler is ready.
-	Initialized(Arc<dyn Outbound>),
+	Initialized(Arc<O>),
 	/// Permanent failure — all future calls will return this error.
 	Failed(String),
 }
 
-impl LazyOutbound {
+impl<O: Outbound> LazyOutbound<O> {
 	/// Wrap `factory` — an async closure that builds the real outbound —
 	/// so that it runs at most once, on first use.
-	pub fn new(factory: OutboundFactory) -> Self {
+	pub fn new(factory: OutboundFactory<O>) -> Self {
 		Self {
 			state: Mutex::new(LazyState::Uninit(factory)),
 		}
@@ -50,7 +49,7 @@ impl LazyOutbound {
 	/// Ensure the inner handler is initialised and return a clone of the
 	/// `Arc`.  This is the core synchronisation point — every public method
 	/// calls it first.
-	async fn get_or_init(&self) -> eyre::Result<Arc<dyn Outbound>> {
+	async fn get_or_init(&self) -> eyre::Result<Arc<O>> {
 		// The lock is deliberately held across the factory await: it is what
 		// serialises first-use callers, and because the factory stays owned by
 		// `self`, a cancellation here cannot strand the state.  The quiche
@@ -77,9 +76,8 @@ impl LazyOutbound {
 	}
 }
 
-#[async_trait]
-impl Outbound for LazyOutbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+impl<O: Outbound> Outbound for LazyOutbound<O> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, stream: S) -> eyre::Result<()> {
 		let handler = self.get_or_init().await?;
 		handler.handle_tcp(ctx, stream).await
 	}
@@ -111,9 +109,8 @@ mod tests {
 
 	struct Dummy;
 
-	#[async_trait]
 	impl Outbound for Dummy {
-		async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+		async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, _stream: S) -> eyre::Result<()> {
 			Ok(())
 		}
 
@@ -124,12 +121,12 @@ mod tests {
 
 	/// Factory that counts its invocations and stays pending until `gate`
 	/// fires, so a caller can be cancelled while it is genuinely in flight.
-	fn gated_factory(calls: &Arc<AtomicUsize>, gate: oneshot::Receiver<()>) -> OutboundFactory {
+	fn gated_factory(calls: &Arc<AtomicUsize>, gate: oneshot::Receiver<()>) -> OutboundFactory<Dummy> {
 		let calls = calls.clone();
 		Box::pin(async move {
 			calls.fetch_add(1, Ordering::SeqCst);
 			let _ = gate.await;
-			Ok(Arc::new(Dummy) as Arc<dyn Outbound>)
+			Ok(Arc::new(Dummy))
 		})
 	}
 
@@ -219,12 +216,12 @@ mod tests {
 			let calls = calls.clone();
 			Box::pin(async move {
 				calls.fetch_add(1, Ordering::SeqCst);
-				Err::<Arc<dyn Outbound>, _>(eyre::eyre!("synthetic factory failure"))
+				Err::<Arc<Dummy>, _>(eyre::eyre!("synthetic factory failure"))
 			})
 		};
 		let lazy = LazyOutbound::new(factory);
 
-		async fn failure_message(lazy: &LazyOutbound) -> String {
+		async fn failure_message(lazy: &LazyOutbound<Dummy>) -> String {
 			match lazy.get_or_init().await {
 				Ok(_) => panic!("the factory must fail"),
 				Err(error) => format!("{error:#}"),
@@ -247,18 +244,14 @@ mod tests {
 		let (stream, _peer) = tokio::io::duplex(64);
 		let first = timeout(
 			Duration::from_millis(50),
-			lazy.handle_tcp(RoutedFlow::direct(ctx.clone()), Box::new(stream)),
+			lazy.handle_tcp(RoutedFlow::direct(ctx.clone()), stream),
 		)
 		.await;
 		assert!(first.is_err(), "the first connection must be cancelled mid-init");
 
 		let _ = gate_tx.send(());
 		let (stream, _peer) = tokio::io::duplex(64);
-		let second = timeout(
-			Duration::from_secs(1),
-			lazy.handle_tcp(RoutedFlow::direct(ctx), Box::new(stream)),
-		)
-		.await;
+		let second = timeout(Duration::from_secs(1), lazy.handle_tcp(RoutedFlow::direct(ctx), stream)).await;
 		assert!(
 			second.expect("a later connection must not hang").is_ok(),
 			"the recovered outbound must serve the connection"

@@ -398,7 +398,7 @@ async fn check_live_relay(client: &TuicOutbound, echo: &tokio::net::TcpListener)
 		if eof {
 			app.shutdown().await.unwrap();
 		}
-		let (relay, ()) = tokio::join!(client.handle_tcp(wind_core::RoutedFlow::direct(tcp_flow(&target)), Box::new(local)), async {
+		let (relay, ()) = tokio::join!(client.handle_tcp(wind_core::RoutedFlow::direct(tcp_flow(&target)), local), async {
 			let (mut peer, _) = echo.accept().await.unwrap();
 			peer.write_u8(7).await.unwrap();
 			assert_eq!(app.read_u8().await.unwrap(), 7);
@@ -482,7 +482,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 			let (mut app, local) = tokio::io::duplex(64);
 			app.write_all(b"hello").await.unwrap();
 			app.shutdown().await.unwrap();
-			let mut first = client.handle_tcp(wind_core::RoutedFlow::direct(tcp_flow(&target)), Box::new(local));
+			let mut first = Box::pin(client.handle_tcp(wind_core::RoutedFlow::direct(tcp_flow(&target)), local));
 			let peer = tokio::select! {
 				result = &mut first => panic!("relay ended before confirmation: {result:?}"),
 				peer = async {

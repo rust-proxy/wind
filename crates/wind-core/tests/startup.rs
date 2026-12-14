@@ -1,6 +1,6 @@
 //! Startup has one deadline. Shutdown gets a fresh budget for the final drain.
 
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{convert::Infallible, future::pending, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use portable_atomic::{AtomicU64, Ordering};
@@ -9,6 +9,8 @@ use wind_core::{
 	AbstractInbound, App, AppContext, InboundStart, Plugin, RouteDecision, RouteRequest, Router, Startup, StatsCollector,
 	TrafficSink, UserId, UserTraffic,
 };
+
+type TestApp = App<Infallible>;
 
 struct Policy;
 
@@ -36,14 +38,14 @@ impl AbstractInbound for Stalled {
 #[tokio::test(start_paused = true)]
 async fn invalid_periods_fail_before_plugins_and_factories() {
 	struct Unreachable;
-	impl Plugin for Unreachable {
-		async fn build(self, _: &mut Startup) -> eyre::Result<()> {
+	impl Plugin<Infallible> for Unreachable {
+		async fn build(self, _: &mut Startup<Infallible>) -> eyre::Result<()> {
 			panic!("plugin ran before validation")
 		}
 	}
 
 	for field in ["sample_interval", "flush_interval", "startup_timeout"] {
-		let app = App::new()
+		let app = TestApp::new()
 			.set_router(Policy)
 			.add_plugin(Unreachable)
 			.add_inbound_with(|_, _| -> Stalled { panic!("factory ran before validation") });
@@ -62,8 +64,8 @@ async fn invalid_periods_fail_before_plugins_and_factories() {
 #[tokio::test(start_paused = true)]
 async fn dynamic_period_errors_roll_back_early_dependencies() {
 	struct InvalidPeriod;
-	impl Plugin for InvalidPeriod {
-		async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+	impl Plugin<Infallible> for InvalidPeriod {
+		async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 			app.start_dependency(None, |_| Ok(Stalled))?;
 			assert_eq!(
 				app.set_flush_interval(Duration::ZERO).unwrap_err().to_string(),
@@ -72,7 +74,7 @@ async fn dynamic_period_errors_roll_back_early_dependencies() {
 			app.set_sample_interval(Duration::ZERO)
 		}
 	}
-	let app = App::new().set_router(Policy).add_plugin(InvalidPeriod);
+	let app = TestApp::new().set_router(Policy).add_plugin(InvalidPeriod);
 	let host = app.handle();
 	assert_eq!(
 		app.run().await.unwrap_err().to_string(),
@@ -84,8 +86,8 @@ async fn dynamic_period_errors_roll_back_early_dependencies() {
 #[tokio::test(start_paused = true)]
 async fn stalled_dependencies_and_plugins_have_the_same_default_deadline() {
 	struct Dependency(bool);
-	impl Plugin for Dependency {
-		async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+	impl Plugin<Infallible> for Dependency {
+		async fn build(self, app: &mut Startup<Infallible>) -> eyre::Result<()> {
 			app.start_dependency(None, |_| Ok(Stalled))?;
 			if self.0 {
 				pending::<()>().await;
@@ -95,7 +97,7 @@ async fn stalled_dependencies_and_plugins_have_the_same_default_deadline() {
 	}
 
 	for building in [false, true] {
-		let app = App::new().set_router(Policy).add_plugin(Dependency(building));
+		let app = TestApp::new().set_router(Policy).add_plugin(Dependency(building));
 		let host = app.handle();
 		let start = Instant::now();
 		let error = app.run_with_ready(|| panic!("unexpected readiness")).await.unwrap_err();
@@ -109,8 +111,8 @@ async fn stalled_dependencies_and_plugins_have_the_same_default_deadline() {
 
 struct SlowPlugin;
 
-impl Plugin for SlowPlugin {
-	async fn build(self, _: &mut Startup) -> eyre::Result<()> {
+impl Plugin<Infallible> for SlowPlugin {
+	async fn build(self, _: &mut Startup<Infallible>) -> eyre::Result<()> {
 		sleep(Duration::from_secs(2)).await;
 		Ok(())
 	}
@@ -144,7 +146,7 @@ impl TrafficSink for Sink {
 #[tokio::test(start_paused = true)]
 async fn plugin_and_listeners_share_a_budget_and_shutdown_flushes_the_last_sample() {
 	let sink = Arc::new(Sink::default());
-	let app = App::new()
+	let app = TestApp::new()
 		.set_router(Policy)
 		.set_traffic_sink(sink.clone())
 		.add_plugin(SlowPlugin)
@@ -165,7 +167,7 @@ async fn plugin_and_listeners_share_a_budget_and_shutdown_flushes_the_last_sampl
 #[tokio::test(start_paused = true)]
 async fn host_cancellation_interrupts_startup_and_ready_apps_outlive_the_deadline() {
 	for ready in [false, true] {
-		let app = App::new().set_router(Policy).set_startup_timeout(Duration::from_secs(3));
+		let app = TestApp::new().set_router(Policy).set_startup_timeout(Duration::from_secs(3));
 		let app = if ready {
 			app.add_inbound_with(|_, ctx| Sampling(ctx, Arc::default()))
 		} else {
@@ -187,7 +189,7 @@ async fn host_cancellation_interrupts_startup_and_ready_apps_outlive_the_deadlin
 async fn one_host_future_can_stop_a_plugin_or_a_running_listener() {
 	for seconds in [1, 5] {
 		let sink = Arc::new(Sink::default());
-		let app = App::new()
+		let app = TestApp::new()
 			.set_router(Policy)
 			.set_traffic_sink(sink.clone())
 			.add_plugin(SlowPlugin)
@@ -215,7 +217,7 @@ async fn one_host_future_can_stop_a_plugin_or_a_running_listener() {
 #[test]
 fn embedded_app_needs_no_os_signal_driver() {
 	let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-	let app = App::new().set_router(Policy);
+	let app = TestApp::new().set_router(Policy);
 	let host = app.handle();
 	runtime.block_on(app.run_with_ready(|| host.cancel())).unwrap();
 }

@@ -32,9 +32,8 @@ impl ConnectionHooks for Timing {
 
 pub(super) struct Forwarder(pub(super) SocketAddr);
 
-#[async_trait]
 impl Outbound for Forwarder {
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		assert_eq!(ctx.forward_target().to_string(), self.0.to_string());
 		let mut tcp = TcpStream::connect(self.0).await?;
 		tokio::io::copy_bidirectional(&mut stream, &mut tcp).await?;

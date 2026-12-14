@@ -5,7 +5,7 @@
 //! single composable [`wind_core::App`], matching how tuic-server /
 //! tuic-client wire their runtimes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use eyre::WrapErr;
 use tracing::info;
@@ -14,8 +14,10 @@ use wind_base::{
 	tunnel::{TunnelTcpInbound, TunnelUdpInbound},
 };
 use wind_core::{
-	AbstractInbound, AppContext, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest, Router, Startup,
+	AbstractInbound, AppContext, ConnectRequest, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest,
+	RoutedFlow, Router, Startup, tcp::AbstractTcpStream, udp::UdpStream,
 };
+use wind_hysteria2::Hysteria2Outbound;
 use wind_naive::NaiveOutbound;
 use wind_socks::{action::SocksOutbound, inbound::SocksInbound};
 use wind_tuic::quinn::outbound::TuicOutbound;
@@ -38,6 +40,50 @@ impl Router for DefaultRouter {
 	}
 }
 
+/// Concrete leaf protocols supported by the CLI. Groups share these leaves
+/// through the same registry as individually named outbounds.
+pub enum WindOutbound {
+	Socks(SocksOutbound),
+	Tuic(Box<TuicOutbound>),
+	Hysteria2(Hysteria2Outbound),
+	Naive(NaiveOutbound),
+}
+
+impl WindOutbound {
+	fn into_node(self) -> Arc<Node<Self>> {
+		Arc::new(Node::Leaf(Arc::new(self)))
+	}
+}
+
+impl Outbound for WindOutbound {
+	async fn probe_tcp(&self, request: &ConnectRequest<'_>, response: &mut [u8]) -> Option<eyre::Result<usize>> {
+		match self {
+			Self::Socks(out) => out.probe_tcp(request, response).await,
+			Self::Tuic(out) => out.probe_tcp(request, response).await,
+			Self::Hysteria2(out) => out.probe_tcp(request, response).await,
+			Self::Naive(out) => out.probe_tcp(request, response).await,
+		}
+	}
+
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, stream: S) -> eyre::Result<()> {
+		match self {
+			Self::Socks(out) => out.handle_tcp(ctx, stream).await,
+			Self::Tuic(out) => out.handle_tcp(ctx, stream).await,
+			Self::Hysteria2(out) => out.handle_tcp(ctx, stream).await,
+			Self::Naive(out) => out.handle_tcp(ctx, stream).await,
+		}
+	}
+
+	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()> {
+		match self {
+			Self::Socks(out) => out.handle_udp(ctx, stream).await,
+			Self::Tuic(out) => out.handle_udp(ctx, stream).await,
+			Self::Hysteria2(out) => out.handle_udp(ctx, stream).await,
+			Self::Naive(out) => out.handle_udp(ctx, stream).await,
+		}
+	}
+}
+
 /// Wind framework plugin that wires the configured runtime.
 ///
 /// SOCKS outbounds and their fixed tunnels are started before eager transport
@@ -53,8 +99,8 @@ impl WindPlugin {
 	}
 }
 
-impl Plugin for WindPlugin {
-	async fn build(self, app: &mut Startup) -> eyre::Result<()> {
+impl Plugin<Node<WindOutbound>> for WindPlugin {
+	async fn build(self, app: &mut Startup<Node<WindOutbound>>) -> eyre::Result<()> {
 		let ctx = app.context();
 		app.set_tls_sniffer(self.cfg.sniffer.clone());
 		app.set_router(DefaultRouter {
@@ -68,7 +114,7 @@ impl Plugin for WindPlugin {
 		for ob in socks {
 			if let ResolvedOutbound::Socks { tag, opts, udp } = ob {
 				let out = SocksOutbound::new(opts).with_udp_options(udp, ctx.child_token())?;
-				app.add_outbound(tag, Arc::new(out))?;
+				app.add_outbound(tag, WindOutbound::Socks(out).into_node())?;
 			}
 		}
 		let mut inbounds = Vec::new();
@@ -82,8 +128,6 @@ impl Plugin for WindPlugin {
 			}
 			inbounds.push(ib);
 		}
-		// Keep group edges typed while the startup registry erases handlers.
-		let mut groups = HashMap::new();
 		for ob in other {
 			match ob {
 				ResolvedOutbound::Socks { .. } => {
@@ -96,31 +140,28 @@ impl Plugin for WindPlugin {
 				} => {
 					let out = TuicOutbound::new_with_pq(ctx.clone(), opts, prefer_post_quantum).await?;
 					out.start_poll().await?;
-					app.add_outbound(tag.clone(), Arc::new(out))?;
+					app.add_outbound(tag.clone(), WindOutbound::Tuic(Box::new(out)).into_node())?;
 					info!(target: "wind_boot", "outbound '{tag}' [tuic]");
 				}
 				ResolvedOutbound::Hysteria2 { tag, opts } => {
-					let out = wind_hysteria2::Hysteria2Outbound::new(ctx.clone(), opts);
-					app.add_outbound(tag.clone(), Arc::new(out))?;
+					let out = Hysteria2Outbound::new(ctx.clone(), opts);
+					app.add_outbound(tag.clone(), WindOutbound::Hysteria2(out).into_node())?;
 					info!(target: "wind_boot", "outbound '{tag}' [hysteria2]");
 				}
 				ResolvedOutbound::Naive { tag, opts } => {
 					let out = NaiveOutbound::new(opts).await?;
-					app.add_outbound(tag.clone(), Arc::new(out))?;
+					app.add_outbound(tag.clone(), WindOutbound::Naive(out).into_node())?;
 					info!(target: "wind_boot", "outbound '{tag}' [naive]");
 				}
 				ResolvedOutbound::LoadBalance { tag, opts } => {
 					// Reference existence and ordering are guaranteed by
 					// `ResolvedConfig`; the defensive error below is a
 					// fail-safe, not a user-facing path.
-					let children: Vec<Node<dyn Outbound>> = opts
+					let children = opts
 						.proxies
 						.iter()
 						.map(|t| {
-							if let Some(group) = groups.get(t) {
-								return Ok(Node::Group(Arc::clone(group)));
-							}
-							app.outbound(t).cloned().map(Node::Leaf).ok_or_else(|| {
+							app.outbound(t).map(|node| node.as_ref().clone()).ok_or_else(|| {
 								eyre::eyre!(
 									"load-balance '{tag}' references proxy '{t}' that is not yet built (internal ordering \
 									 error)"
@@ -144,7 +185,6 @@ impl Plugin for WindPlugin {
 					// no-op for `lazy` groups.
 					lb_arc.start_health_check();
 					info!(target: "wind_boot", "outbound '{tag}' [load-balance]");
-					groups.insert(tag, lb_arc);
 				}
 			}
 		}
@@ -242,6 +282,33 @@ mod tests {
 		let yaml =
 			format!("inbounds:\n{inbounds}\noutbounds:\n  - type: socks\n    tag: upstream\n    server_addr: 127.0.0.1:9");
 		ResolvedConfig::try_from(serde_yaml::from_str::<crate::conf::persistent::PersistentConfig>(&yaml)?)
+	}
+
+	#[tokio::test]
+	async fn leaf_probe_distinguishes_a_failed_dial_from_a_relay_only_protocol() -> eyre::Result<()> {
+		let cfg = local_config("  - type: socks\n    tag: local\n    listen_addr: 127.0.0.1:0")?;
+		let ResolvedOutbound::Socks { mut opts, .. } = cfg.outbounds.into_iter().next().unwrap() else {
+			unreachable!()
+		};
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+		opts.addr = listener.local_addr()?.to_string();
+		let socks = WindOutbound::Socks(SocksOutbound::new(opts));
+		let target = TargetAddr::Domain("probe.invalid".into(), 80);
+		let request = ConnectRequest::new(&target);
+		let mut response = [0; 8];
+		let (result, closed) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+			tokio::join!(socks.probe_tcp(&request, &mut response), async {
+				listener.accept().await.map(drop)
+			})
+		})
+		.await?;
+		closed?;
+		assert!(matches!(result, Some(Err(_))));
+
+		let opts = wind_hysteria2::Hysteria2Options::new(target.clone(), "test".into(), None, false)?;
+		let relay = WindOutbound::Hysteria2(Hysteria2Outbound::new(wind_core::AppHandle::new().context(), opts));
+		assert!(relay.probe_tcp(&request, &mut response).await.is_none());
+		Ok(())
 	}
 
 	#[tokio::test]

@@ -17,7 +17,6 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
 use moka::future::Cache;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -419,9 +418,8 @@ async fn reconnect_loop(
 }
 
 
-#[async_trait]
 impl Outbound for TuicheOutbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		let mut tcp = self.connect_tcp(ctx.forward_target()).await?;
 		let (_, _, err) = wind_core::io::copy_io(&mut stream, &mut tcp).await;
 		if let Some(e) = err {
@@ -792,9 +790,8 @@ mod tests {
 			}
 		}
 
-		#[async_trait]
 		impl Outbound for EchoOutbound {
-			async fn handle_tcp(&self, _ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+			async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, stream: S) -> eyre::Result<()> {
 				echo_stream(stream).await
 			}
 
@@ -859,7 +856,7 @@ mod tests {
 			let inbound = configure(builder).build().await?;
 
 			let mut dispatcher = Dispatcher::new(ForwardRouter, wind_core::AppHandle::new().context());
-			dispatcher.add_handler("default", Arc::new(EchoOutbound) as Arc<dyn Outbound>)?;
+			dispatcher.add_handler("default", Arc::new(EchoOutbound))?;
 			tokio::spawn(async move {
 				let _ = inbound.listen(InboundStart::standalone(dispatcher.into_callback())).await;
 			});

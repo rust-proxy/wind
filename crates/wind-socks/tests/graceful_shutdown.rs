@@ -30,9 +30,8 @@ impl Router for ForwardRouter {
 /// session finishing naturally.
 struct ParkOutbound;
 
-#[async_trait::async_trait]
 impl Outbound for ParkOutbound {
-	async fn handle_tcp(&self, _ctx: RoutedFlow, _stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _ctx: RoutedFlow, _stream: S) -> eyre::Result<()> {
 		std::future::pending::<()>().await;
 		Ok(())
 	}

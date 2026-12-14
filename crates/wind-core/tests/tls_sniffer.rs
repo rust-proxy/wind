@@ -34,9 +34,8 @@ struct CheckOutbound {
 	wire: Vec<u8>,
 }
 
-#[async_trait::async_trait]
 impl Outbound for CheckOutbound {
-	async fn handle_tcp(&self, ctx: RoutedFlow, mut stream: Box<dyn AbstractTcpStream>) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut stream: S) -> eyre::Result<()> {
 		assert_eq!(ctx.original_target(), &ip_target());
 		assert_eq!(ctx.match_domain(), self.match_domain);
 		assert_eq!(ctx.routing_context().target, self.target);

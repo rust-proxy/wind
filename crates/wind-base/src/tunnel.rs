@@ -472,7 +472,6 @@ fn tuple_target((host, port): (String, u16)) -> TargetAddr {
 mod tests {
 	use std::time::Duration;
 
-	use async_trait::async_trait;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	use wind_core::{RoutedFlow, udp::UdpStream};
 
@@ -510,12 +509,11 @@ mod tests {
 		Stall,
 	}
 
-	#[async_trait]
 	impl Outbound for TestHandler {
-		async fn handle_tcp(
+		async fn handle_tcp<S: wind_core::tcp::AbstractTcpStream + 'static>(
 			&self,
 			ctx: RoutedFlow,
-			mut stream: Box<dyn wind_core::tcp::AbstractTcpStream + 'static>,
+			mut stream: S,
 		) -> eyre::Result<()> {
 			match self {
 				TestHandler::Echo => {

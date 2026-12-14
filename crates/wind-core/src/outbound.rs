@@ -1,30 +1,43 @@
-use async_trait::async_trait;
+use std::convert::Infallible;
 
 use crate::{ConnectRequest, flow::RoutedFlow, tcp::AbstractTcpStream, udp::UdpStream};
 
-/// Object-safe outbound handler.
-///
-/// Each concrete outbound strategy (direct connect, SOCKS5 proxy, TUIC, …)
-/// implements this trait.  The stream types are erased via trait objects so
-/// handlers can be stored in a `HashMap` and shared behind `Arc<dyn Outbound>`.
-#[async_trait]
+/// Handles routed flows. Hosts with multiple protocols can implement this
+/// trait on an enum and share the same type across all registrations.
 pub trait Outbound: Send + Sync + 'static {
 	/// Probe through the concrete connector with
 	/// [`crate::connector::probe_tcp`]. Only return `None` when the caller must
 	/// use a relay. A failed probe returns `Some(Err(_))` so the request is
 	/// never sent twice.
-	async fn probe_tcp(&self, _request: &ConnectRequest<'_>, _response: &mut [u8]) -> Option<eyre::Result<usize>> {
-		None
+	fn probe_tcp(
+		&self,
+		_request: &ConnectRequest<'_>,
+		_response: &mut [u8],
+	) -> impl Future<Output = Option<eyre::Result<usize>>> + Send {
+		std::future::ready(None)
 	}
 
 	/// Handle an inbound TCP stream using [`RoutedFlow::forward_target`].
 	///
-	/// The stream is boxed and `'static` so it can be stored or sent across
-	/// tasks.  All concrete `AbstractTcpStream` implementations (owned
-	/// `TcpStream`, `Socks5Stream<TcpStream>`, …) satisfy this bound.
-	async fn handle_tcp(&self, ctx: RoutedFlow, stream: Box<dyn AbstractTcpStream + 'static>) -> eyre::Result<()>;
+	/// The stream is owned so the handler may move it into a separate task.
+	fn handle_tcp<S: AbstractTcpStream + 'static>(
+		&self,
+		ctx: RoutedFlow,
+		stream: S,
+	) -> impl Future<Output = eyre::Result<()>> + Send;
 
 	/// Select a handler once using [`RoutedFlow::forward_target`]. Each packet
 	/// carries its own forwarding address.
-	async fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> eyre::Result<()>;
+	fn handle_udp(&self, ctx: RoutedFlow, stream: UdpStream) -> impl Future<Output = eyre::Result<()>> + Send;
+}
+
+/// An application that never registers an outbound can use this empty type.
+impl Outbound for Infallible {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
+		match *self {}
+	}
+
+	async fn handle_udp(&self, _: RoutedFlow, _: UdpStream) -> eyre::Result<()> {
+		match *self {}
+	}
 }

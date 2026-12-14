@@ -14,12 +14,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [features]
 default = ["client"]
-client = ["dep:async-trait", "dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:quinn-congestions", "dep:serde", "dep:tokio", "dep:wind-quic"]
+client = ["dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:quinn-congestions", "dep:serde", "dep:tokio", "dep:wind-quic"]
 
 [dependencies]
 vest_lib = { workspace = true, features = ["alloc"] }
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
-async-trait = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }
 eyre = { version = "0.6", optional = true }
 h3 = { version = "0.0.8", optional = true }
