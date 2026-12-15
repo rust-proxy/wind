@@ -119,6 +119,10 @@ Library callers using `wind-socks` directly can choose a listener mode with `Soc
 
 Each `App` has its own TCP admission budget. All its SOCKS, HTTP, mixed and TCP tunnel listeners, including early dependencies, share a default limit of 4,096 live connections and 512 per source IP. Excess connections close before a task starts. Protocol detection and SOCKS negotiation share a 15-second deadline. HTTP headers and authentication each have a 15-second timeout. Established tunnels have no handshake deadline. Use `App::set_tcp_admission` for the whole app, `with_admission` for individual listeners and `SocksInbound::with_handshake_timeout` for negotiation. Custom listeners can clone `start.tcp_admission()` before calling `start.ready()` and identify their protocol with `Protocol::Custom("my-protocol")`.
 
+Wind closes a TCP relay after 30 minutes without a payload read or write in either direction. Each stream has its own timer. TCP keepalives and QUIC heartbeats do not reset it. After EOF, the separate half-close timeout still applies. Setting it to zero disables only the half-close timer.
+
+Library callers using [`wind_core::io::copy_io` or `copy_bidirectional`](crates/wind-core/src/io.rs) must enable Tokio time. On idle timeout, both helpers return the successful write counts and an `io::ErrorKind::TimedOut` error. Drop the borrowed streams to release their resources.
+
 For library users, `AclEngine` checks each UDP destination while keeping the first outbound. Configure an ACL resolver when using destination IP rules. A hostname that reaches such a rule is resolved once and the checked address is passed to the outbound. Missing DNS configuration or lookup failure stops forwarding. Policy matching ignores one trailing DNS root dot, including on sniffed names. The resolver still receives the absolute spelling. Earlier domain matches avoid that lookup, and `no-resolve` rules only use already known addresses.
 
 ## Migrating library callers

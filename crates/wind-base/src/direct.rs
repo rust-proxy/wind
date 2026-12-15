@@ -301,8 +301,7 @@ fn finish_tcp_stream(stream: TcpStream, opts: &DirectOutboundOpts) -> eyre::Resu
 	}
 
 	// Enable TCP keepalive so the OS detects dead peers (e.g. network
-	// partition, host crash) even when the relay is idle.  Without this an
-	// idle connection appears healthy to `copy_bidirectional` forever.
+	// partition, host crash) before the relay's payload idle timeout.
 	if let Some(ref ka) = opts.tcp_keepalive
 		&& let Err(e) = apply_tcp_keepalive(&stream, ka)
 	{

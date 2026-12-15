@@ -13,6 +13,10 @@ use tokio::{
 
 use crate::tcp::DuplexStream;
 
+/// Maximum time a TCP relay may spend without reading or writing payload in
+/// either direction.
+pub const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 /// Per-direction copy buffer size. 64 KiB keeps enough bytes in flight over
 /// high bandwidth-delay-product links (a QUIC tunnel to a distant peer).
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -61,9 +65,8 @@ impl<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite + Unpin + ?Sized> Endpoints fo
 	}
 }
 
-/// Bidirectionally relay bytes between two duplex streams until BOTH sides
-/// have closed. The counts include bytes successfully written in each
-/// direction and wrap modulo `usize::MAX + 1`.
+/// Relay until both sides close, an I/O error occurs, or [`TCP_IDLE_TIMEOUT`]
+/// elapses. See [`copy_bidirectional`] for byte counts and timeout behavior.
 pub async fn copy_io<A, B>(a: &mut A, b: &mut B) -> (usize, usize, Option<std::io::Error>)
 where
 	A: DuplexStream + ?Sized,
@@ -93,10 +96,12 @@ impl Clock for TokioClock<'_, '_> {
 	}
 }
 
-/// Bidirectional relay with a half-close idle reaper. After either read half
-/// reaches EOF, the timeout also covers pending writes and shutdowns. A zero
-/// timeout disables the reaper. Counts include successfully written bytes and
-/// wrap modulo `usize::MAX + 1`.
+/// Return [`io::ErrorKind::TimedOut`] after [`TCP_IDLE_TIMEOUT`] without
+/// payload in either direction. The caller owns both streams and should drop
+/// them on timeout. After EOF, `half_close_timeout` separately bounds stalled
+/// writes and shutdowns. Zero disables only that half-close timer. Counts
+/// include successfully written bytes and wrap modulo `usize::MAX + 1`.
+/// Requires a Tokio runtime with time enabled.
 pub async fn copy_bidirectional<A, B>(
 	a: &mut A,
 	b: &mut B,
@@ -110,8 +115,10 @@ where
 	let mut b2a = CopyDirection::new(vec![0; BUFFER_SIZE]);
 	let mut last_err = None;
 	let mut reaper = HalfCloseTimer::new(half_close_timeout.is_zero());
+	let mut idle = std::pin::pin!(tokio::time::sleep(TCP_IDLE_TIMEOUT));
 
 	poll_fn(|cx| {
+		let mut renewed = false;
 		for _ in 0..STEPS_PER_POLL {
 			let forward = a2b.poll_step(
 				&mut TokioEndpoints {
@@ -121,7 +128,7 @@ where
 				},
 				&mut last_err,
 			);
-			let progress = match forward.and_then(|forward| {
+			let (forward, backward) = match forward.and_then(|forward| {
 				b2a.poll_step(
 					&mut TokioEndpoints {
 						reader: b,
@@ -130,7 +137,7 @@ where
 					},
 					&mut last_err,
 				)
-				.map(|backward| forward || backward)
+				.map(|backward| (forward, backward))
 			}) {
 				Ok(progress) => progress,
 				Err(error) => {
@@ -142,6 +149,13 @@ where
 				return Poll::Ready(());
 			}
 
+			// EOF and shutdown also count as progress, but only a direction
+			// still reading or writing can have moved bytes in this step.
+			if !renewed && ((forward && !a2b.read_ended()) || (backward && !b2a.read_ended())) {
+				idle.as_mut().reset(Instant::now() + TCP_IDLE_TIMEOUT);
+				renewed = true;
+			}
+			let progress = forward || backward;
 			// Keep the reaper active while a FIN is pending too: shutdown can
 			// encounter backpressure just like a write.
 			let mut clock = ClockPoll::new(TokioClock {
@@ -152,7 +166,9 @@ where
 				return Poll::Ready(());
 			}
 			if !progress {
-				return Poll::Pending;
+				return idle.as_mut().poll(cx).map(|()| {
+					last_err.get_or_insert_with(|| io::Error::new(io::ErrorKind::TimedOut, "TCP relay idle timeout"));
+				});
 			}
 		}
 		cx.waker().wake_by_ref();
@@ -378,8 +394,8 @@ mod tests {
 			.expect("the half-close idle reaper must remain responsive")
 	}
 
-	#[test]
-	fn relay_yields_after_bounded_progress_and_sleeps_on_backpressure() {
+	#[tokio::test]
+	async fn relay_yields_after_bounded_progress_and_sleeps_on_backpressure() {
 		use std::{
 			sync::{
 				Arc,
@@ -536,7 +552,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn idle_timeout_does_not_reap_streams_without_eof() {
+	async fn half_close_timeout_does_not_reap_streams_without_eof() {
 		let mut a = TestStream {
 			read_end: ReadEnd::Pending,
 			..Default::default()

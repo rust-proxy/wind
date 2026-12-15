@@ -282,8 +282,23 @@ async fn write_to_tunnel(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) ->
 }
 
 async fn relay_tcp(local: &mut impl DuplexStream, tunnel: &mut impl DuplexStream) -> io::Result<()> {
-	let (mut local_read, mut local_write) = tokio::io::split(local);
-	let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
+	use std::{
+		future::poll_fn,
+		sync::atomic::{AtomicBool, Ordering},
+		task::Poll,
+	};
+
+	use tokio_util::io::InspectWriter;
+	use wind_core::io::TCP_IDLE_TIMEOUT;
+
+	// Keep Cronet's per-chunk flush and write deadline. Inspect each partial
+	// write too, since write_all can stay pending while still moving bytes.
+	let active = AtomicBool::new(false);
+	let written = |_: &[u8]| active.store(true, Ordering::Relaxed);
+	let (mut local_read, local_write) = tokio::io::split(local);
+	let (mut tunnel_read, tunnel_write) = tokio::io::split(tunnel);
+	let mut local_write = InspectWriter::new(local_write, written);
+	let mut tunnel_write = InspectWriter::new(tunnel_write, written);
 	let upload = async {
 		let mut buf = vec![0; RELAY_CHUNK];
 		loop {
@@ -291,6 +306,7 @@ async fn relay_tcp(local: &mut impl DuplexStream, tunnel: &mut impl DuplexStream
 			if n == 0 {
 				return tokio::time::timeout(CRONET_TIMEOUT, tunnel_write.shutdown()).await?;
 			}
+			active.store(true, Ordering::Relaxed);
 			write_to_tunnel(&mut tunnel_write, &buf[..n]).await?;
 		}
 	};
@@ -301,12 +317,25 @@ async fn relay_tcp(local: &mut impl DuplexStream, tunnel: &mut impl DuplexStream
 			if n == 0 {
 				return local_write.shutdown().await;
 			}
+			active.store(true, Ordering::Relaxed);
 			local_write.write_all(&buf[..n]).await?;
 			local_write.flush().await?;
 		}
 	};
-	tokio::try_join!(upload, download)?;
-	Ok(())
+	let mut relay = std::pin::pin!(async { tokio::try_join!(upload, download) });
+	let mut idle = std::pin::pin!(tokio::time::sleep(TCP_IDLE_TIMEOUT));
+	poll_fn(|cx| {
+		if let Poll::Ready(result) = relay.as_mut().poll(cx) {
+			return Poll::Ready(result.map(|_| ()));
+		}
+		if active.swap(false, Ordering::Relaxed) {
+			idle.as_mut().reset(tokio::time::Instant::now() + TCP_IDLE_TIMEOUT);
+		}
+		idle.as_mut()
+			.poll(cx)
+			.map(|()| Err(io::Error::new(io::ErrorKind::TimedOut, "TCP relay idle timeout")))
+	})
+	.await
 }
 
 async fn relay_uot(tunnel: impl DuplexStream, first: UdpPacket, stream: UdpStream<impl DatagramReceiver>) -> io::Result<()> {
@@ -586,6 +615,20 @@ mod tests {
 			.unwrap();
 			relay.unwrap();
 		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn tcp_idle_timeout_waits_for_the_last_payload() {
+		let (mut local, mut app) = tokio::io::duplex(8);
+		let (mut tunnel, mut peer) = tokio::io::duplex(8);
+		let mut relay = std::pin::pin!(relay_tcp(&mut local, &mut tunnel));
+		let idle = wind_core::io::TCP_IDLE_TIMEOUT;
+		assert!(tokio::time::timeout(idle / 2, &mut relay).await.is_err());
+		peer.write_u8(42).await.unwrap();
+		assert!(tokio::time::timeout(idle * 3 / 4, &mut relay).await.is_err());
+		assert_eq!(app.read_u8().await.unwrap(), 42);
+		let error = tokio::time::timeout(idle / 2, relay).await.unwrap().unwrap_err();
+		assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 	}
 
 	#[tokio::test]

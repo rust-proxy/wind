@@ -5,7 +5,7 @@ use eyre::WrapErr;
 use http::{HeaderValue, Request};
 use quinn_congestions::brutal::BrutalConfig;
 use tokio::{
-	io::{AsyncWriteExt, copy_bidirectional, join},
+	io::{AsyncWriteExt, join},
 	net::lookup_host,
 	sync::Mutex,
 	time::timeout,
@@ -277,7 +277,9 @@ impl Outbound for Hysteria2Outbound {
 		let relay = async {
 			let session = self.session().await?;
 			let mut remote = session.open_tcp(ctx.forward_target()).await?;
-			copy_bidirectional(&mut local, &mut remote).await?;
+			if let (_, _, Some(error)) = wind_core::io::copy_io(&mut local, &mut remote).await {
+				return Err(error.into());
+			}
 			Ok(())
 		};
 		tokio::select! { _ = self.ctx.cancelled() => Ok(()), result = relay => result }

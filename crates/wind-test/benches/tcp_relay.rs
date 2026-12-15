@@ -5,7 +5,7 @@ use tokio::{io::join, runtime::Builder};
 use wind_core::io::copy_bidirectional;
 
 fn tcp_relay(c: &mut Criterion) {
-	let runtime = Builder::new_current_thread().build().unwrap();
+	let runtime = Builder::new_current_thread().enable_time().build().unwrap();
 	let mut group = c.benchmark_group("tcp/relay");
 	for (case, upload, download) in [
 		("small_duplex", 4096, 4096),
