@@ -34,6 +34,7 @@ use wind_quic::{
 	quiche::{QuicheConnection, QuicheRecv, QuicheSend, connect_with_session_and_socket_and_pq},
 };
 
+pub use crate::client::PeerResolver;
 use crate::{
 	Error,
 	client::{
@@ -108,6 +109,7 @@ pub struct TuicheOutboundOpts {
 pub struct TuicheOutbound {
 	ctx: Arc<AppContext>,
 	dialer: QuicheDialer,
+	peer_resolver: Option<PeerResolver>,
 	/// Root token for this outbound. Cancelling it (e.g. on drop) stops the
 	/// poll supervisor and every per-session accept loop.
 	token: CancellationToken,
@@ -150,6 +152,19 @@ impl TuicheOutbound {
 		socket_factory: Option<UdpSocketFactory>,
 		prefer_post_quantum: bool,
 	) -> Result<Self, Error> {
+		Self::new_with_peer_resolver(ctx, opts, socket_factory, prefer_post_quantum, None).await
+	}
+
+	/// Dial `opts.peer_addr` once. Only reconnects consult the optional
+	/// resolver before creating a socket for the selected peer. SNI is
+	/// independent of DNS.
+	pub async fn new_with_peer_resolver(
+		ctx: Arc<AppContext>,
+		opts: TuicheOutboundOpts,
+		socket_factory: Option<UdpSocketFactory>,
+		prefer_post_quantum: bool,
+		peer_resolver: Option<PeerResolver>,
+	) -> Result<Self, Error> {
 		validate_heartbeat(opts.heartbeat)?;
 		validate_gc(opts.gc_interval, opts.gc_lifetime)?;
 		validate_reconnect(&opts.reconnect)?;
@@ -166,6 +181,7 @@ impl TuicheOutbound {
 		Ok(Self {
 			ctx,
 			dialer,
+			peer_resolver,
 			token,
 			connection,
 			demand: Demand::default(),
@@ -174,7 +190,8 @@ impl TuicheOutbound {
 		})
 	}
 
-	/// The address the outbound dials.
+	/// The configured initial address. The live connection may have
+	/// re-resolved.
 	pub fn peer_addr(&self) -> SocketAddr {
 		self.dialer.opts.peer_addr
 	}
@@ -202,6 +219,7 @@ impl TuicheOutbound {
 			connection: self.connection.clone(),
 			udp_session: self.udp_session.clone(),
 			peer: opts.peer_addr,
+			peer_resolver: self.peer_resolver.clone(),
 			heartbeat: opts.heartbeat,
 			reconnect: opts.reconnect.enabled,
 			initial_backoff: opts.reconnect.initial_backoff,
@@ -1060,6 +1078,68 @@ mod tests {
 
 			outbound.close();
 			Ok(())
+		}
+
+		#[tokio::test]
+		async fn reconnect_dns_follows_demand_and_keeps_the_rotated_peer() -> eyre::Result<()> {
+			let timeout = Duration::from_secs(10);
+			tokio::time::timeout(timeout, async {
+				let uuid = Uuid::new_v4();
+				let password = Uuid::new_v4().to_string();
+				let (original, _first) = start_echo_server(uuid, &password, ConnectionOpts::default()).await?;
+				let (rotated, _second) = start_echo_server(uuid, &password, ConnectionOpts::default()).await?;
+				let host = wind_core::AppHandle::new();
+				let mut opts = super::client_options();
+				opts.peer_addr = original;
+				opts.auth = (uuid, Arc::from(password.as_bytes()));
+				let (bound, mut sockets) = mpsc::unbounded_channel();
+				let factory = Arc::new(move |peer| {
+					bound.send(peer).unwrap();
+					std::net::UdpSocket::bind("127.0.0.1:0")
+				});
+				let (tx, mut lookups) = mpsc::unbounded_channel();
+				let resolver: super::PeerResolver = Arc::new(move || {
+					let (send, recv) = tokio::sync::oneshot::channel();
+					tx.send(send).unwrap();
+					Box::pin(async move { recv.await.unwrap() })
+				});
+				let outbound =
+					TuicheOutbound::new_with_peer_resolver(host.context(), opts, Some(factory), false, Some(resolver)).await?;
+				assert_eq!(sockets.try_recv()?, original);
+				assert_eq!(outbound.connection().peer_addr(), Some(original));
+				outbound.start_on_demand(timeout)?;
+				let target = TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 80);
+				for answer in [Ok(rotated), Err("DNS unavailable".into())] {
+					let old = outbound.connection();
+					old.close(0, b"rotate");
+					old.closed().await;
+					tokio::task::yield_now().await;
+					assert!(lookups.is_empty());
+					let (stream, ()) = tokio::join!(outbound.connect_tcp(&target), async {
+						lookups.recv().await.unwrap().send(answer).unwrap();
+					});
+					let mut stream = stream?;
+					assert_eq!(sockets.try_recv()?, rotated);
+					assert_eq!(outbound.connection().peer_addr(), Some(rotated));
+					stream.write_all(b"x").await?;
+					stream.flush().await?;
+					assert_eq!(stream.read_u8().await?, b'x');
+				}
+				let old = outbound.connection();
+				old.close(0, b"cancel lookup");
+				old.closed().await;
+				let mut lookup = {
+					let mut stream = std::pin::pin!(outbound.connect_tcp(&target));
+					assert!(futures_util::poll!(&mut stream).is_pending());
+					lookups.recv().await.unwrap()
+				};
+				lookup.closed().await;
+				assert!(sockets.is_empty());
+				outbound.close();
+				host.wait().await;
+				eyre::Ok(())
+			})
+			.await?
 		}
 
 		#[tokio::test]

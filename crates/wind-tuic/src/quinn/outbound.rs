@@ -22,6 +22,7 @@ use wind_core::{
 use wind_quic::quinn::{QuinnConnection, QuinnRecv, QuinnSend};
 
 use super::early_stream::{ConnectorStream, EARLY_LIMIT, Opening, read_initial};
+pub use crate::client::PeerResolver;
 use crate::{
 	Error,
 	client::{
@@ -44,13 +45,6 @@ use crate::{
 /// interface before quinn takes ownership of the socket.
 pub type UdpSocketFactory = Arc<dyn Fn(SocketAddr) -> std::io::Result<std::net::UdpSocket> + Send + Sync + 'static>;
 
-/// Resolves the server's current socket address before a reconnect attempt.
-///
-/// Supplied by a consumer that owns DNS resolution (e.g. clash-rs) so a
-/// domain-configured peer follows DNS rotation, failover, or record changes
-/// instead of pinning the address resolved when the outbound was built. It is
-/// only consulted on reconnect; the initial connection uses `peer_addr`. The
-/// error is only logged, so it is intentionally dependency-free.
 /// Wraps the endpoint's UDP socket before quinn takes it.
 ///
 /// Wind calls this with the socket it (or the [`UdpSocketFactory`]) created,
@@ -70,8 +64,6 @@ pub type SocketWrapper =
 /// enabled.
 pub type CryptoWrapper =
 	Arc<dyn Fn(Arc<dyn quinn::crypto::ClientConfig>) -> Arc<dyn quinn::crypto::ClientConfig> + Send + Sync + 'static>;
-
-pub type PeerResolver = Arc<dyn Fn() -> Pin<Box<dyn SendFuture<Result<SocketAddr, String>>>> + Send + Sync + 'static>;
 
 #[derive(Clone)]
 pub struct TuicOutboundOpts {
@@ -375,6 +367,7 @@ impl TuicOutbound {
 			connection: self.connection.clone(),
 			udp_session: self.udp_session.clone(),
 			peer: self.peer_addr,
+			peer_resolver: self.opts.peer_resolver.clone(),
 			heartbeat: self.opts.heartbeat,
 			reconnect: self.opts.reconnect.enabled,
 			initial_backoff: self.opts.reconnect.initial_backoff,
@@ -625,7 +618,6 @@ struct QuinnDialer {
 	sni: String,
 	auth: (Uuid, Arc<[u8]>),
 	resumption: Resumption,
-	peer_resolver: Option<PeerResolver>,
 	socket_factory: Option<UdpSocketFactory>,
 	socket_wrapper: Option<SocketWrapper>,
 }
@@ -637,7 +629,6 @@ impl QuinnDialer {
 			sni,
 			auth: opts.auth.clone(),
 			resumption,
-			peer_resolver: opts.peer_resolver.clone(),
 			socket_factory: opts.socket_factory.clone(),
 			socket_wrapper: opts.socket_wrapper.clone(),
 		}
@@ -645,16 +636,7 @@ impl QuinnDialer {
 }
 
 impl Dialer<QuinnConnection> for QuinnDialer {
-	async fn prepare_reconnect(&self, mut peer: SocketAddr) -> SocketAddr {
-		if let Some(resolver) = &self.peer_resolver {
-			match resolver().await {
-				Ok(addr) => peer = addr,
-				Err(e) => {
-					warn!(target: "tuic_out", "Peer re-resolution for {} failed: {e}; reusing {peer}", self.sni);
-				}
-			}
-		}
-
+	async fn prepare_reconnect(&self, peer: SocketAddr) {
 		// Quinn rejects an IPv6 peer on an IPv4 socket. Rebind before
 		// dialing if DNS rotation changed the peer's address family.
 		if self.endpoint.local_addr().is_ok_and(|local| peer_family_differs(local, peer)) {
@@ -671,8 +653,6 @@ impl Dialer<QuinnConnection> for QuinnDialer {
 				}
 			}
 		}
-
-		peer
 	}
 
 	async fn dial(&self, peer: SocketAddr) -> eyre::Result<QuinnConnection> {

@@ -19,6 +19,8 @@ use crate::Error;
 pub(crate) mod association;
 #[cfg(any(feature = "quinn", feature = "quiche"))]
 pub(crate) mod session;
+#[cfg(any(feature = "quinn", feature = "quiche"))]
+pub use session::PeerResolver;
 
 /// Size of the single-producer single-consumer buffer for QUIC streams. Larger
 /// buffers reduce backpressure stalls on bursty workloads at the cost of a

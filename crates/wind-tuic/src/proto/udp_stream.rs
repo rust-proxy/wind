@@ -207,7 +207,7 @@ impl<C: QuicConnection> UdpStream<C> {
 	/// As [`incomplete_group_count`](Self::incomplete_group_count), but without
 	/// running eviction first — lets a test observe what the periodic GC alone
 	/// achieved. Test-only.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "server"))]
 	pub(crate) fn incomplete_group_count_without_cleanup(&self) -> usize {
 		self.fragment_buffer.incomplete_group_count_without_cleanup()
 	}

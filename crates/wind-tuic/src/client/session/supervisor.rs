@@ -10,7 +10,7 @@ use tracing::{Instrument as _, info};
 use wind_core::{AppContext, SendFuture};
 use wind_quic::QuicConnection;
 
-use super::{Demand, SessionTransition, reconnect, redial, run_session};
+use super::{Demand, PeerResolver, SessionTransition, reconnect, redial, run_session};
 use crate::proto::UdpStream;
 
 // Keep both public ReconnectConfig types distinct for downstream trait impls.
@@ -37,9 +37,9 @@ pub(crate) fn validate_backoff(initial: Duration, max: Duration) -> eyre::Result
 }
 
 pub(crate) trait Dialer<C>: Send + Sync + 'static {
-	/// Only replacements may resolve a new peer or rebind the endpoint.
-	fn prepare_reconnect(&self, peer: SocketAddr) -> impl SendFuture<SocketAddr> {
-		std::future::ready(peer)
+	/// Rebind a persistent endpoint if the selected address changed family.
+	fn prepare_reconnect(&self, _peer: SocketAddr) -> impl SendFuture<()> {
+		std::future::ready(())
 	}
 
 	/// Return only after the handshake and TUIC Authenticate send.
@@ -52,6 +52,7 @@ pub(crate) struct Supervisor<C: QuicConnection> {
 	pub connection: Arc<ArcSwap<C>>,
 	pub udp_session: Cache<u16, Arc<UdpStream<C>>>,
 	pub peer: SocketAddr,
+	pub peer_resolver: Option<PeerResolver>,
 	pub heartbeat: Duration,
 	pub reconnect: bool,
 	pub initial_backoff: Duration,
@@ -113,25 +114,23 @@ impl<C: QuicConnection> Supervisor<C> {
 			let _stop_waiters = shutdown.clone().drop_guard();
 			// Only on-demand mode pauses dialing when the last waiter leaves.
 			let requests = gate.as_deref().filter(|_| on_demand.is_some());
+			let mut peer = self.peer;
 			loop {
 				let conn = self.connection.load_full().as_ref().clone();
-				match run_session(
-					&context,
-					&conn,
-					&self.udp_session,
-					heartbeat,
-					&shutdown,
-					self.reconnect,
-					self.peer,
-				)
-				.await
-				{
+				match run_session(&context, &conn, &self.udp_session, heartbeat, &shutdown, self.reconnect, peer).await {
 					SessionTransition::Shutdown | SessionTransition::StopAfterLoss => return,
 					SessionTransition::Reconnect => {}
 				}
 
-				let Some(next) = reconnect(requests, || {
-					redial(self.peer, &shutdown, self.initial_backoff, self.max_backoff, &dialer)
+				let Some((next, next_peer)) = reconnect(requests, || {
+					redial(
+						peer,
+						self.peer_resolver.as_ref(),
+						&shutdown,
+						self.initial_backoff,
+						self.max_backoff,
+						&dialer,
+					)
 				})
 				.await
 				else {
@@ -140,11 +139,12 @@ impl<C: QuicConnection> Supervisor<C> {
 				let Ok(ready) = Self::prepare_publication(&context, &shutdown, &dialer, next) else {
 					return;
 				};
+				peer = next_peer;
 				self.connection.store(ready);
 				if let Some(gate) = &gate {
 					gate.published();
 				}
-				info!(target: "tuic_out", peer = %self.peer, "Reconnected");
+				info!(target: "tuic_out", %peer, "Reconnected");
 			}
 		};
 		ctx.spawn(supervisor.in_current_span());
@@ -180,6 +180,7 @@ mod tests {
 			connection: Arc::new(ArcSwap::from_pointee(DummyConn::already_closed())),
 			udp_session: Cache::new(1),
 			peer: SocketAddr::from(([127, 0, 0, 1], 443)),
+			peer_resolver: None,
 			heartbeat: SECOND,
 			reconnect: true,
 			initial_backoff: SECOND,

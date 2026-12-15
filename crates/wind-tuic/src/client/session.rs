@@ -1,12 +1,12 @@
 //! Session outcomes and heartbeat transitions shared by both QUIC backends.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use moka::future::Cache;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
-use wind_core::{AppContext, types::TargetAddr};
+use wind_core::{AppContext, SendFuture, types::TargetAddr};
 use wind_quic::QuicConnection;
 
 use super::ClientTaskExt;
@@ -19,6 +19,11 @@ use policy::{Heartbeat, SessionEnd, SessionTransition};
 /// Upper bound on a single TUIC UDP command frame read from a uni stream:
 /// header (2) + command (8) + longest address (259) + max payload (`u16`).
 const MAX_PACKET_FRAME: usize = crate::proto::MAX_PACKET_PREFIX + u16::MAX as usize;
+
+/// Resolve the server address before each reconnect attempt. The first dial
+/// uses the supplied peer. On lookup failure the supervisor keeps the last
+/// resolved address, even across successful reconnects.
+pub type PeerResolver = Arc<dyn Fn() -> Pin<Box<dyn SendFuture<Result<SocketAddr, String>>>> + Send + Sync + 'static>;
 
 /// The first replacement is dialed immediately. Each subsequent dial follows
 /// the delay recorded for its preceding failure.
@@ -34,11 +39,12 @@ pub(crate) fn next_backoff(current: Duration, max: Duration) -> Duration {
 
 async fn redial<C>(
 	mut peer: SocketAddr,
+	resolver: Option<&PeerResolver>,
 	shutdown: &CancellationToken,
 	initial: Duration,
 	max: Duration,
 	dialer: &impl supervisor::Dialer<C>,
-) -> Option<C> {
+) -> Option<(C, SocketAddr)> {
 	let retry = async {
 		let mut phase = ReconnectPhase::DialImmediately;
 		loop {
@@ -49,9 +55,15 @@ async fn redial<C>(
 					next_backoff(delay, max)
 				}
 			};
-			peer = dialer.prepare_reconnect(peer).await;
+			if let Some(resolve) = resolver {
+				match resolve().await {
+					Ok(addr) => peer = addr,
+					Err(error) => warn!(target: "tuic_out", "Peer re-resolution failed: {error}; reusing {peer}"),
+				}
+			}
+			dialer.prepare_reconnect(peer).await;
 			match dialer.dial(peer).await {
-				Ok(connection) => return connection,
+				Ok(connection) => return (connection, peer),
 				Err(error) => {
 					warn!(target: "tuic_out", %peer, "Reconnect failed: {error}; retrying in {delay_on_failure:?}");
 					phase = ReconnectPhase::Backoff(delay_on_failure);
@@ -502,42 +514,48 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn redial_is_immediate_then_backs_off_and_reuses_the_resolved_peer() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
 		struct Retry {
-			resolved: SocketAddr,
 			start: tokio::time::Instant,
 			calls: std::sync::Mutex<Vec<(u64, SocketAddr)>>,
 		}
 		impl supervisor::Dialer<u8> for Retry {
-			async fn prepare_reconnect(&self, peer: SocketAddr) -> SocketAddr {
-				self.calls.lock().unwrap().push((self.start.elapsed().as_secs(), peer));
-				self.resolved
-			}
-
 			async fn dial(&self, peer: SocketAddr) -> eyre::Result<u8> {
-				assert_eq!(peer, self.resolved);
-				eyre::ensure!(self.calls.lock().unwrap().len() == 4, "dial failed");
+				let mut calls = self.calls.lock().unwrap();
+				calls.push((self.start.elapsed().as_secs(), peer));
+				eyre::ensure!(calls.len() == 4, "dial failed");
 				Ok(42)
 			}
 		}
-		let original = SocketAddr::from(([127, 0, 0, 1], 1));
+		let peer = SocketAddr::from(([127, 0, 0, 1], 1));
 		let resolved = SocketAddr::from(([127, 0, 0, 1], 2));
+		let lookups = Arc::new(AtomicUsize::new(0));
+		let resolver: PeerResolver = {
+			let lookups = lookups.clone();
+			Arc::new(move || {
+				let first = lookups.fetch_add(1, Ordering::Relaxed) == 0;
+				Box::pin(async move { if first { Ok(resolved) } else { Err("lookup failed".into()) } })
+			})
+		};
 		let retry = Retry {
-			resolved,
 			start: tokio::time::Instant::now(),
 			calls: Default::default(),
 		};
 		let result = redial(
-			original,
+			peer,
+			Some(&resolver),
 			&CancellationToken::new(),
 			Duration::from_secs(2),
 			Duration::from_secs(3),
 			&retry,
 		)
 		.await;
-		assert_eq!(result, Some(42));
+		assert_eq!(result, Some((42, resolved)));
+		assert_eq!(lookups.load(Ordering::Relaxed), 4);
 		assert_eq!(
 			retry.calls.into_inner().unwrap(),
-			[(0, original), (2, resolved), (5, resolved), (8, resolved)]
+			[(0, resolved), (2, resolved), (5, resolved), (8, resolved)]
 		);
 	}
 
@@ -554,6 +572,7 @@ mod tests {
 		let pending = Pending(tokio::sync::Notify::new());
 		let dial = redial(
 			SocketAddr::from(([127, 0, 0, 1], 1)),
+			None,
 			&token,
 			Duration::from_secs(1),
 			Duration::from_secs(2),

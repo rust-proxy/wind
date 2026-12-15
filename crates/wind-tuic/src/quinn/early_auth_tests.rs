@@ -136,6 +136,68 @@ async fn first_dial_cancels_without_resolving_or_starting_a_supervisor() {
 	.expect("first dial ignored shutdown");
 }
 
+#[tokio::test]
+async fn reconnect_dns_rebinds_and_keeps_the_last_peer_after_another_disconnect() {
+	timeout(Duration::from_secs(10), async {
+		ensure_crypto_provider();
+		let host = wind_core::AppHandle::new();
+		let tls = self_signed_tls();
+		let crypto = client_crypto(&tls);
+		let inbound = TuicInbound::new(host.context(), TuicInboundOpts { tls, ..Default::default() });
+		let config = inbound.create_server_config().unwrap();
+		let first = Endpoint::server(config.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+		let second = Endpoint::server(config.clone(), "[::1]:0".parse().unwrap()).unwrap_or_else(|error| {
+			eprintln!("IPv6 loopback unavailable ({error}), testing same-family rotation");
+			Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap()
+		});
+		let original = first.local_addr().unwrap();
+		let rotated = second.local_addr().unwrap();
+		let mut opts = options(original, Uuid::new_v4(), crypto);
+		opts.zero_rtt_handshake = false;
+		let (bound, mut sockets) = mpsc::unbounded_channel();
+		opts.socket_factory = Some(Arc::new(move |peer| {
+			bound.send(peer).unwrap();
+			let socket = std::net::UdpSocket::bind(SocketAddr::new(peer.ip(), 0))?;
+			socket.set_nonblocking(true)?;
+			Ok(socket)
+		}));
+		let (tx, mut lookups) = mpsc::unbounded_channel();
+		opts.peer_resolver = Some(Arc::new(move || {
+			let (send, recv) = tokio::sync::oneshot::channel();
+			tx.send(send).unwrap();
+			Box::pin(async move { recv.await.unwrap() })
+		}));
+		let (outbound, mut server) = tokio::join!(TuicOutbound::new(host.context(), opts), async {
+			first.accept().await.unwrap().await.unwrap()
+		});
+		let outbound = outbound.unwrap();
+		assert_eq!(sockets.try_recv().unwrap(), original);
+		assert!(lookups.is_empty());
+		outbound.start_poll().await.unwrap();
+		for answer in [Ok(rotated), Err("DNS unavailable".into())] {
+			server.close(0u32.into(), b"rotate");
+			lookups.recv().await.unwrap().send(answer).unwrap();
+			server = tokio::select! {
+				_ = first.accept() => panic!("reconnected to the original address"),
+				incoming = second.accept() => incoming.unwrap().await.unwrap(),
+			};
+			// Wait for the client to complete its Authenticate send before disconnecting again.
+			assert_eq!(server.accept_uni().await.unwrap().read_to_end(50).await.unwrap().len(), 50);
+		}
+		if rotated.is_ipv6() {
+			assert_eq!(sockets.try_recv().unwrap(), rotated);
+		}
+		assert!(sockets.is_empty());
+		server.close(0u32.into(), b"shutdown during DNS");
+		let lookup = lookups.recv().await.unwrap();
+		host.cancel();
+		host.wait().await;
+		assert!(lookup.is_closed());
+	})
+	.await
+	.expect("reconnect stalled");
+}
+
 async fn run(with_initial: bool) {
 	ensure_crypto_provider();
 	let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
