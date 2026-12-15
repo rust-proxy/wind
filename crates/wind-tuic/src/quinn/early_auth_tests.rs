@@ -114,6 +114,28 @@ fn test_client(tls: &TlsProvider, local: SocketAddr) -> Endpoint {
 	client
 }
 
+#[tokio::test]
+async fn first_dial_cancels_without_resolving_or_starting_a_supervisor() {
+	ensure_crypto_provider();
+	let host = wind_core::AppHandle::new();
+	let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let mut opts = options(silent.local_addr().unwrap(), Uuid::new_v4(), client_crypto(&self_signed_tls()));
+	opts.peer_resolver = Some(Arc::new(|| panic!("only replacements may re-resolve")));
+	let mut dial = std::pin::pin!(TuicOutbound::new(host.context(), opts));
+	timeout(Duration::from_secs(3), async {
+		let mut packet = [0; 2048];
+		tokio::select! {
+			_ = &mut dial => panic!("silent peer completed the handshake"),
+			result = silent.recv(&mut packet) => { result.unwrap(); }
+		}
+		host.cancel();
+		assert!(dial.await.is_err());
+		assert_eq!(host.task_count(), 0);
+	})
+	.await
+	.expect("first dial ignored shutdown");
+}
+
 async fn run(with_initial: bool) {
 	ensure_crypto_provider();
 	let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -464,6 +486,7 @@ async fn connector_keeps_demand_and_wakes_a_split_server_first_reader() {
 			.await
 			.unwrap();
 		client.start_on_demand(Duration::from_secs(5)).unwrap();
+		assert!(client.start_poll().await.is_err());
 		let old = client.connection.load_full();
 		old.inner().handshake_confirmed().await.unwrap();
 		assert_eq!(auth.recv().await, Some(Event::Lookup));

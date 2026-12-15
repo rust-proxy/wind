@@ -32,12 +32,12 @@ pub(crate) fn next_backoff(current: Duration, max: Duration) -> Duration {
 	current.saturating_mul(2).min(max)
 }
 
-async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Report)>>>(
+async fn redial<C>(
 	mut peer: SocketAddr,
 	shutdown: &CancellationToken,
 	initial: Duration,
 	max: Duration,
-	mut attempt: impl FnMut(SocketAddr) -> F,
+	dialer: &impl supervisor::Dialer<C>,
 ) -> Option<C> {
 	let retry = async {
 		let mut phase = ReconnectPhase::DialImmediately;
@@ -49,10 +49,10 @@ async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Report)>>>(
 					next_backoff(delay, max)
 				}
 			};
-			match attempt(peer).await {
+			peer = dialer.prepare_reconnect(peer).await;
+			match dialer.dial(peer).await {
 				Ok(connection) => return connection,
-				Err((last_peer, error)) => {
-					peer = last_peer;
+				Err(error) => {
 					warn!(target: "tuic_out", %peer, "Reconnect failed: {error}; retrying in {delay_on_failure:?}");
 					phase = ReconnectPhase::Backoff(delay_on_failure);
 				}
@@ -60,6 +60,7 @@ async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Report)>>>(
 		}
 	};
 	tokio::select! {
+		biased;
 		_ = shutdown.cancelled() => None,
 		connection = retry => Some(connection),
 	}
@@ -69,7 +70,9 @@ async fn redial<C, F: Future<Output = Result<C, (SocketAddr, eyre::Report)>>>(
 /// replacement. The existing supervisor owns every dial and ticket cache.
 #[derive(Default)]
 pub(crate) struct Demand {
-	gate: std::sync::OnceLock<Arc<Gate>>,
+	// Unset before start. Even a supervisor without waiters must claim
+	// the connection's accept loops exactly once.
+	gate: std::sync::OnceLock<Option<Arc<Gate>>>,
 }
 
 struct Gate {
@@ -80,19 +83,21 @@ struct Gate {
 }
 
 impl Demand {
-	fn enable(&self, timeout: Duration, shutdown: CancellationToken) -> eyre::Result<Arc<Gate>> {
-		let gate = Arc::new(Gate {
-			request: tokio::sync::Notify::new(),
-			changed: tokio::sync::watch::channel(()).0,
-			timeout,
-			shutdown,
+	fn start(&self, timeout: Option<Duration>, shutdown: CancellationToken) -> eyre::Result<Option<Arc<Gate>>> {
+		let gate = timeout.map(|timeout| {
+			Arc::new(Gate {
+				request: tokio::sync::Notify::new(),
+				changed: tokio::sync::watch::channel(()).0,
+				timeout,
+				shutdown,
+			})
 		});
-		eyre::ensure!(self.gate.set(gate.clone()).is_ok(), "on-demand supervisor already started");
+		eyre::ensure!(self.gate.set(gate.clone()).is_ok(), "TUIC supervisor already started");
 		Ok(gate)
 	}
 
 	pub(crate) async fn current<C: QuicConnection>(&self, cell: &arc_swap::ArcSwap<C>) -> eyre::Result<Arc<C>> {
-		let Some(gate) = self.gate.get() else {
+		let Some(Some(gate)) = self.gate.get() else {
 			return Ok(cell.load_full());
 		};
 		let get = async {
@@ -497,46 +502,65 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn redial_is_immediate_then_backs_off_and_reuses_the_resolved_peer() {
-		let start = tokio::time::Instant::now();
+		struct Retry {
+			resolved: SocketAddr,
+			start: tokio::time::Instant,
+			calls: std::sync::Mutex<Vec<(u64, SocketAddr)>>,
+		}
+		impl supervisor::Dialer<u8> for Retry {
+			async fn prepare_reconnect(&self, peer: SocketAddr) -> SocketAddr {
+				self.calls.lock().unwrap().push((self.start.elapsed().as_secs(), peer));
+				self.resolved
+			}
+
+			async fn dial(&self, peer: SocketAddr) -> eyre::Result<u8> {
+				assert_eq!(peer, self.resolved);
+				eyre::ensure!(self.calls.lock().unwrap().len() == 4, "dial failed");
+				Ok(42)
+			}
+		}
 		let original = SocketAddr::from(([127, 0, 0, 1], 1));
 		let resolved = SocketAddr::from(([127, 0, 0, 1], 2));
-		let mut calls = Vec::new();
+		let retry = Retry {
+			resolved,
+			start: tokio::time::Instant::now(),
+			calls: Default::default(),
+		};
 		let result = redial(
 			original,
 			&CancellationToken::new(),
 			Duration::from_secs(2),
 			Duration::from_secs(3),
-			|peer| {
-				calls.push((start.elapsed().as_secs(), peer));
-				std::future::ready(if calls.len() == 4 {
-					Ok(42)
-				} else {
-					Err((resolved, eyre::eyre!("dial failed")))
-				})
-			},
+			&retry,
 		)
 		.await;
 		assert_eq!(result, Some(42));
-		assert_eq!(calls, [(0, original), (2, resolved), (5, resolved), (8, resolved)]);
+		assert_eq!(
+			retry.calls.into_inner().unwrap(),
+			[(0, original), (2, resolved), (5, resolved), (8, resolved)]
+		);
 	}
 
 	#[tokio::test]
 	async fn shutdown_drops_a_pending_redial() {
+		struct Pending(tokio::sync::Notify);
+		impl supervisor::Dialer<()> for Pending {
+			async fn dial(&self, _: SocketAddr) -> eyre::Result<()> {
+				self.0.notify_one();
+				std::future::pending().await
+			}
+		}
 		let token = CancellationToken::new();
-		let (started, wait) = tokio::sync::oneshot::channel();
-		let mut started = Some(started);
+		let pending = Pending(tokio::sync::Notify::new());
 		let dial = redial(
 			SocketAddr::from(([127, 0, 0, 1], 1)),
 			&token,
 			Duration::from_secs(1),
 			Duration::from_secs(2),
-			|_| {
-				started.take().unwrap().send(()).unwrap();
-				std::future::pending::<Result<(), _>>()
-			},
+			&pending,
 		);
 		let cancel = async {
-			wait.await.unwrap();
+			pending.0.notified().await;
 			token.cancel();
 		};
 		let (result, ()) = tokio::join!(dial, cancel);
@@ -558,7 +582,7 @@ mod tests {
 	async fn cancelled_demand_stops_redial_until_the_next_request() {
 		let demand = Demand::default();
 		let shutdown = CancellationToken::new();
-		let gate = demand.enable(Duration::from_secs(1), shutdown.clone()).unwrap();
+		let gate = demand.start(Some(Duration::from_secs(1)), shutdown.clone()).unwrap().unwrap();
 		let (started, mut attempts) = tokio::sync::mpsc::unbounded_channel();
 		let task = tokio::spawn({
 			let gate = gate.clone();

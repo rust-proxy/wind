@@ -1,6 +1,5 @@
-//! One tracked supervisor owns all replacement dials and publishes only
-//! authenticated connections. In-flight streams stay on their original
-//! connection.
+//! Construction dials once in the caller. Only a successful start transfers
+//! retries to a tracked task. Existing streams keep their original connection.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -13,6 +12,10 @@ use wind_quic::QuicConnection;
 
 use super::{Demand, SessionTransition, reconnect, redial, run_session};
 use crate::proto::UdpStream;
+
+// Keep both public ReconnectConfig types distinct for downstream trait impls.
+pub(crate) const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+pub(crate) const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 pub(crate) fn validate_heartbeat(interval: Duration) -> eyre::Result<()> {
 	eyre::ensure!(!interval.is_zero(), "TUIC heartbeat interval must be positive");
@@ -34,8 +37,13 @@ pub(crate) fn validate_backoff(initial: Duration, max: Duration) -> eyre::Result
 }
 
 pub(crate) trait Dialer<C>: Send + Sync + 'static {
-	/// Return the last resolved address on failure for the next retry.
-	fn dial(&self, peer: SocketAddr) -> impl SendFuture<Result<C, (SocketAddr, eyre::Report)>>;
+	/// Only replacements may resolve a new peer or rebind the endpoint.
+	fn prepare_reconnect(&self, peer: SocketAddr) -> impl SendFuture<SocketAddr> {
+		std::future::ready(peer)
+	}
+
+	/// Return only after the handshake and TUIC Authenticate send.
+	fn dial(&self, peer: SocketAddr) -> impl SendFuture<eyre::Result<C>>;
 
 	fn before_publish(&self, _ctx: &Arc<AppContext>, _conn: &C, _shutdown: &CancellationToken) {}
 }
@@ -53,6 +61,38 @@ pub(crate) struct Supervisor<C: QuicConnection> {
 }
 
 impl<C: QuicConnection> Supervisor<C> {
+	/// No retry or background supervisor until the caller explicitly starts
+	/// one. In particular, a failed lazy construction belongs to its caller.
+	pub(crate) async fn connect(
+		ctx: &Arc<AppContext>,
+		token: &CancellationToken,
+		peer: SocketAddr,
+		dialer: &impl Dialer<C>,
+	) -> eyre::Result<Arc<ArcSwap<C>>> {
+		let initial = tokio::select! {
+			biased;
+			_ = token.cancelled() => eyre::bail!("TUIC supervisor stopped"),
+			result = dialer.dial(peer) => result?,
+		};
+		let ready = Self::prepare_publication(ctx, token, dialer, initial)?;
+		Ok(Arc::new(ArcSwap::from(ready)))
+	}
+
+	fn prepare_publication(
+		ctx: &Arc<AppContext>,
+		shutdown: &CancellationToken,
+		dialer: &impl Dialer<C>,
+		conn: C,
+	) -> eyre::Result<Arc<C>> {
+		// Shutdown can race a successful last poll of the handshake.
+		if shutdown.is_cancelled() {
+			conn.close(0, b"client shutdown");
+			eyre::bail!("TUIC supervisor stopped");
+		}
+		dialer.before_publish(ctx, &conn, shutdown);
+		Ok(Arc::new(conn))
+	}
+
 	pub(crate) fn start(
 		self,
 		ctx: &Arc<AppContext>,
@@ -66,11 +106,8 @@ impl<C: QuicConnection> Supervisor<C> {
 			validate_heartbeat(interval)?;
 		}
 		let shutdown = token.child_token();
-		let gate = on_demand
-			.or(self.eager_wait)
-			.filter(|_| self.reconnect)
-			.map(|timeout| demand.enable(timeout, shutdown.clone()))
-			.transpose()?;
+		let wait = on_demand.or(self.eager_wait).filter(|_| self.reconnect);
+		let gate = demand.start(wait, shutdown.clone())?;
 		let context = ctx.clone();
 		let supervisor = async move {
 			let _stop_waiters = shutdown.clone().drop_guard();
@@ -94,16 +131,16 @@ impl<C: QuicConnection> Supervisor<C> {
 				}
 
 				let Some(next) = reconnect(requests, || {
-					redial(self.peer, &shutdown, self.initial_backoff, self.max_backoff, |peer| {
-						dialer.dial(peer)
-					})
+					redial(self.peer, &shutdown, self.initial_backoff, self.max_backoff, &dialer)
 				})
 				.await
 				else {
 					return;
 				};
-				dialer.before_publish(&context, &next, &shutdown);
-				self.connection.store(Arc::new(next));
+				let Ok(ready) = Self::prepare_publication(&context, &shutdown, &dialer, next) else {
+					return;
+				};
+				self.connection.store(ready);
 				if let Some(gate) = &gate {
 					gate.published();
 				}
@@ -131,7 +168,7 @@ mod tests {
 	struct TestDialer(mpsc::UnboundedSender<oneshot::Sender<DummyConn>>);
 
 	impl Dialer<DummyConn> for TestDialer {
-		async fn dial(&self, _: SocketAddr) -> Result<DummyConn, (SocketAddr, eyre::Report)> {
+		async fn dial(&self, _: SocketAddr) -> eyre::Result<DummyConn> {
 			let (send, recv) = oneshot::channel();
 			self.0.send(send).unwrap();
 			Ok(recv.await.unwrap())
@@ -173,7 +210,7 @@ mod tests {
 		start(Some(SECOND)).unwrap();
 		assert_eq!(
 			start(Some(SECOND)).unwrap_err().to_string(),
-			"on-demand supervisor already started"
+			"TUIC supervisor already started"
 		);
 		assert_eq!(app.task_count(), 1);
 		app.cancel();
@@ -242,15 +279,18 @@ mod tests {
 		let demand = Demand::default();
 		let (send, mut attempts) = mpsc::unbounded_channel();
 		let ctx = app.context();
-		let supervisor = Supervisor {
-			reconnect: false,
-			..supervisor()
+		let start = |on_demand| {
+			Supervisor {
+				reconnect: false,
+				..supervisor()
+			}
+			.start(&ctx, &ctx.child_token(), &demand, on_demand, TestDialer(send.clone()))
 		};
-		supervisor
-			.start(&ctx, &ctx.child_token(), &demand, Some(5 * SECOND), TestDialer(send))
-			.unwrap();
+		start(Some(5 * SECOND)).unwrap();
+		assert!(start(None).is_err());
+		drop(send);
 		timeout(SECOND, app.wait()).await.unwrap();
-		assert!(demand.gate.get().is_none());
+		assert!(matches!(demand.gate.get(), Some(None)));
 		assert!(attempts.recv().await.is_none());
 	}
 }

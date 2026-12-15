@@ -28,7 +28,7 @@ use crate::{
 		association::{self, AssociationOptions},
 		session::{
 			Demand,
-			supervisor::{Dialer, Supervisor, validate_backoff, validate_gc},
+			supervisor::{DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, Dialer, Supervisor, validate_backoff, validate_gc},
 		},
 	},
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream},
@@ -182,13 +182,13 @@ pub struct ReconnectConfig {
 	/// `true`, it retries with exponential backoff until it succeeds or the
 	/// client shuts down.
 	pub enabled: bool = true,
-	/// Delay before the first reconnect attempt; doubled after each failure.
+	/// Delay after the first failed reconnect. The first attempt is immediate.
 	/// Must be positive: a zero delay never grows and would turn the reconnect
 	/// supervisor into a busy loop.
-	pub initial_backoff: Duration = Duration::from_millis(500),
+	pub initial_backoff: Duration = DEFAULT_INITIAL_BACKOFF,
 	/// Upper bound on the backoff delay. Must be positive, otherwise every
 	/// delay is clamped to zero.
-	pub max_backoff: Duration = Duration::from_secs(30),
+	pub max_backoff: Duration = DEFAULT_MAX_BACKOFF,
 }
 
 pub struct TuicOutbound {
@@ -333,22 +333,25 @@ impl TuicOutbound {
 		)?;
 		endpoint.set_default_client_config(client_config);
 
-		// Establish and authenticate the initial connection. The reconnect
-		// supervisor reuses the same configured endpoint via
-		// `connect_and_auth`.
-		let resumption = Resumption::new(opts.zero_rtt_handshake, early_auth && opts.zero_rtt_handshake);
-		let connection = connect_and_auth(&endpoint, peer_addr, &server_name, &opts.auth, &resumption).await?;
+		let token = ctx.child_token();
+		let dialer = QuinnDialer::new(
+			endpoint,
+			server_name,
+			Resumption::new(opts.zero_rtt_handshake, early_auth && opts.zero_rtt_handshake),
+			&opts,
+		);
+		let connection = Supervisor::connect(&ctx, &token, peer_addr, &dialer).await?;
 
 		Ok(Self {
-			token: ctx.child_token(),
+			token,
 			ctx,
-			endpoint,
+			endpoint: dialer.endpoint,
 			peer_addr,
-			sni: server_name,
+			sni: dialer.sni,
 			opts,
-			connection: Arc::new(ArcSwap::from_pointee(connection)),
+			connection,
 			demand: Arc::default(),
-			resumption,
+			resumption: dialer.resumption,
 			udp_assoc_counter: AtomicU16::new(0),
 			udp_session: Cache::new(u64::from(u16::MAX) + 1),
 		})
@@ -365,15 +368,9 @@ impl TuicOutbound {
 	}
 
 	fn start_supervisor(&self, on_demand: Option<Duration>) -> eyre::Result<()> {
-		let dialer = QuinnDialer {
-			endpoint: self.endpoint.clone(),
-			sni: self.sni.clone(),
-			auth: self.opts.auth.clone(),
-			resumption: self.resumption.clone(),
-			peer_resolver: self.opts.peer_resolver.clone(),
-			socket_factory: self.opts.socket_factory.clone(),
-			socket_wrapper: self.opts.socket_wrapper.clone(),
-		};
+		// Snapshot the public fields at start, retaining the original endpoint
+		// and the same provisional 0-RTT offer used by stream openers.
+		let dialer = QuinnDialer::new(self.endpoint.clone(), self.sni.clone(), self.resumption.clone(), &self.opts);
 		Supervisor {
 			connection: self.connection.clone(),
 			udp_session: self.udp_session.clone(),
@@ -633,8 +630,22 @@ struct QuinnDialer {
 	socket_wrapper: Option<SocketWrapper>,
 }
 
+impl QuinnDialer {
+	fn new(endpoint: quinn::Endpoint, sni: String, resumption: Resumption, opts: &TuicOutboundOpts) -> Self {
+		Self {
+			endpoint,
+			sni,
+			auth: opts.auth.clone(),
+			resumption,
+			peer_resolver: opts.peer_resolver.clone(),
+			socket_factory: opts.socket_factory.clone(),
+			socket_wrapper: opts.socket_wrapper.clone(),
+		}
+	}
+}
+
 impl Dialer<QuinnConnection> for QuinnDialer {
-	async fn dial(&self, mut peer: SocketAddr) -> Result<QuinnConnection, (SocketAddr, Error)> {
+	async fn prepare_reconnect(&self, mut peer: SocketAddr) -> SocketAddr {
 		if let Some(resolver) = &self.peer_resolver {
 			match resolver().await {
 				Ok(addr) => peer = addr,
@@ -661,9 +672,11 @@ impl Dialer<QuinnConnection> for QuinnDialer {
 			}
 		}
 
-		connect_and_auth(&self.endpoint, peer, &self.sni, &self.auth, &self.resumption)
-			.await
-			.map_err(|error| (peer, error))
+		peer
+	}
+
+	async fn dial(&self, peer: SocketAddr) -> eyre::Result<QuinnConnection> {
+		connect_and_auth(&self.endpoint, peer, &self.sni, &self.auth, &self.resumption).await
 	}
 }
 
