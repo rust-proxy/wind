@@ -95,6 +95,7 @@ fn quic_settings(t: QuicheTransport<'_>) -> QuicSettings {
 	s.initial_max_streams_bidi = t.common.max_concurrent_bidi_streams;
 	s.initial_max_streams_uni = t.common.max_concurrent_uni_streams;
 	s.cc_algorithm = cc_name(t.common.congestion).to_string();
+	s.send_window = Some(t.send_window);
 	s.initial_max_data = t.init_conn_receive_window;
 	s.initial_max_stream_data_bidi_local = t.init_stream_receive_window;
 	s.initial_max_stream_data_bidi_remote = t.init_stream_receive_window;
@@ -449,10 +450,12 @@ mod tests {
 	fn quiche_client_takes_alpn_and_verification_from_tls_but_early_data_from_transport() {
 		let t = TransportConfig {
 			alpn: vec![b"server".to_vec()],
+			send_window: (1 << 32) + 7,
 			enable_0rtt: true,
 			..Default::default()
 		};
 		let server = quic_settings(t.quiche(None));
+		assert_eq!(server.send_window, Some(t.send_window));
 		assert_eq!(server.alpn, t.alpn);
 		assert!(server.enable_early_data);
 		assert_eq!(server.verify_peer, QuicSettings::default().verify_peer);
@@ -461,6 +464,7 @@ mod tests {
 		for verify in [true, false] {
 			tls.verify_certificate = verify;
 			let client = quic_settings(t.quiche(Some(&tls)));
+			assert_eq!(client.send_window, Some(t.send_window));
 			assert_eq!(client.alpn, tls.alpn);
 			assert_eq!(client.verify_peer, verify);
 			assert!(client.enable_early_data);

@@ -6008,9 +6008,9 @@ dependencies = [
 
 [[package]]
 name = "wind-datagram-socket"
-version = "0.8.1-1"
+version = "0.8.1-2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "662f372ed1e9c3540cee8e2de0d57f763006dd67fc11cdde6f29fa5fde3e2768"
+checksum = "42278398ab1ebfc82e858e5f2f7fd6336865771f95677bd2041c7c53d9bd839c"
 dependencies = [
  "bytes",
  "futures-util",
@@ -6139,9 +6139,9 @@ dependencies = [
 
 [[package]]
 name = "wind-quiche"
-version = "0.30.1-1"
+version = "0.30.1-2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6376a1e3f1a1f313ac889ccd6d84e8affd1c4b58109beb6797278c86c5a94fce"
+checksum = "88e127a82b1b3206298ca0a93f62e68ca9e8f8a6ccc3d7b41cd00a40916bc7b3"
 dependencies = [
  "boring",
  "boring-sys",
@@ -6330,9 +6330,9 @@ dependencies = [
 
 [[package]]
 name = "wind-tokio-quiche"
-version = "0.23.0-1"
+version = "0.23.0-2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "771a639ce11bb70f599b289e34acd863612af0ea946d66a4598831e86d831be5"
+checksum = "9b09f7b231deaab4f81d75cfa80fa4a0e0e9fcdf213ac27a1b28e76c7a91214b"
 dependencies = [
  "anyhow",
  "boring",

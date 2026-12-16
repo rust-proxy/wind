@@ -6,11 +6,25 @@ Normal Wind builds use crates.io. Only maintainers rebuilding a fork need Git, [
 
 | Group | Changes | Release version |
 | --- | --- | --- |
-| `quiche` | TLS hooks, BBR tuning, musl and 32-bit portability, and the libc version range | Each crate's upstream version followed by `-N` |
+| `quiche` | TLS hooks, BBR tuning, connection send window, musl and 32-bit portability, and the libc version range | Each crate's upstream version followed by `-N` |
 | `vest` | 32-bit support in `vest_lib`. The generator uses the upstream `vest` release. | Upstream version followed by `-N` |
 | `rustls` | TLS 1.3 early exporter for QUIC | `0.23.48-1` |
 | `verifier` | System certificate verification against `wind-rustls` | `0.7.0-1` |
 | `quinn` | BBRv3, early exporter, idle padding and resumed handshake recovery | `0.1.0-<short SHA>.N` |
+
+## Quiche send window
+
+[`0003-connection-send-window.patch`](quiche/0003-connection-send-window.patch)
+adds `Config::set_send_window(u64)` and the optional tokio-quiche setting
+`QuicSettings::send_window`. The first registry versions with this API are
+[`wind-quiche 0.30.1-2`](https://crates.io/crates/wind-quiche/0.30.1-2) and
+[`wind-tokio-quiche 0.23.0-2`](https://crates.io/crates/wind-tokio-quiche/0.23.0-2).
+
+The limit counts bytes retained across all reliable streams on one connection.
+Leaving it unset adds no limit. Writes consume credit once, including data
+still in flight. ACKs restore credit when the sender can discard complete
+buffers in order. Stopping or resetting a stream releases its remaining
+credit. Empty FINs, control frames and DATAGRAMs need no stream credit.
 
 ## Quinn early authentication
 

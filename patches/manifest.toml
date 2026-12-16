@@ -3,8 +3,8 @@
 repository = "https://github.com/cloudflare/quiche"
 rev = "499e8a28828880b43b9c1b4d4a8f9a85c5a98e39"
 crates = ["datagram-socket", "quiche", "tokio-quiche"]
-patches = ["0001-wind-integration.patch", "0002-libc-compatibility.patch"]
-patch = 1
+patches = ["0001-wind-integration.patch", "0002-libc-compatibility.patch", "0003-connection-send-window.patch"]
+patch = 2
 
 [vest]
 repository = "https://github.com/secure-foundations/vest"

@@ -1,0 +1,291 @@
+diff --git a/quiche/src/lib.rs b/quiche/src/lib.rs
+index a011d27..fb0773a 100644
+--- a/quiche/src/lib.rs
++++ b/quiche/src/lib.rs
+@@ -603,6 +603,7 @@ pub struct Config {
+     max_pacing_rate: Option<u64>,
+
+     tx_cap_factor: f64,
++    send_window: u64,
+
+     dgram_recv_max_queue_len: usize,
+     dgram_send_max_queue_len: usize,
+@@ -684,6 +685,7 @@ impl Config {
+             max_pacing_rate: None,
+
+             tx_cap_factor: TX_CAP_FACTOR,
++            send_window: u64::MAX,
+
+             dgram_recv_max_queue_len: DEFAULT_MAX_DGRAM_QUEUE_LEN,
+             dgram_send_max_queue_len: DEFAULT_MAX_DGRAM_QUEUE_LEN,
+@@ -930,6 +932,13 @@ impl Config {
+         self.tx_cap_factor = v;
+     }
+
++    /// Limits the bytes retained across all stream send buffers, including
++    /// in-flight data. The default is unlimited. A zero window still allows
++    /// empty FINs, control frames and DATAGRAMs.
++    pub fn set_send_window(&mut self, bytes: u64) {
++        self.send_window = bytes;
++    }
++
+     /// Sets the connection's initial RTT.
+     ///
+     /// The default value is `333`.
+@@ -1481,6 +1490,12 @@ where
+     /// The send capacity factor.
+     tx_cap_factor: f64,
+
++    /// Local limit on retained stream bytes, independent of peer credit.
++    send_window: u64,
++
++    /// Payload still owned by stream send buffers, including in-flight data.
++    tx_retained: u64,
++
+     /// Total number of bytes sent to the peer.
+     tx_data: u64,
+
+@@ -2185,6 +2200,8 @@ impl<F: BufFactory> Connection<F> {
+
+             tx_cap: 0,
+             tx_cap_factor: config.tx_cap_factor,
++            send_window: config.send_window,
++            tx_retained: 0,
+
+             tx_data: 0,
+             max_tx_data: 0,
+@@ -3730,7 +3747,12 @@ impl<F: BufFactory> Connection<F> {
+                             None => continue,
+                         };
+
++                        // Only reclaim complete buffers. Out-of-order ACKs can
++                        // leave the acknowledged tail queued behind a gap.
++                        let retained = stream.send.retained_bytes();
+                         let dropped = stream.send.ack_and_drop(offset, length);
++                        self.tx_retained -=
++                            retained - stream.send.retained_bytes();
+
+                         if fin {
+                             stream.send.ack_fin();
+@@ -6262,6 +6284,9 @@ impl<F: BufFactory> Connection<F> {
+
+         self.tx_cap -= sent;
+
++        // Charge both copying and zero-copy writes once. Emission and
++        // retransmission change tx_buffered, but keep these bytes alive.
++        self.tx_retained += sent as u64;
+         self.tx_data += sent as u64;
+
+         self.streams.add_tx_buffered(sent);
+@@ -6423,7 +6448,9 @@ impl<F: BufFactory> Connection<F> {
+                 // buffer).
+                 let buffered_len = stream.send.buffered_bytes() as usize;
+
++                let retained = stream.send.retained_bytes();
+                 let (final_size, unsent) = stream.send.shutdown()?;
++                self.tx_retained -= retained;
+
+                 // Claw back some flow control allowance from data that was
+                 // buffered but not actually sent before the stream was reset.
+@@ -8692,7 +8719,9 @@ impl<F: BufFactory> Connection<F> {
+                 let buffered_len = stream.send.buffered_bytes() as usize;
+
+                 // Try stopping the stream.
++                let retained = stream.send.retained_bytes();
+                 if let Ok((final_size, unsent)) = stream.send.stop(error_code) {
++                    self.tx_retained -= retained;
+                     // Claw back some flow control allowance from data that was
+                     // buffered but not actually sent before the stream was
+                     // reset.
+@@ -9179,7 +9208,10 @@ impl<F: BufFactory> Connection<F> {
+
+         let cap =
+             cmp::min(cwin_available, self.max_tx_data - self.tx_data) as usize;
+-        self.tx_cap = (cap as f64 * self.tx_cap_factor).ceil() as usize;
++        let scaled = (cap as f64 * self.tx_cap_factor).ceil() as usize;
++        // Apply the hard limit after scaling, before narrowing to usize.
++        let available = self.send_window - self.tx_retained;
++        self.tx_cap = cmp::min(scaled as u64, available) as usize;
+     }
+
+     fn delivery_rate_check_if_app_limited(&self) -> bool {
+diff --git a/quiche/src/stream/send_buf.rs b/quiche/src/stream/send_buf.rs
+index 162728e..0efe915 100644
+--- a/quiche/src/stream/send_buf.rs
++++ b/quiche/src/stream/send_buf.rs
+@@ -619,6 +619,12 @@ impl<F: BufFactory> SendBuf<F> {
+         self.emit_off = off;
+     }
+
++    /// Bytes still stored for transmission or retransmission. The first
++    /// range's original offset remains fixed as its read cursor advances.
++    pub(crate) fn retained_bytes(&self) -> u64 {
++        self.data.front().map_or(0, |buf| self.off - buf.off)
++    }
++
+     /// Returns the largest offset of data buffered.
+     pub fn off_back(&self) -> u64 {
+         self.off
+diff --git a/quiche/src/tests.rs b/quiche/src/tests.rs
+index 20e8f0b..98f3d1c 100644
+--- a/quiche/src/tests.rs
++++ b/quiche/src/tests.rs
+@@ -7178,6 +7178,129 @@ fn app_limited_false(
+         .app_limited());
+ }
+
++fn send_window_pipe(limit: u64) -> test_utils::Pipe {
++    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
++    config.set_send_capacity_factor(2.0);
++    config.set_send_window(limit);
++    config.enable_dgram(true, 2, 2);
++    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
++    pipe.handshake().unwrap();
++    pipe.advance().unwrap();
++    pipe
++}
++
++#[test]
++fn send_window_shared_until_ack() {
++    let mut pipe = send_window_pipe(7);
++    assert_eq!(pipe.client.stream_send(0, b"hello", false), Ok(5));
++    assert_eq!(pipe.client.stream_send(4, b"world", false), Ok(2));
++    assert_eq!(pipe.client.stream_capacity(0), Ok(0));
++    assert_eq!(pipe.client.stream_send(4, b"rld", false), Err(Error::Done));
++    assert_eq!(pipe.client.stream_writable_next(), None);
++
++    // FIN and unreliable DATAGRAMs never consume stream credit.
++    assert_eq!(pipe.client.stream_send(0, b"", true), Ok(0));
++    assert_eq!(pipe.client.dgram_send(b"ping"), Ok(()));
++    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
++    pipe.client.update_tx_cap();
++    assert_eq!(pipe.client.stream_capacity(4), Ok(0));
++
++    test_utils::process_flight(&mut pipe.server, flight).unwrap();
++    assert_eq!(pipe.server.dgram_recv_buf().unwrap(), b"ping");
++    pipe.advance().unwrap();
++    assert_eq!(pipe.client.stream_capacity(4), Ok(7));
++    assert_eq!(pipe.client.stream_writable_next(), Some(4));
++    assert_eq!(pipe.client.stream_send(4, b"rld", true), Ok(3));
++}
++
++#[test]
++fn send_window_out_of_order_ack() {
++    let mut pipe = send_window_pipe(10);
++    assert_eq!(pipe.client.stream_send(0, b"first", false), Ok(5));
++    let first = test_utils::emit_flight(&mut pipe.client).unwrap();
++    assert_eq!(pipe.client.stream_send(0, b"later", false), Ok(5));
++    // Only the second packet reaches the peer. Its ACK cannot free the
++    // tail of this stream until the gap at offset zero is closed.
++    pipe.advance().unwrap();
++    assert_eq!(pipe.client.stream_capacity(0), Ok(0));
++    test_utils::process_flight(&mut pipe.server, first).unwrap();
++    pipe.advance().unwrap();
++    assert_eq!(pipe.client.stream_capacity(0), Ok(5));
++    assert_eq!(pipe.client.stream_send(4, &[1; 11], false), Ok(10));
++}
++
++#[rstest]
++fn send_window_reset_releases_unsent_and_inflight(
++    #[values(false, true)] peer_stop: bool,
++) {
++    let mut pipe = send_window_pipe(9);
++    assert_eq!(pipe.client.stream_send(0, b"first", false), Ok(5));
++    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
++    assert_eq!(pipe.client.stream_send(0, b"next", false), Ok(4));
++    assert_eq!(pipe.client.stream_send(4, b"x", false), Err(Error::Done));
++
++    if peer_stop {
++        let mut buf = [0; 1500];
++        let frames = [frame::Frame::StopSending {
++            stream_id: 0,
++            error_code: 42,
++        }];
++        let len = test_utils::encode_pkt(
++            &mut pipe.server,
++            Type::Short,
++            &frames,
++            &mut buf,
++        )
++        .unwrap();
++        pipe.client_recv(&mut buf[..len]).unwrap();
++        assert_eq!(
++            pipe.client.stream_capacity(0),
++            Err(Error::StreamStopped(42))
++        );
++    } else {
++        pipe.client.stream_shutdown(0, Shutdown::Write, 42).unwrap();
++    }
++    assert_eq!(pipe.client.stream_capacity(4), Ok(9));
++    assert_eq!(pipe.client.stream_send(4, b"abc", false), Ok(3));
++
++    // A late ACK on the reset stream must not release another stream's data.
++    test_utils::process_flight(&mut pipe.server, flight).unwrap();
++    let ack = test_utils::emit_flight(&mut pipe.server).unwrap();
++    test_utils::process_flight(&mut pipe.client, ack).unwrap();
++    assert_eq!(pipe.client.stream_capacity(4), Ok(6));
++}
++
++#[test]
++fn send_window_loss_does_not_double_charge() {
++    let mut pipe = send_window_pipe(8);
++    assert_eq!(pipe.client.stream_send(0, b"original", false), Ok(8));
++    let delayed = test_utils::emit_flight(&mut pipe.client).unwrap();
++    test_utils::trigger_ack_based_loss(&mut pipe.client, &mut pipe.server);
++    let retry = test_utils::emit_flight(&mut pipe.client).unwrap();
++    assert_eq!(pipe.client.stream_capacity(0), Ok(0));
++    assert_eq!(pipe.client.tx_retained, 8);
++
++    test_utils::process_flight(&mut pipe.server, retry).unwrap();
++    pipe.advance().unwrap();
++    assert_eq!(pipe.client.tx_retained, 0);
++    assert_eq!(pipe.client.stream_send(4, b"new", false), Ok(3));
++
++    // Deliver and acknowledge the original packet after its retransmission.
++    test_utils::process_flight(&mut pipe.server, delayed).unwrap();
++    let ack = test_utils::emit_flight(&mut pipe.server).unwrap();
++    test_utils::process_flight(&mut pipe.client, ack).unwrap();
++    assert_eq!(pipe.client.stream_capacity(4), Ok(5));
++}
++
++#[test]
++fn send_window_zero_allows_empty_fin() {
++    let mut pipe = send_window_pipe(0);
++    assert_eq!(pipe.client.stream_send(0, b"x", true), Err(Error::Done));
++    assert_eq!(pipe.client.stream_send(0, b"", true), Ok(0));
++    pipe.advance().unwrap();
++    assert_eq!(pipe.server.stream_recv(0, &mut [0]), Ok((0, true)));
++}
++
+ #[rstest]
+ fn tx_cap_factor(#[values(true, false)] discard: bool) {
+     let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+diff --git a/tokio-quiche/src/settings/config.rs b/tokio-quiche/src/settings/config.rs
+index 2c14b63..8d21887 100644
+--- a/tokio-quiche/src/settings/config.rs
++++ b/tokio-quiche/src/settings/config.rs
+@@ -222,6 +222,9 @@ fn make_quiche_config(
+         config.verify_peer(quic_settings.verify_peer);
+     }
+
++    if let Some(window) = quic_settings.send_window {
++        config.set_send_window(window);
++    }
+     config.set_max_connection_window(quic_settings.max_connection_window);
+     config.set_max_stream_window(quic_settings.max_stream_window);
+     config.set_enable_send_streams_blocked(
+diff --git a/tokio-quiche/src/settings/quic.rs b/tokio-quiche/src/settings/quic.rs
+index 0c1c8fe..82041fe 100644
+--- a/tokio-quiche/src/settings/quic.rs
++++ b/tokio-quiche/src/settings/quic.rs
+@@ -334,6 +334,10 @@ pub struct QuicSettings {
+     /// [`verify_peer()`]: https://docs.rs/quiche/latest/quiche/struct.Config.html#method.verify_peer
+     pub verify_peer: bool,
+
++    /// Local byte limit for retained stream data across the connection.
++    /// Includes in-flight bytes. Defaults to unlimited.
++    pub send_window: Option<u64>,
++
+     /// The maximum size of the receiver connection flow control window.
+     ///
+     /// Defaults to 24MB.

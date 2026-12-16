@@ -1156,10 +1156,14 @@ mod tests {
 	}
 
 	fn connected_pipe() -> quiche::test_utils::Pipe<tokio_quiche::buf_factory::BufFactory> {
-		pipe_with_limits(64, 64)
+		pipe_with_limits(64, 64, u64::MAX)
 	}
 
-	fn pipe_with_limits(connection: u64, stream: u64) -> quiche::test_utils::Pipe<tokio_quiche::buf_factory::BufFactory> {
+	fn pipe_with_limits(
+		connection: u64,
+		stream: u64,
+		send: u64,
+	) -> quiche::test_utils::Pipe<tokio_quiche::buf_factory::BufFactory> {
 		let dir = tempfile::tempdir().unwrap();
 		let cert = rcgen::generate_simple_self_signed(vec!["quic.tech".into()]).unwrap();
 		let cert_path = dir.path().join("cert.pem");
@@ -1172,6 +1176,7 @@ mod tests {
 		config.verify_peer(false);
 		config.set_application_protos(&[b"test"]).unwrap();
 		config.set_initial_max_data(connection);
+		config.set_send_window(send);
 		config.set_initial_max_stream_data_uni(stream);
 		config.set_initial_max_stream_data_bidi_local(stream);
 		config.set_initial_max_stream_data_bidi_remote(stream);
@@ -1334,9 +1339,28 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn send_window_shared_by_copying_and_zero_copy_writes() {
+		let mut pipe = pipe_with_limits(128, 128, 7);
+		assert_eq!(pipe.client.stream_send(2, b"abc", false), Ok(3));
+		let (n, rest) = pipe.client.stream_send_zc(6, Bytes::from_static(b"123456"), true).unwrap();
+		assert_eq!(n, 4);
+		assert_eq!(rest.as_deref(), Some(&b"56"[..]));
+		assert_eq!(pipe.client.stream_capacity(2), Ok(0));
+		assert_eq!(pipe.server.stream_send(3, b"reverse!", false), Ok(7));
+		pipe.advance().unwrap();
+		assert_eq!(pipe.client.stream_capacity(2), Ok(7));
+		assert_eq!(pipe.server.stream_capacity(3), Ok(7));
+		assert_eq!(pipe.client.stream_send_zc(6, rest.unwrap(), true).unwrap(), (2, None));
+		pipe.advance().unwrap();
+		let mut buf = [0; 6];
+		assert_eq!(pipe.server.stream_recv(6, &mut buf), Ok((6, true)));
+		assert_eq!(&buf, b"123456");
+	}
+
+	#[tokio::test]
 	async fn blocked_writes_resume_on_stream_and_connection_credit_without_new_app_data() {
-		for (connection, stream) in [(128, 64), (64, 128)] {
-			let mut pipe = pipe_with_limits(connection, stream);
+		for (connection, stream, send) in [(128, 64, 128), (64, 128, 128), (128, 128, 64)] {
+			let mut pipe = pipe_with_limits(connection, stream, send);
 			let (mut driver, handle) = client_driver(&mut pipe.client);
 			let mut writer = open_stream(&mut driver, &mut pipe.client, handle.open_uni());
 			writer.write_all(&[7; 96]).await.unwrap();

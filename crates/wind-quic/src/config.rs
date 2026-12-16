@@ -138,7 +138,8 @@ pub struct TransportConfig {
 	pub max_concurrent_bidi_streams: u64 = 100,
 	/// Maximum number of concurrent peer-initiated unidirectional streams.
 	pub max_concurrent_uni_streams: u64 = 100,
-	/// Connection-level send window, in bytes (quinn only).
+	/// Maximum bytes retained for reliable streams across this connection.
+	/// Includes queued and in-flight data, excludes QUIC DATAGRAMs.
 	pub send_window: u64 = 8 * 1024 * 1024,
 	/// Connection / per-stream receive window, in bytes. Legacy single knob;
 	/// the per-direction overrides below take precedence when set. The quinn
@@ -227,6 +228,7 @@ pub(crate) struct QuinnTransport {
 #[cfg(feature = "quiche")]
 pub(crate) struct QuicheTransport<'a> {
 	pub common: CommonTransport,
+	pub send_window: u64,
 	pub init_stream_receive_window: u64,
 	pub init_conn_receive_window: u64,
 	pub max_stream_receive_window: Option<u64>,
@@ -268,6 +270,7 @@ impl TransportConfig {
 	pub(crate) fn quiche<'a>(&'a self, client: Option<&'a ClientTlsConfig>) -> QuicheTransport<'a> {
 		QuicheTransport {
 			common: self.common(),
+			send_window: self.send_window,
 			// Only the initial windows inherit the legacy value.
 			init_stream_receive_window: self.init_stream_receive_window.unwrap_or(self.receive_window),
 			init_conn_receive_window: self.init_conn_receive_window.unwrap_or(self.receive_window),
