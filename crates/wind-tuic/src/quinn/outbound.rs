@@ -208,7 +208,7 @@ impl TuicOutbound {
 	/// Like [`Self::new`], with an endpoint-local hybrid key exchange
 	/// preference.
 	pub async fn new_with_pq(ctx: Arc<AppContext>, opts: TuicOutboundOpts, prefer_post_quantum: bool) -> Result<Self, Error> {
-		Self::new_with_transport_and_pq(ctx, opts, QuinnTransportOptions::default(), prefer_post_quantum, false).await
+		Self::new_inner(ctx, opts, QuinnTransportOptions::default(), prefer_post_quantum, false, None).await
 	}
 
 	/// Create an outbound with explicit packetization settings, preserved
@@ -218,7 +218,7 @@ impl TuicOutbound {
 		opts: TuicOutboundOpts,
 		transport: QuinnTransportOptions,
 	) -> Result<Self, Error> {
-		Self::new_with_transport_and_pq(ctx, opts, transport, false, false).await
+		Self::new_with_transport_and_auth(ctx, opts, transport, false).await
 	}
 
 	/// Choose early Authenticate independently of 0-RTT CONNECT. Apply the
@@ -229,15 +229,29 @@ impl TuicOutbound {
 		transport: QuinnTransportOptions,
 		early_auth: bool,
 	) -> Result<Self, Error> {
-		Self::new_with_transport_and_pq(ctx, opts, transport, false, early_auth).await
+		Self::new_inner(ctx, opts, transport, false, early_auth, None).await
 	}
 
-	async fn new_with_transport_and_pq(
+	/// Like [`Self::new_with_transport_and_auth`], with a connection-wide
+	/// receive window in bytes for the initial dial and every reconnect.
+	/// The per-stream receive window is still set by [`TuicOutboundOpts`].
+	pub async fn new_with_connection_window(
+		ctx: Arc<AppContext>,
+		opts: TuicOutboundOpts,
+		transport: QuinnTransportOptions,
+		early_auth: bool,
+		connection_receive_window: quinn::VarInt,
+	) -> Result<Self, Error> {
+		Self::new_inner(ctx, opts, transport, false, early_auth, Some(connection_receive_window)).await
+	}
+
+	async fn new_inner(
 		ctx: Arc<AppContext>,
 		opts: TuicOutboundOpts,
 		transport: QuinnTransportOptions,
 		prefer_post_quantum: bool,
 		early_auth: bool,
+		connection_receive_window: Option<quinn::VarInt>,
 	) -> Result<Self, Error> {
 		let peer_addr = opts.peer_addr;
 		let server_name = opts.sni.clone();
@@ -261,6 +275,9 @@ impl TuicOutbound {
 			}
 			if let Some(v) = opts.send_window {
 				transport_config.send_window(v);
+			}
+			if let Some(v) = connection_receive_window {
+				transport_config.receive_window(v);
 			}
 			if let Some(v) = opts.stream_receive_window {
 				transport_config.stream_receive_window(

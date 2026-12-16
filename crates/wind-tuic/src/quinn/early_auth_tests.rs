@@ -137,6 +137,39 @@ async fn first_dial_cancels_without_resolving_or_starting_a_supervisor() {
 }
 
 #[tokio::test]
+async fn connection_receive_window_applies_to_first_dial_and_reconnect() {
+	timeout(Duration::from_secs(10), async {
+		ensure_crypto_provider();
+		let host = wind_core::AppHandle::new();
+		let tls = self_signed_tls();
+		let crypto = client_crypto(&tls);
+		let inbound = TuicInbound::new(host.context(), TuicInboundOpts { tls, ..Default::default() });
+		let endpoint = Endpoint::server(inbound.create_server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+		let mut opts = options(endpoint.local_addr().unwrap(), Uuid::new_v4(), crypto);
+		opts.zero_rtt_handshake = false;
+		opts.stream_receive_window = Some(65536);
+		let dial = TuicOutbound::new_with_connection_window(host.context(), opts, Default::default(), false, 32768u32.into());
+		let (outbound, peer) = tokio::join!(dial, async { endpoint.accept().await.unwrap().await.unwrap() });
+		let outbound = outbound.unwrap();
+		outbound.start_poll().await.unwrap();
+		async fn check(peer: quinn::Connection) {
+			// The peer's first write can use only the initial connection credit,
+			// even though the receive window on this stream is twice as large.
+			assert_eq!(peer.accept_uni().await.unwrap().read_to_end(50).await.unwrap().len(), 50);
+			let (mut send, _recv) = peer.open_bi().await.unwrap();
+			assert_eq!(send.write(&[0; 65536]).await.unwrap(), 32768);
+			peer.close(0u32.into(), b"rotate");
+		}
+		check(peer).await;
+		check(endpoint.accept().await.unwrap().await.unwrap()).await;
+		host.cancel();
+		host.wait().await;
+	})
+	.await
+	.expect("connection window check stalled");
+}
+
+#[tokio::test]
 async fn reconnect_dns_rebinds_and_keeps_the_last_peer_after_another_disconnect() {
 	timeout(Duration::from_secs(10), async {
 		ensure_crypto_provider();
