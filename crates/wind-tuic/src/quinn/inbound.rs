@@ -340,6 +340,11 @@ impl TuicInbound {
 				cfg.initial_window(iw);
 				Arc::new(cfg)
 			}
+			CongestionControl::Bbr3Lfn => {
+				let mut cfg = quinn_congestions::bbr3::Bbr3LfnConfig::default();
+				cfg.initial_window(iw);
+				Arc::new(cfg)
+			}
 			cc @ (CongestionControl::VivaceLoss | CongestionControl::VivaceLatency) => {
 				super::utils::congestion_controller_factory(cc)
 			}
@@ -623,6 +628,33 @@ mod tests {
 				.build(now, 1350)
 				.into_any()
 				.is::<quinn_congestions::bbr::Bbr>()
+		);
+	}
+
+	#[test]
+	fn bbr3_lfn_builds_on_both_endpoints_and_honors_server_window() {
+		use quinn_congestions::bbr3::Bbr3Lfn;
+
+		let cc = CongestionControl::Bbr3Lfn;
+		assert_eq!("bbr3-lfn".parse(), Ok(cc));
+		assert_eq!(cc.effective_name(), "bbr3-lfn");
+		let inbound = TuicInbound::new(
+			wind_core::AppHandle::new().context(),
+			TuicInboundOpts {
+				congestion_control: cc,
+				initial_window: 40_500,
+				..Default::default()
+			},
+		);
+		let server = inbound.congestion_controller_factory().build(std::time::Instant::now(), 1350);
+		assert_eq!(server.initial_window(), 40_500);
+		assert!(server.into_any().is::<Bbr3Lfn>());
+		let client = super::super::utils::congestion_controller_factory(cc).build(std::time::Instant::now(), 1350);
+		assert!(client.into_any().is::<Bbr3Lfn>());
+		#[cfg(feature = "quiche")]
+		assert_eq!(
+			crate::quiche::CongestionControl::from(cc).effective_name(),
+			crate::quiche::CongestionControl::effective_from_str("bbr3-lfn")
 		);
 	}
 

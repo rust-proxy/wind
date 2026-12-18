@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 authors = ["proxy-rs"]
 repository = "https://github.com/rust-proxy/wind"
 edition = "2024"
@@ -15,16 +15,16 @@ readme = "README.md"
 license = "MPL-2.0"
 
 [workspace.dependencies]
-wind-base = { path = "crates/wind-base", version = "=0.4.2" }
-wind-core = { path = "crates/wind-core", version = "=0.4.2" }
-wind-geodata = { path = "crates/wind-geodata", version = "=0.4.2", default-features = false }
-wind-hysteria2 = { path = "crates/wind-hysteria2", version = "=0.4.2", default-features = false }
-wind-naive = { path = "crates/wind-naive", version = "=0.4.2" }
-wind-quic = { path = "crates/wind-quic", version = "=0.4.2", default-features = false }
-wind-rule = { path = "crates/wind-rule", version = "=0.4.2" }
-wind-sniff = { path = "crates/wind-sniff", version = "=0.4.2" }
-wind-socks = { path = "crates/wind-socks", version = "=0.4.2" }
-wind-tuic = { path = "crates/wind-tuic", version = "=0.4.2" }
+wind-base = { path = "crates/wind-base", version = "=0.5.0" }
+wind-core = { path = "crates/wind-core", version = "=0.5.0" }
+wind-geodata = { path = "crates/wind-geodata", version = "=0.5.0", default-features = false }
+wind-hysteria2 = { path = "crates/wind-hysteria2", version = "=0.5.0", default-features = false }
+wind-naive = { path = "crates/wind-naive", version = "=0.5.0" }
+wind-quic = { path = "crates/wind-quic", version = "=0.5.0", default-features = false }
+wind-rule = { path = "crates/wind-rule", version = "=0.5.0" }
+wind-sniff = { path = "crates/wind-sniff", version = "=0.5.0" }
+wind-socks = { path = "crates/wind-socks", version = "=0.5.0" }
+wind-tuic = { path = "crates/wind-tuic", version = "=0.5.0" }
 
 aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
 # Keep QUIC, the ACME certificate resolver and the OS verifier on one TLS API.
@@ -33,7 +33,7 @@ rustls-platform-verifier = { package = "wind-rustls-platform-verifier", version 
 rustls = { package = "wind-rustls", version = "=0.23.48-1", default-features = false, features = ["aws-lc-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.2", default-features = false }
-quinn-congestions = { version = "=0.2.0", default-features = false }
+quinn-congestions = { version = "=0.2.1", default-features = false }
 tokio-quiche = { package = "wind-tokio-quiche", version = "=0.23.0-2" }
 vest = "=0.2.4"
 vest_lib = { package = "wind-vest_lib", version = "=0.2.4-1", default-features = false }
