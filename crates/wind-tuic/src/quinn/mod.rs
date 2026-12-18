@@ -2,6 +2,8 @@
 pub mod tls;
 pub mod utils;
 
+/// Congestion control traits and algorithms from Wind's Quinn backend.
+pub use ::quinn::congestion;
 pub use utils::CongestionControl;
 pub use wind_quic::quinn::provider_with_pq_preference;
 

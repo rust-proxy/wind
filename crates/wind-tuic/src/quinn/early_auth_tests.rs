@@ -151,6 +151,8 @@ async fn connection_receive_window_applies_to_first_dial_and_reconnect() {
 		let dial = TuicOutbound::new_with_connection_window(host.context(), opts, Default::default(), false, 32768u32.into());
 		let (outbound, peer) = tokio::join!(dial, async { endpoint.accept().await.unwrap().await.unwrap() });
 		let outbound = outbound.unwrap();
+		let controller = outbound.connection.load().inner().congestion_state();
+		assert!(controller.into_any().is::<quinn_congestions::bbr::Bbr>());
 		outbound.start_poll().await.unwrap();
 		async fn check(peer: quinn::Connection) {
 			// The peer's first write can use only the initial connection credit,
@@ -167,6 +169,63 @@ async fn connection_receive_window_applies_to_first_dial_and_reconnect() {
 	})
 	.await
 	.expect("connection window check stalled");
+}
+
+#[tokio::test]
+async fn custom_controller_overrides_preset_and_is_rebuilt_on_reconnect() {
+	use std::{
+		sync::atomic::{AtomicU32, Ordering},
+		time::Instant,
+	};
+
+	use crate::quinn::congestion::{Controller, ControllerFactory, Cubic, CubicConfig};
+
+	// Distinct initial windows make reusing a snapshot of the first controller observable.
+	struct Factory(AtomicU32);
+	impl ControllerFactory for Factory {
+		fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+			let mut config = CubicConfig::default();
+			config.initial_window(self.0.fetch_add(1200, Ordering::Relaxed).into());
+			Arc::new(config).build(now, mtu)
+		}
+	}
+
+	timeout(Duration::from_secs(10), async {
+		ensure_crypto_provider();
+		let host = wind_core::AppHandle::new();
+		let tls = self_signed_tls();
+		let crypto = client_crypto(&tls);
+		let inbound = TuicInbound::new(host.context(), TuicInboundOpts { tls, ..Default::default() });
+		let endpoint = Endpoint::server(inbound.create_server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+		let mut opts = options(endpoint.local_addr().unwrap(), Uuid::new_v4(), crypto);
+		opts.zero_rtt_handshake = false;
+		let dial = TuicOutbound::builder(host.context(), opts)
+			.congestion_controller_factory(Arc::new(Factory(AtomicU32::new(24000))))
+			.connection_receive_window(32768u32.into())
+			.build();
+		let (outbound, peer) = tokio::join!(dial, async { endpoint.accept().await.unwrap().await.unwrap() });
+		let outbound = outbound.unwrap();
+		let first = outbound.connection.load_full();
+		let state = first.inner().congestion_state();
+		assert_eq!(state.initial_window(), 24000);
+		assert!(state.into_any().is::<Cubic>());
+		outbound.start_poll().await.unwrap();
+		peer.close(0u32.into(), b"rotate");
+		let peer = endpoint.accept().await.unwrap().await.unwrap();
+		assert_eq!(peer.accept_uni().await.unwrap().read_to_end(50).await.unwrap().len(), 50);
+		while Arc::ptr_eq(&first, &outbound.connection.load_full()) {
+			tokio::task::yield_now().await;
+		}
+		let state = outbound.connection.load().inner().congestion_state();
+		assert_eq!(state.initial_window(), 25200);
+		assert!(state.into_any().is::<Cubic>());
+		let (mut send, _recv) = peer.open_bi().await.unwrap();
+		assert_eq!(send.write(&[0; 65536]).await.unwrap(), 32768);
+		host.cancel();
+		host.wait().await;
+	})
+	.await
+	.expect("custom controller reconnect stalled");
 }
 
 #[tokio::test]

@@ -92,7 +92,8 @@ pub struct TuicOutboundOpts {
 	/// keep its own certificate verifier, mTLS client certificate, ALPN list,
 	/// and SNI policy.
 	pub client_config: Option<Arc<rustls::ClientConfig>>,
-	/// QUIC congestion controller.
+	/// Built-in algorithm used unless the builder supplies a
+	/// [custom factory](TuicOutboundBuilder::congestion_controller_factory).
 	pub congestion_control: CongestionControl,
 	/// Maximum concurrent bidirectional streams; `None` keeps quinn's default.
 	pub max_concurrent_bi_streams: Option<u32>,
@@ -200,15 +201,44 @@ pub struct TuicOutbound {
 	pub udp_session: Cache<u16, Arc<TuicUdpStream<QuinnConnection>>>,
 }
 
+/// Per-outbound settings shared by the first dial and every reconnect.
+#[must_use = "call build().await to connect the outbound"]
+pub struct TuicOutboundBuilder {
+	ctx: Arc<AppContext>,
+	opts: TuicOutboundOpts,
+	transport: QuinnTransportOptions,
+	prefer_post_quantum: bool,
+	early_auth: bool,
+	connection_receive_window: Option<quinn::VarInt>,
+	controller: Option<Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>>,
+}
+
 impl TuicOutbound {
+	/// Configure a Quinn outbound before dialing. Without overrides this is
+	/// equivalent to [`Self::new`].
+	pub fn builder(ctx: Arc<AppContext>, opts: TuicOutboundOpts) -> TuicOutboundBuilder {
+		TuicOutboundBuilder {
+			ctx,
+			opts,
+			transport: QuinnTransportOptions::default(),
+			prefer_post_quantum: false,
+			early_auth: false,
+			connection_receive_window: None,
+			controller: None,
+		}
+	}
+
 	pub async fn new(ctx: Arc<AppContext>, opts: TuicOutboundOpts) -> Result<Self, Error> {
-		Self::new_with_transport(ctx, opts, QuinnTransportOptions::default()).await
+		Self::builder(ctx, opts).build().await
 	}
 
 	/// Like [`Self::new`], with an endpoint-local hybrid key exchange
 	/// preference.
 	pub async fn new_with_pq(ctx: Arc<AppContext>, opts: TuicOutboundOpts, prefer_post_quantum: bool) -> Result<Self, Error> {
-		Self::new_inner(ctx, opts, QuinnTransportOptions::default(), prefer_post_quantum, false, None).await
+		Self::builder(ctx, opts)
+			.prefer_post_quantum(prefer_post_quantum)
+			.build()
+			.await
 	}
 
 	/// Create an outbound with explicit packetization settings, preserved
@@ -218,7 +248,7 @@ impl TuicOutbound {
 		opts: TuicOutboundOpts,
 		transport: QuinnTransportOptions,
 	) -> Result<Self, Error> {
-		Self::new_with_transport_and_auth(ctx, opts, transport, false).await
+		Self::builder(ctx, opts).transport(transport).build().await
 	}
 
 	/// Choose early Authenticate independently of 0-RTT CONNECT. Apply the
@@ -229,7 +259,11 @@ impl TuicOutbound {
 		transport: QuinnTransportOptions,
 		early_auth: bool,
 	) -> Result<Self, Error> {
-		Self::new_inner(ctx, opts, transport, false, early_auth, None).await
+		Self::builder(ctx, opts)
+			.transport(transport)
+			.early_auth(early_auth)
+			.build()
+			.await
 	}
 
 	/// Like [`Self::new_with_transport_and_auth`], with a connection-wide
@@ -242,17 +276,84 @@ impl TuicOutbound {
 		early_auth: bool,
 		connection_receive_window: quinn::VarInt,
 	) -> Result<Self, Error> {
-		Self::new_inner(ctx, opts, transport, false, early_auth, Some(connection_receive_window)).await
+		Self::builder(ctx, opts)
+			.transport(transport)
+			.early_auth(early_auth)
+			.connection_receive_window(connection_receive_window)
+			.build()
+			.await
+	}
+}
+
+impl TuicOutboundBuilder {
+	/// Set packetization and handshake options.
+	pub fn transport(mut self, transport: QuinnTransportOptions) -> Self {
+		self.transport = transport;
+		self
 	}
 
-	async fn new_inner(
-		ctx: Arc<AppContext>,
-		opts: TuicOutboundOpts,
-		transport: QuinnTransportOptions,
-		prefer_post_quantum: bool,
-		early_auth: bool,
-		connection_receive_window: Option<quinn::VarInt>,
-	) -> Result<Self, Error> {
+	/// Prefer hybrid key exchange as in [`TuicOutbound::new_with_pq`].
+	pub fn prefer_post_quantum(mut self, enabled: bool) -> Self {
+		self.prefer_post_quantum = enabled;
+		self
+	}
+
+	/// Allow replayable early Authenticate and relay data when 0-RTT is
+	/// enabled. Only enable with a compatible server.
+	pub fn early_auth(mut self, enabled: bool) -> Self {
+		self.early_auth = enabled;
+		self
+	}
+
+	/// Set connection-wide receive credit in bytes, independently of the stream
+	/// window.
+	pub fn connection_receive_window(mut self, window: quinn::VarInt) -> Self {
+		self.connection_receive_window = Some(window);
+		self
+	}
+
+	/// Override [`TuicOutboundOpts::congestion_control`] for this outbound.
+	/// Quinn calls the factory to create fresh controller state on each
+	/// connection. An established connection keeps its controller.
+	///
+	/// Use [Wind's Quinn traits](crate::quinn::congestion) for custom factories.
+	/// External controllers must use the same `wind-quinn-proto` crate as Wind.
+	///
+	/// ```no_run
+	/// use std::sync::Arc;
+	/// use wind_tuic::quinn::{congestion::CubicConfig, outbound::TuicOutbound};
+	/// # use wind_tuic::quinn::outbound::TuicOutboundOpts;
+	/// # async fn connect(ctx: Arc<wind_core::AppContext>, opts: TuicOutboundOpts) -> wind_tuic::Result<()> {
+	///
+	/// let mut cubic = CubicConfig::default();
+	/// cubic.initial_window(40_500);
+	/// let outbound = TuicOutbound::builder(ctx, opts)
+	///     .congestion_controller_factory(Arc::new(cubic))
+	///     .build()
+	///     .await?;
+	/// # Ok(())
+	/// # }
+	/// ```
+	pub fn congestion_controller_factory(
+		mut self,
+		factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
+	) -> Self {
+		self.controller = Some(factory);
+		self
+	}
+
+	/// Establish the initial connection. Start the supervisor separately with
+	/// [`TuicOutbound::start_poll`] or [`TuicOutbound::start_on_demand`].
+	pub async fn build(self) -> Result<TuicOutbound, Error> {
+		let Self {
+			ctx,
+			opts,
+			transport,
+			prefer_post_quantum,
+			early_auth,
+			connection_receive_window,
+			controller,
+		} = self;
 		let peer_addr = opts.peer_addr;
 		let server_name = opts.sni.clone();
 
@@ -265,7 +366,9 @@ impl TuicOutbound {
 			let mut transport_config = quinn::TransportConfig::default();
 			transport.apply(&mut transport_config)?;
 			transport_config
-				.congestion_controller_factory(congestion_controller_factory(opts.congestion_control))
+				.congestion_controller_factory(
+					controller.unwrap_or_else(|| congestion_controller_factory(opts.congestion_control)),
+				)
 				.keep_alive_interval(None);
 			if let Some(v) = opts.max_concurrent_bi_streams {
 				transport_config.max_concurrent_bidi_streams(v.into());
@@ -351,7 +454,7 @@ impl TuicOutbound {
 		);
 		let connection = Supervisor::connect(&ctx, &token, peer_addr, &dialer).await?;
 
-		Ok(Self {
+		Ok(TuicOutbound {
 			token,
 			ctx,
 			endpoint: dialer.endpoint,
@@ -365,7 +468,9 @@ impl TuicOutbound {
 			udp_session: Cache::new(u64::from(u16::MAX) + 1),
 		})
 	}
+}
 
+impl TuicOutbound {
 	pub async fn start_poll(&self) -> eyre::Result<()> {
 		self.start_supervisor(None)
 	}
