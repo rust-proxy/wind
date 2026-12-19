@@ -8,3 +8,5 @@ config.toml
 .env
 .claude
 .reasonix
+.agents
+output
