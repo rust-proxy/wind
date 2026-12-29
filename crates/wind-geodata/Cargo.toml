@@ -42,7 +42,6 @@ regex = "1"
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "syntax", "std", "unicode"] }
 self_cell = "1"
 vest_lib.workspace = true
-zerocopy = { version = "0.8", features = ["derive"] }
 memmap2 = "0.9"
 sha2 = "0.11"
 

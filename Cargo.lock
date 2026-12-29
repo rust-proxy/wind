@@ -5947,7 +5947,6 @@ dependencies = [
  "vstd",
  "wind-rule",
  "wind-vest_lib",
- "zerocopy",
  "zstd",
 ]
 

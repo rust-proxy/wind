@@ -10,7 +10,7 @@ use crate::{
 	automata::SiteView,
 	cache::{self, Fingerprint},
 	snapshot::{GeoDataSnapshot, GeoIpIndex, GeoSiteIndex, IpIndex, SiteIndex},
-	wire::{self, DirectoryRow as Row, Text, invalid, section},
+	wire::{self, DirectoryRow as Row, Pack, Table, Text, column, invalid, section},
 };
 
 #[derive(Default)]
@@ -83,24 +83,25 @@ impl Writer {
 impl Directory {
 	fn encode(&self) -> Result<Vec<u8>, GeoDataError> {
 		let mut pool = Vec::new();
-		let mut rows = |entries: &[Entry]| -> Result<Vec<Row>, GeoDataError> {
+		let mut rows = |entries: &[Entry]| -> Result<Vec<_>, GeoDataError> {
 			entries
 				.iter()
 				.map(|e| {
 					Ok(Row {
 						kind: e.kind,
 						name: Text::push(&mut pool, &e.name)?,
-						offset: e.offset.into(),
-						length: e.length.into(),
-						checksum: e.checksum,
-					})
+						offset: e.offset,
+						length: e.length,
+						checksum: &e.checksum,
+					}
+					.pack())
 				})
 				.collect()
 		};
 		wire::Directory {
-			sites: section(&rows(&self.sites)?)?,
-			ips: section(&rows(&self.ips)?)?,
-			programs: section(&rows(&self.programs)?)?,
+			sites: column(&rows(&self.sites)?)?,
+			ips: column(&rows(&self.ips)?)?,
+			programs: column(&rows(&self.programs)?)?,
 			pool: section(&pool)?,
 		}
 		.encode()
@@ -108,9 +109,9 @@ impl Directory {
 }
 
 struct DirectoryView<'a> {
-	sites: &'a [Row],
-	ips: &'a [Row],
-	programs: &'a [Row],
+	sites: Table<'a, wire::DirectoryRowFmt>,
+	ips: Table<'a, wire::DirectoryRowFmt>,
+	programs: Table<'a, wire::DirectoryRowFmt>,
 	pool: &'a str,
 }
 
@@ -123,13 +124,13 @@ impl<'a> DirectoryView<'a> {
 			programs: dir.programs.rows()?,
 			pool: dir.pool.text()?,
 		};
-		for row in view.sites.iter().chain(view.ips).chain(view.programs) {
+		for row in view.sites.iter().chain(view.ips.iter()).chain(view.programs.iter()) {
 			row.name.checked(view.pool)?;
 		}
 		Ok(view)
 	}
 
-	fn find(&self, entries: &[Row], kind: u8, name: &str) -> Option<usize> {
+	fn find(&self, entries: Table<'a, wire::DirectoryRowFmt>, kind: u8, name: &str) -> Option<usize> {
 		entries
 			.binary_search_by(|e| {
 				e.kind
@@ -291,16 +292,15 @@ impl Blocks {
 			let mut next = 0;
 			for (entries, max_kind) in [(dir.sites, SET), (dir.ips, ASN), (dir.programs, RESOLVING_PROGRAM)] {
 				let program = max_kind == RESOLVING_PROGRAM;
-				let order = |e: &Row| if program { PROGRAM } else { e.kind };
-				if !entries
-					.windows(2)
-					.all(|w| (order(&w[0]), w[0].name.get(dir.pool)) < (order(&w[1]), w[1].name.get(dir.pool)))
-				{
-					return Err(invalid("duplicate or unordered directory entries"));
-				}
-				for entry in entries {
+				let mut previous = None;
+				for entry in entries.iter() {
 					let name = entry.name.get(dir.pool);
-					let len = entry.length.get();
+					let key = (if program { PROGRAM } else { entry.kind }, name);
+					if previous.is_some_and(|prev| prev >= key) {
+						return Err(invalid("duplicate or unordered directory entries"));
+					}
+					previous = Some(key);
+					let len = entry.length;
 					if program
 						&& (entry.kind < PROGRAM
 							|| dir.find(dir.sites, SET, name).is_some()
@@ -316,7 +316,7 @@ impl Blocks {
 					{
 						return Err(invalid("invalid block kind or ASN bucket"));
 					}
-					if entry.offset.get() != next || len == 0 || name.bytes().any(|b| b.is_ascii_lowercase()) {
+					if entry.offset != next || len == 0 || name.bytes().any(|b| b.is_ascii_lowercase()) {
 						return Err(invalid("invalid category name, offset or length"));
 					}
 					next = next
@@ -351,15 +351,15 @@ impl Blocks {
 
 	fn load<'a, T>(
 		&self,
-		entry: &Row,
+		entry: Row<'_>,
 		slot: &'a Slot<T>,
 		kind: &str,
 		init: impl FnOnce(Arc<cache::Archive>, std::ops::Range<usize>) -> Result<T, GeoDataError>,
 	) -> Result<&'a Arc<T>, GeoDataError> {
 		slot.get_or_init(|| {
 			let name = entry.name.get(self.catalog.borrow_dependent().pool);
-			let start = self.start + entry.offset.get() as usize;
-			let range = start..start + entry.length.get() as usize;
+			let start = self.start + entry.offset as usize;
+			let range = start..start + entry.length as usize;
 			let owner = self.catalog.borrow_owner();
 			let bytes = &owner.payload()[range.clone()];
 			let hash: Fingerprint = Sha256::digest(bytes).into();
@@ -396,7 +396,7 @@ impl GeoData {
 		let Some(i) = dir.find(entries, kind, tag) else {
 			return Ok(None);
 		};
-		let entry = &entries[i];
+		let entry = entries.at(i);
 		let name = entry.name.get(dir.pool);
 		let block = self.blocks.load(
 			entry,
@@ -405,7 +405,7 @@ impl GeoData {
 			|owner, range| {
 				SiteBlock::try_new(owner, |archive| {
 					let index = SiteIndex::parse(&archive.payload()[range])?;
-					if index.categories.is_empty() || index.categories.iter().any(|c| index.name(c) != name) {
+					if index.categories.is_empty() || index.categories.iter().any(|c| index.name(&c) != name) {
 						return Err(invalid("GeoSite directory name mismatch"));
 					}
 					SiteView::load(index, self.indexes.as_ref(), i)
@@ -430,13 +430,13 @@ impl GeoData {
 		dir.find(dir.ips, SET, name).is_some() || self.program_entry(name).is_some_and(|(_, e)| e.kind == RESOLVING_PROGRAM)
 	}
 
-	fn program_entry(&self, name: &str) -> Option<(usize, &Row)> {
+	fn program_entry(&self, name: &str) -> Option<(usize, Row<'_>)> {
 		let dir = self.blocks.catalog.borrow_dependent();
 		let entries = dir.programs;
 		let i = entries
 			.binary_search_by(|e| crate::query::cmp_tag(e.name.get(dir.pool), name))
 			.ok()?;
-		Some((i, &entries[i]))
+		Some((i, entries.at(i)))
 	}
 
 	pub(crate) fn program(&self, name: &str) -> Result<Option<&Arc<crate::program::ProgramBlock>>, GeoDataError> {
@@ -483,7 +483,7 @@ impl GeoData {
 		let Some(i) = dir.find(entries, kind, tag) else {
 			return Ok(None);
 		};
-		let entry = &entries[i];
+		let entry = entries.at(i);
 		let name = entry.name.get(dir.pool);
 		let block = self.blocks.load(
 			entry,
@@ -500,8 +500,8 @@ impl GeoData {
 						if index.countries.is_empty()
 							|| !index
 								.countries
-								.windows(2)
-								.all(|w| w[0].name.get(index.pool) < w[1].name.get(index.pool))
+								.iter()
+								.is_sorted_by(|a, b| a.name.get(index.pool) < b.name.get(index.pool))
 							|| index.countries.iter().any(|c| {
 								let row = c.name.get(index.pool);
 								row.len() != 8
@@ -510,7 +510,7 @@ impl GeoData {
 							}) {
 							return Err(invalid("invalid ASN bucket rows"));
 						}
-					} else if index.countries.len() != 1 || index.countries[0].name.get(index.pool) != name {
+					} else if index.countries.len() != 1 || index.countries.at(0).name.get(index.pool) != name {
 						return Err(invalid("GeoIP directory name mismatch"));
 					}
 					Ok(index)
@@ -538,8 +538,6 @@ pub(super) fn write_cache(snapshot: &GeoDataSnapshot) -> tempfile::NamedTempFile
 
 #[cfg(test)]
 mod tests {
-	use zerocopy::IntoBytes;
-
 	use super::*;
 
 	#[test]
@@ -556,20 +554,30 @@ mod tests {
 		let cache::Archive::Mapped { map, .. } = catalog.borrow_owner().as_ref() else {
 			panic!("expected mmap")
 		};
+		// The same fixture written by the original v5 codec at 7dc3e9c.
+		let digest: Fingerprint = Sha256::digest(&map[..]).into();
+		assert_eq!(
+			digest,
+			[
+				0x25, 0x67, 0x06, 0x85, 0x80, 0x8c, 0x46, 0xe0, 0x55, 0xb3, 0x39, 0x24, 0xee, 0x26, 0xa1, 0x4d, 0xe2, 0x09,
+				0x91, 0x40, 0x04, 0xd9, 0xa0, 0x30, 0x51, 0x4d, 0xdb, 0xb3, 0x5f, 0xd0, 0x26, 0x63
+			]
+		);
 		let mapped = |bytes: &[u8]| {
 			assert!(!bytes.is_empty());
 			assert!(map.as_ptr_range().contains(&bytes.as_ptr()));
 			assert!(bytes.as_ptr_range().end <= map.as_ptr_range().end);
 		};
-		mapped(catalog.borrow_dependent().sites.as_bytes());
+		mapped(catalog.borrow_dependent().sites.first_bytes());
+		mapped(catalog.borrow_dependent().sites.at(0).checksum);
 		let site = db.set_site("demo").unwrap().unwrap().1.index();
-		mapped(site.categories.as_bytes());
+		mapped(site.categories.first_bytes());
 		mapped(site.exact_domains.get(0).as_bytes());
 		assert_eq!(site.exact_domains.get(0), "example.test");
 		let ips = db.set_ip("demo").unwrap().unwrap().block.index();
-		mapped(ips.countries.as_bytes());
-		mapped(ips.v4_ranges.as_bytes());
-		mapped(ips.v6_ranges.as_bytes());
+		mapped(ips.countries.first_bytes());
+		mapped(ips.v4_ranges.first_bytes());
+		mapped(ips.v6_ranges.first_bytes());
 	}
 
 	#[test]
@@ -595,11 +603,8 @@ mod tests {
 		.unwrap();
 		for offsets in [vec![], vec![1, 2], vec![3, 1], vec![1, u32::MAX]] {
 			let mut b = wire::SiteBlock::parse(&site).unwrap();
-			let offsets: Vec<_> = offsets
-				.into_iter()
-				.map(zerocopy::byteorder::little_endian::U32::new)
-				.collect();
-			b.exact = section(&offsets).unwrap();
+			let offsets: Vec<_> = offsets.into_iter().map(Pack::pack).collect();
+			b.exact = column(&offsets).unwrap();
 			let mut writer = Writer::default();
 			writer.push("A".into(), b.encode().unwrap(), true, TAG);
 			let db = GeoData::from_snapshot_bytes(&writer.finish(&[0; 32]).unwrap()).unwrap();

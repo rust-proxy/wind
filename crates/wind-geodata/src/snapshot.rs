@@ -1,9 +1,7 @@
-use zerocopy::byteorder::little_endian::{U32, U128};
-
 pub(crate) use crate::wire::{Category, Country};
 use crate::{
 	GeoDataError,
-	wire::{self, Text, section, size},
+	wire::{self, Pack, Table, Text, column, section, size},
 };
 
 pub struct GeoDataSnapshot {
@@ -73,14 +71,14 @@ pub struct RangeV6 {
 // their endpoints, so the index costs four bytes per string.
 #[derive(Clone, Copy)]
 pub(crate) struct Strings<'a> {
-	offsets: &'a [U32],
+	offsets: Table<'a, u32>,
 	pool: &'a str,
 }
 
 impl<'a> Strings<'a> {
 	fn parse(data: wire::Section<'a>, pool: &'a str) -> Result<Self, GeoDataError> {
-		let offsets = data.rows::<U32>()?;
-		if offsets.is_empty() || !offsets.is_sorted() || offsets.iter().any(|i| !pool.is_char_boundary(i.get() as usize)) {
+		let offsets = data.rows::<u32>()?;
+		if offsets.is_empty() || !offsets.iter().is_sorted() || offsets.iter().any(|i| !pool.is_char_boundary(i as usize)) {
 			return Err(wire::invalid("invalid v5 string offsets"));
 		}
 		Ok(Self { offsets, pool })
@@ -92,21 +90,19 @@ impl<'a> Strings<'a> {
 
 	pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
 		Self {
-			offsets: &self.offsets[range.start..=range.end],
+			offsets: self.offsets.slice(range.start..range.end + 1),
 			pool: self.pool,
 		}
 	}
 
 	pub fn iter(&self) -> impl Iterator<Item = &'a str> {
-		self.offsets
-			.windows(2)
-			.map(|w| &self.pool[w[0].get() as usize..w[1].get() as usize])
+		(0..self.len()).map(move |i| self.get(i))
 	}
 
 	#[inline]
 	fn extent(&self, i: usize) -> std::ops::Range<usize> {
-		let pair = &self.offsets[i..=i + 1];
-		pair[0].get() as usize..pair[1].get() as usize
+		let [start, end] = self.offsets.pair(i);
+		start as usize..end as usize
 	}
 
 	#[inline]
@@ -121,19 +117,19 @@ impl<'a> Strings<'a> {
 		&self.pool.as_bytes()[self.extent(i)]
 	}
 
-	fn encode<'s>(pool: &mut Vec<u8>, values: impl Iterator<Item = &'s String>) -> Result<Vec<U32>, GeoDataError> {
+	fn encode<'s>(pool: &mut Vec<u8>, values: impl Iterator<Item = &'s String>) -> Result<Vec<[u8; 4]>, GeoDataError> {
 		let mut offsets = Vec::with_capacity(values.size_hint().0 + 1);
-		offsets.push(size(pool.len())?.into());
+		offsets.push(size(pool.len())?.pack());
 		for s in values {
 			pool.extend_from_slice(s.as_bytes());
-			offsets.push(size(pool.len())?.into());
+			offsets.push(size(pool.len())?.pack());
 		}
 		Ok(offsets)
 	}
 }
 
 pub(crate) struct SiteIndex<'a> {
-	pub categories: &'a [Category],
+	pub categories: Table<'a, Category>,
 	pub attributes: Strings<'a>,
 	pub exact_domains: Strings<'a>,
 	pub suffix_domains: Strings<'a>,
@@ -147,30 +143,33 @@ impl GeoSiteIndex {
 		let mut categories = Vec::with_capacity(self.categories.len());
 		let mut first_attr = 0usize;
 		for c in &self.categories {
-			categories.push(Category {
-				name: Text::push(&mut pool, &c.name)?,
-				attr_start: size(first_attr)?.into(),
-				attr_len: size(c.attributes.len())?.into(),
-				exact_start: c.exact_start.into(),
-				exact_len: c.exact_len.into(),
-				suffix_start: c.suffix_start.into(),
-				suffix_len: c.suffix_len.into(),
-				keyword_start: c.keyword_start.into(),
-				keyword_len: c.keyword_len.into(),
-				regex_start: c.regex_start.into(),
-				regex_len: c.regex_len.into(),
-			});
+			categories.push(
+				Category {
+					name: Text::push(&mut pool, &c.name)?,
+					attr_start: size(first_attr)?,
+					attr_len: size(c.attributes.len())?,
+					exact_start: c.exact_start,
+					exact_len: c.exact_len,
+					suffix_start: c.suffix_start,
+					suffix_len: c.suffix_len,
+					keyword_start: c.keyword_start,
+					keyword_len: c.keyword_len,
+					regex_start: c.regex_start,
+					regex_len: c.regex_len,
+				}
+				.pack(),
+			);
 			first_attr += c.attributes.len();
 		}
 		let attributes = Strings::encode(&mut pool, self.categories.iter().flat_map(|c| &c.attributes))?;
 		let mut names = |values: &[String]| Strings::encode(&mut pool, values.iter());
 		wire::SiteBlock {
-			categories: section(&categories)?,
-			attributes: section(&attributes)?,
-			exact: section(&names(&self.exact_domains)?)?,
-			suffix: section(&names(&self.suffix_domains)?)?,
-			keywords: section(&names(&self.keyword_domains)?)?,
-			regexes: section(&names(&self.regex_domains)?)?,
+			categories: column(&categories)?,
+			attributes: column(&attributes)?,
+			exact: column(&names(&self.exact_domains)?)?,
+			suffix: column(&names(&self.suffix_domains)?)?,
+			keywords: column(&names(&self.keyword_domains)?)?,
+			regexes: column(&names(&self.regex_domains)?)?,
 			pool: section(&pool)?,
 		}
 		.encode()
@@ -182,7 +181,7 @@ impl<'a> SiteIndex<'a> {
 		let b = wire::SiteBlock::parse(bytes)?;
 		let pool = b.pool.text()?;
 		let categories = b.categories.rows::<Category>()?;
-		for c in categories {
+		for c in categories.iter() {
 			c.name.checked(pool)?;
 		}
 		let index = Self {
@@ -202,14 +201,14 @@ impl<'a> SiteIndex<'a> {
 	}
 }
 
-pub(crate) type V4 = [U32; 2];
-pub(crate) type V6 = [U128; 2];
+pub(crate) type V4 = [u32; 2];
+pub(crate) type V6 = [u128; 2];
 
 pub(crate) struct IpIndex<'a> {
-	pub countries: &'a [Country],
+	pub countries: Table<'a, Country>,
 	pub pool: &'a str,
-	pub v4_ranges: &'a [V4],
-	pub v6_ranges: &'a [V6],
+	pub v4_ranges: Table<'a, V4>,
+	pub v6_ranges: Table<'a, V6>,
 }
 
 impl GeoIpIndex {
@@ -217,20 +216,23 @@ impl GeoIpIndex {
 		let mut pool = Vec::new();
 		let mut countries = Vec::with_capacity(self.countries.len());
 		for c in &self.countries {
-			countries.push(Country {
-				name: Text::push(&mut pool, &c.name)?,
-				v4_start: c.v4_start.into(),
-				v4_len: c.v4_len.into(),
-				v6_start: c.v6_start.into(),
-				v6_len: c.v6_len.into(),
-			});
+			countries.push(
+				Country {
+					name: Text::push(&mut pool, &c.name)?,
+					v4_start: c.v4_start,
+					v4_len: c.v4_len,
+					v6_start: c.v6_start,
+					v6_len: c.v6_len,
+				}
+				.pack(),
+			);
 		}
-		let v4: Vec<V4> = self.v4_ranges.iter().map(|r| [r.start.into(), r.end.into()]).collect();
-		let v6: Vec<V6> = self.v6_ranges.iter().map(|r| [r.start.into(), r.end.into()]).collect();
+		let v4: Vec<_> = self.v4_ranges.iter().map(|r| [r.start, r.end].pack()).collect();
+		let v6: Vec<_> = self.v6_ranges.iter().map(|r| [r.start, r.end].pack()).collect();
 		wire::IpBlock {
-			countries: section(&countries)?,
-			v4: section(&v4)?,
-			v6: section(&v6)?,
+			countries: column(&countries)?,
+			v4: column(&v4)?,
+			v6: column(&v6)?,
 			pool: section(&pool)?,
 		}
 		.encode()
@@ -246,7 +248,7 @@ impl<'a> IpIndex<'a> {
 			v4_ranges: b.v4.rows()?,
 			v6_ranges: b.v6.rows()?,
 		};
-		for c in index.countries {
+		for c in index.countries.iter() {
 			c.name.checked(index.pool)?;
 		}
 		index.validate_offsets().map_err(GeoDataError::Validate)?;

@@ -6,15 +6,13 @@ use std::{
 	sync::Arc,
 };
 
-use zerocopy::byteorder::little_endian::{U16, U32, U64, U128};
-
 use super::{GeoIp, GeoSite, GeoSiteDomain};
 use crate::{
 	GeoDataError,
 	blocks::SiteBlock,
 	cache,
 	snapshot::{Category, Strings},
-	wire::{self, section},
+	wire::{self, Pack, Table, column, section},
 };
 
 // Each snapshot owns its validated tables. Keep the concrete types here
@@ -59,7 +57,7 @@ macro_rules! mapped_table {
 
 mapped_table!(SiteTable, SiteView, SiteIndex<'a>, SiteIndex::parse, sites, b"ACLSITE2");
 mapped_table!(IpTable, IpView, IpIndex<'a>, IpIndex::parse, ips, b"ACLIP001");
-mapped_table!(PortTable, PortView, SpanView<'a, U16>, parse_ports, ports, b"ACLPORT1");
+mapped_table!(PortTable, PortView, SpanView<'a, u16>, parse_ports, ports, b"ACLPORT1");
 
 // A stable hash selects a contiguous bucket. Resolve collisions against
 // the snapshot's strings, which need not be copied to the ACL cache.
@@ -87,9 +85,9 @@ fn bucket(name: &str, count: usize) -> usize {
 struct Names {
 	min_len: u32,
 	max_len: u32,
-	buckets: Vec<U32>,
+	buckets: Vec<[u8; 4]>,
 	// Group-local string offset and position in the run's rank table.
-	entries: Vec<[U32; 2]>,
+	entries: Vec<[u8; 8]>,
 }
 
 struct Group {
@@ -98,8 +96,8 @@ struct Group {
 }
 
 impl Group {
-	fn row(&self) -> &Category {
-		&self.block.index().categories[self.group]
+	fn row(&self) -> Category {
+		self.block.index().categories.at(self.group)
 	}
 
 	fn names(&self, suffix: bool) -> Strings<'_> {
@@ -110,8 +108,8 @@ impl Group {
 		} else {
 			(&index.exact_domains, row.exact_start, row.exact_len)
 		};
-		let start = start.get() as usize;
-		names.slice(start..start + len.get() as usize)
+		let start = start as usize;
+		names.slice(start..start + len as usize)
 	}
 
 	fn has_patterns(&self) -> bool {
@@ -143,18 +141,18 @@ impl Names {
 			buckets[i] += buckets[i - 1];
 		}
 		// Fill backwards so the first matching entry always has lowest rank.
-		let mut entries = vec![[U32::new(0); 2]; len];
+		let mut entries = vec![[0; 8]; len];
 		for (rule, group) in groups.iter().enumerate().rev() {
 			for (i, name) in group.names(suffix).iter().enumerate() {
 				let end = &mut buckets[bucket(name, count)];
 				*end -= 1;
-				entries[*end as usize] = [(i as u32).into(), (rule as u32).into()];
+				entries[*end as usize] = [i as u32, rule as u32].pack();
 			}
 		}
 		Ok(Self {
 			min_len,
 			max_len,
-			buckets: buckets.into_iter().map(U32::new).collect(),
+			buckets: buckets.into_iter().map(Pack::pack).collect(),
 			entries,
 		})
 	}
@@ -163,8 +161,8 @@ impl Names {
 		Ok(wire::NameMap {
 			min_len: self.min_len,
 			max_len: self.max_len,
-			buckets: section(&self.buckets)?,
-			entries: section(&self.entries)?,
+			buckets: column(&self.buckets)?,
+			entries: column(&self.entries)?,
 		})
 	}
 }
@@ -172,8 +170,8 @@ impl Names {
 struct NameView<'a> {
 	min_len: u32,
 	max_len: u32,
-	buckets: &'a [U32],
-	entries: &'a [[U32; 2]],
+	buckets: Table<'a, u32>,
+	entries: Table<'a, [u32; 2]>,
 }
 
 impl<'a> NameView<'a> {
@@ -189,13 +187,13 @@ impl<'a> NameView<'a> {
 	fn valid(&self, groups: &[Group], suffix: bool) -> bool {
 		self.buckets.len() >= 2
 			&& (self.buckets.len() - 1).is_power_of_two()
-			&& self.buckets[0] == 0
-			&& self.buckets.last().unwrap().get() as usize == self.entries.len()
-			&& self.buckets.is_sorted()
+			&& self.buckets.at(0) == 0
+			&& self.buckets.at(self.buckets.len() - 1) as usize == self.entries.len()
+			&& self.buckets.iter().is_sorted()
 			&& self.entries.iter().all(|e| {
 				groups
-					.get(e[1].get() as usize)
-					.is_some_and(|g| (e[0].get() as usize) < g.names(suffix).len())
+					.get(e[1] as usize)
+					.is_some_and(|g| (e[0] as usize) < g.names(suffix).len())
 			})
 	}
 
@@ -204,10 +202,10 @@ impl<'a> NameView<'a> {
 			return None;
 		}
 		let b = bucket(key, self.buckets.len() - 1);
-		let range = self.buckets[b].get() as usize..self.buckets[b + 1].get() as usize;
-		self.entries[range].iter().find_map(|e| {
-			let rule = e[1].get() as usize;
-			(groups[rule].names(suffix).bytes(e[0].get() as usize) == key.as_bytes()).then_some(rule)
+		let [start, end] = self.buckets.pair(b);
+		self.entries.slice(start as usize..end as usize).iter().find_map(|e| {
+			let rule = e[1] as usize;
+			(groups[rule].names(suffix).bytes(e[0] as usize) == key.as_bytes()).then_some(rule)
 		})
 	}
 }
@@ -215,8 +213,8 @@ impl<'a> NameView<'a> {
 struct SiteIndex<'a> {
 	exact: NameView<'a>,
 	suffix: NameView<'a>,
-	patterns: &'a [U32],
-	ranks: &'a [U64],
+	patterns: Table<'a, u32>,
+	ranks: Table<'a, u64>,
 }
 
 impl<'a> SiteIndex<'a> {
@@ -230,17 +228,17 @@ impl<'a> SiteIndex<'a> {
 		})
 	}
 
-	fn build(groups: &[Group], ranks: Vec<U64>) -> Result<Vec<u8>, GeoDataError> {
+	fn build(groups: &[Group], ranks: Vec<[u8; 8]>) -> Result<Vec<u8>, GeoDataError> {
 		let patterns: Vec<_> = groups
 			.iter()
 			.enumerate()
-			.filter_map(|(rule, g)| g.has_patterns().then_some(U32::new(rule as u32)))
+			.filter_map(|(rule, g)| g.has_patterns().then_some((rule as u32).pack()))
 			.collect();
 		wire::SiteMap {
 			exact: Names::build(groups, false)?.wire()?,
 			suffix: Names::build(groups, true)?.wire()?,
-			patterns: section(&patterns)?,
-			ranks: section(&ranks)?,
+			patterns: column(&patterns)?,
+			ranks: column(&ranks)?,
 		}
 		.encode()
 	}
@@ -279,15 +277,15 @@ impl GeoSiteMap {
 		let archive = SiteTable::load(
 			Some(db),
 			keys.iter().copied(),
-			|| SiteIndex::build(&groups, ranks().map(U64::new).collect()),
+			|| SiteIndex::build(&groups, ranks().map(Pack::pack).collect()),
 			|table| {
-				if !table.ranks.iter().map(|r| r.get()).eq(ranks())
+				if !table.ranks.iter().eq(ranks())
 					|| !table.exact.valid(&groups, false)
 					|| !table.suffix.valid(&groups, true)
 					|| !table
 						.patterns
 						.iter()
-						.map(|r| r.get() as usize)
+						.map(|r| r as usize)
 						.eq(groups.iter().enumerate().filter_map(|(i, g)| g.has_patterns().then_some(i)))
 				{
 					return Err(GeoDataError::Validate("invalid GeoSite rule index".into()));
@@ -310,7 +308,7 @@ impl GeoSiteMap {
 		}
 		let host = domain.normalized()?;
 		let table = self.archive.borrow_dependent();
-		let rank_of = |rule: usize| table.ranks[rule].get() as usize;
+		let rank_of = |rule: usize| table.ranks.at(rule) as usize;
 		let mut best = table.exact.lookup(&self.groups, false, host).map_or(end, rank_of).min(end);
 		let mut name = host;
 		while best != 0 && name.len() >= table.suffix.min_len as usize {
@@ -321,7 +319,7 @@ impl GeoSiteMap {
 			name = parent;
 		}
 		for p in table.patterns.iter() {
-			let rule = p.get() as usize;
+			let rule = p as usize;
 			let rank = rank_of(rule);
 			if best <= rank {
 				break;
@@ -341,8 +339,8 @@ pub struct GeoIpMap {
 }
 
 struct IpIndex<'a> {
-	v4: SpanView<'a, U32>,
-	v6: SpanView<'a, U128>,
+	v4: SpanView<'a, u32>,
+	v6: SpanView<'a, u128>,
 }
 
 // Every address is valid, including the last address of either family.
@@ -379,11 +377,15 @@ impl GeoIpMap {
 			|index| {
 				if index.v4.starts.len() != index.v4.ranks.len()
 					|| index.v6.starts.len() != index.v6.ranks.len()
-					|| !index.v4.starts.is_sorted()
-					|| !index.v6.starts.is_sorted()
-					|| !index.v4.ranks.iter().chain(index.v6.ranks.iter()).all(|r| {
-						r.get() == NO_RULE || countries.binary_search_by_key(&(r.get() as usize), |&(rank, _)| rank).is_ok()
-					}) {
+					|| !index.v4.starts.iter().is_sorted()
+					|| !index.v6.starts.iter().is_sorted()
+					|| !index
+						.v4
+						.ranks
+						.iter()
+						.chain(index.v6.ranks.iter())
+						.all(|r| r == NO_RULE || countries.binary_search_by_key(&(r as usize), |&(rank, _)| rank).is_ok())
+				{
 					return Err(GeoDataError::Validate("invalid GeoIP rule index".into()));
 				}
 				Ok(())
@@ -403,6 +405,15 @@ impl GeoIpMap {
 	}
 }
 
+macro_rules! add_range {
+	($events:expr, $lo:expr, $hi:expr, $rank:expr) => {{
+		$events.push(($lo, Boundary::Start, $rank));
+		if let Some(end) = $hi.checked_add(1) {
+			$events.push((end, Boundary::End, $rank));
+		}
+	}};
+}
+
 impl<'a> IpIndex<'a> {
 	fn parse(bytes: &'a [u8]) -> Result<Self, GeoDataError> {
 		let b = wire::IpMap::parse(bytes)?;
@@ -418,18 +429,18 @@ impl<'a> IpIndex<'a> {
 		for &(rank, country) in countries {
 			let rank = rank as u32;
 			let index = country.block.index();
-			let c = &index.countries[country.row];
-			let start = c.v4_start.get() as usize;
-			for range in &index.v4_ranges[start..start + c.v4_len.get() as usize] {
-				Spans::<u32>::add_range(&mut v4, (range[0].get(), range[1].get()), rank);
+			let c = index.countries.at(country.row);
+			let start = c.v4_start as usize;
+			for range in index.v4_ranges.slice(start..start + c.v4_len as usize).iter() {
+				add_range!(v4, range[0], range[1], rank);
 			}
-			let start = c.v6_start.get() as usize;
-			for range in &index.v6_ranges[start..start + c.v6_len.get() as usize] {
-				Spans::<u128>::add_range(&mut v6, (range[0].get(), range[1].get()), rank);
+			let start = c.v6_start as usize;
+			for range in index.v6_ranges.slice(start..start + c.v6_len as usize).iter() {
+				add_range!(v6, range[0], range[1], rank);
 			}
 		}
-		let v4 = Spans::<U32>::build(v4);
-		let v6 = Spans::<U128>::build(v6);
+		let v4 = Spans::build(v4);
+		let v6 = Spans::build(v6);
 		wire::IpMap {
 			v4: v4.wire()?,
 			v6: v6.wire()?,
@@ -438,12 +449,12 @@ impl<'a> IpIndex<'a> {
 	}
 }
 
-struct SpanView<'a, T> {
-	starts: &'a [T],
-	ranks: &'a [U32],
+struct SpanView<'a, T: wire::Fixed> {
+	starts: Table<'a, T>,
+	ranks: Table<'a, u32>,
 }
 
-impl<'a, T: zerocopy::FromBytes + zerocopy::KnownLayout + zerocopy::Immutable + zerocopy::Unaligned> SpanView<'a, T> {
+impl<'a, T: wire::Fixed> SpanView<'a, T> {
 	fn parse(b: wire::Spans<'a>) -> Result<Self, GeoDataError> {
 		Ok(Self {
 			starts: b.starts.rows()?,
@@ -452,15 +463,15 @@ impl<'a, T: zerocopy::FromBytes + zerocopy::KnownLayout + zerocopy::Immutable + 
 	}
 }
 
-fn parse_ports(bytes: &[u8]) -> Result<SpanView<'_, U16>, GeoDataError> {
+fn parse_ports(bytes: &[u8]) -> Result<SpanView<'_, u16>, GeoDataError> {
 	SpanView::parse(wire::Spans::parse(bytes)?)
 }
 
 // Only the final lookup touches ranks. Separate, exact-length columns avoid
 // padding each IPv6 boundary to the alignment of a (u128, u32) tuple.
-struct Spans<T> {
-	starts: Vec<T>,
-	ranks: Vec<U32>,
+struct Spans {
+	starts: Vec<u8>,
+	ranks: Vec<[u8; 4]>,
 }
 
 // Derived ordering removes ending intervals before inserting new ones at
@@ -471,45 +482,24 @@ enum Boundary {
 	Start,
 }
 
-macro_rules! span_ops {
-	($(($ty:ty,$le:ty)),+) => {
-		$(
-			impl Spans<$ty> {
-				fn add_range(events: &mut Vec<($ty, Boundary, u32)>, (lo, hi): ($ty, $ty), rank: u32) {
-					events.push((lo, Boundary::Start, rank));
-					if let Some(end) = hi.checked_add(1) {
-						events.push((end, Boundary::End, rank));
-					}
-				}
-			}
-
-			impl SpanView<'_, $le> {
-				#[inline]
-				fn first(&self, value: $ty) -> Option<usize> {
-					let end = self.starts.partition_point(|start| start.get() <= value);
-					let rank = self.ranks[end.checked_sub(1)?].get();
-					(rank != NO_RULE).then_some(rank as usize)
-				}
-			}
-		)+
-	};
+impl<'a, T: for<'b> wire::Fixed<Value<'b> = T> + Ord> SpanView<'a, T> {
+	#[inline]
+	fn first(&self, value: T) -> Option<usize> {
+		let end = self.starts.partition_point(|start| start <= value);
+		let rank = self.ranks.at(end.checked_sub(1)?);
+		(rank != NO_RULE).then_some(rank as usize)
+	}
 }
 
-span_ops!((u16, U16), (u32, U32), (u128, U128));
-
-impl<T: zerocopy::IntoBytes + zerocopy::Immutable> Spans<T> {
+impl Spans {
 	fn wire(&self) -> Result<wire::Spans<'_>, GeoDataError> {
 		Ok(wire::Spans {
 			starts: section(&self.starts)?,
-			ranks: section(&self.ranks)?,
+			ranks: column(&self.ranks)?,
 		})
 	}
-}
-impl<T> Spans<T> {
-	fn build<N: Ord + Copy>(mut events: Vec<(N, Boundary, u32)>) -> Self
-	where
-		T: From<N>,
-	{
+
+	fn build<T: Ord + Copy + Pack>(mut events: Vec<(T, Boundary, u32)>) -> Self {
 		events.sort_unstable();
 		let mut active = BTreeMap::new();
 		let mut starts = Vec::new();
@@ -528,8 +518,8 @@ impl<T> Spans<T> {
 			}
 			let winner = active.keys().next().copied().unwrap_or(NO_RULE);
 			if winner != previous {
-				starts.push(group[0].0.into());
-				ranks.push(winner.into());
+				starts.extend_from_slice(group[0].0.pack().as_ref());
+				ranks.push(winner.pack());
 				previous = winner;
 			}
 		}
@@ -563,17 +553,18 @@ impl PortMap {
 			|| {
 				let mut events = Vec::with_capacity(rules.len() * 2);
 				for &(rank, lo, hi) in &rules {
-					Spans::<u16>::add_range(&mut events, (lo, hi), rank as u32);
+					add_range!(events, lo, hi, rank as u32);
 				}
-				Spans::<U16>::build(events).wire()?.encode()
+				Spans::build(events).wire()?.encode()
 			},
 			|index| {
 				if index.starts.len() != index.ranks.len()
-					|| !index.starts.windows(2).all(|w| w[0] < w[1])
-					|| !index.ranks.iter().all(|rank| {
-						let rank = rank.get();
-						rank == NO_RULE || rules.binary_search_by_key(&(rank as usize), |r| r.0).is_ok()
-					}) {
+					|| !index.starts.iter().is_sorted_by(|a, b| a < b)
+					|| !index
+						.ranks
+						.iter()
+						.all(|rank| rank == NO_RULE || rules.binary_search_by_key(&(rank as usize), |r| r.0).is_ok())
+				{
 					return Err(GeoDataError::Validate("invalid port rule index".into()));
 				}
 				Ok(())

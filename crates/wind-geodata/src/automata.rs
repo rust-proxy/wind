@@ -101,9 +101,9 @@ fn boundaries(index: &SiteIndex<'_>) -> Vec<bool> {
 	cuts[0] = true;
 	cuts[index.regex_domains.len()] = true;
 	for cat in index.categories.iter() {
-		let start = cat.regex_start.get() as usize;
+		let start = cat.regex_start as usize;
 		cuts[start] = true;
-		cuts[start + cat.regex_len.get() as usize] = true;
+		cuts[start + cat.regex_len as usize] = true;
 	}
 	cuts
 }

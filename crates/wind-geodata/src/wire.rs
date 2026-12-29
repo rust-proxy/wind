@@ -1,12 +1,12 @@
 //! Vest owns all section boundaries. Fixed-width rows inside sections are
 //! padding-free, alignment-one records, so even an odd offset is valid.
 use vest_lib::prelude::{Parser, Prepare, SerializerExt};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::GeoDataError;
 
+mod read;
 mod rows;
-pub(crate) use rows::{Category, Country, DirectoryRow, Instruction, Operand, Text};
+pub(crate) use rows::{Fixed, Pack, Table};
 
 include!(concat!(env!("OUT_DIR"), "/snapshot.rs"));
 pub(crate) use generated::*;
@@ -50,8 +50,11 @@ pub fn size(n: usize) -> Result<u32, GeoDataError> {
 		.map_err(|_| GeoDataError::IndexOverflow("v5 section exceeds u32".into()))
 }
 
-pub fn section<T: IntoBytes + Immutable>(rows: &[T]) -> Result<Section<'_>, GeoDataError> {
-	let data = rows.as_bytes();
+pub fn column<const N: usize>(rows: &[[u8; N]]) -> Result<Section<'_>, GeoDataError> {
+	section(rows.as_flattened())
+}
+
+pub fn section(data: &[u8]) -> Result<Section<'_>, GeoDataError> {
 	Ok(Section {
 		size: size(data.len())?,
 		data,
@@ -59,10 +62,6 @@ pub fn section<T: IntoBytes + Immutable>(rows: &[T]) -> Result<Section<'_>, GeoD
 }
 
 impl<'a> Section<'a> {
-	pub fn rows<T: FromBytes + KnownLayout + Immutable + Unaligned>(&self) -> Result<&'a [T], GeoDataError> {
-		<[T]>::ref_from_bytes(self.data).map_err(|_| invalid("partial v5 table row"))
-	}
-
 	pub fn text(&self) -> Result<&'a str, GeoDataError> {
 		std::str::from_utf8(self.data).map_err(invalid)
 	}
@@ -73,8 +72,8 @@ impl Text {
 		let start = size(pool.len())?;
 		pool.extend_from_slice(s.as_bytes());
 		Ok(Self {
-			start: start.into(),
-			end: size(pool.len())?.into(),
+			start,
+			end: size(pool.len())?,
 		})
 	}
 
@@ -84,7 +83,7 @@ impl Text {
 
 	#[inline]
 	fn range(&self) -> std::ops::Range<usize> {
-		self.start.get() as usize..self.end.get() as usize
+		self.start as usize..self.end as usize
 	}
 
 	// Callers validate all extents against this same immutable pool before

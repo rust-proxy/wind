@@ -57,8 +57,8 @@ impl Program {
 }
 
 struct Code<'a> {
-	steps: &'a [codec::Instruction],
-	selectors: &'a [codec::Operand],
+	steps: wire::Table<'a, codec::Instruction>,
+	selectors: wire::Table<'a, codec::Operand>,
 	pool: &'a str,
 }
 
@@ -101,28 +101,30 @@ impl ProgramBlock {
 }
 
 // Only the wire representation uses numbered exits. A validated branch
-// either terminates immediately or borrows an earlier instruction.
+// either terminates immediately or decodes an earlier instruction.
 pub(crate) const MISS: u32 = 0;
 pub(crate) const HIT: u32 = 1;
 pub(crate) const FIRST_STEP: usize = 2;
 
-enum State<'a> {
+enum State {
 	Miss,
 	Hit,
-	Evaluate(&'a codec::Instruction),
+	Evaluate(codec::Instruction),
 }
 
 impl Code<'_> {
-	fn target(&self, pc: u32) -> State<'_> {
+	fn target(&self, pc: u32) -> State {
 		match pc {
 			MISS => State::Miss,
 			HIT => State::Hit,
-			_ => State::Evaluate(&self.steps[pc as usize - FIRST_STEP]),
+			_ => State::Evaluate(self.steps.at(pc as usize - FIRST_STEP)),
 		}
 	}
 
 	fn execute(&self, mut test: impl FnMut(&Test<&str>) -> bool) -> bool {
-		let Some(entry) = self.steps.last() else { return false };
+		let Some(entry) = self.steps.iter().next_back() else {
+			return false;
+		};
 		let mut state = State::Evaluate(entry);
 		loop {
 			match state {
@@ -136,9 +138,9 @@ impl Code<'_> {
 						return false;
 					};
 					state = if test(&predicate) {
-						self.target(step.hit.get())
+						self.target(step.hit)
 					} else {
-						self.target(step.miss.get())
+						self.target(step.miss)
 					};
 				}
 			}
@@ -149,7 +151,7 @@ impl Code<'_> {
 		if self.steps.is_empty() || self.steps.iter().any(|s| s.resolve == 1) != resolve {
 			return Err(wire::invalid("invalid program entry or DNS boundary"));
 		}
-		for s in self.selectors {
+		for s in self.selectors.iter() {
 			s.selector(self.pool)?;
 		}
 		for (i, step) in self.steps.iter().enumerate() {
@@ -160,15 +162,18 @@ impl Code<'_> {
 					Domain { row, .. } => !dns && (row as usize) < categories,
 					Address { row, source, .. } => !(source && dns) && (row as usize) < countries,
 					Port { start, end, .. } => !dns && start <= end,
-					External(id) => self.selectors.get(id as usize).is_some_and(|s| {
-						!dns || matches!(
-							s.selector(self.pool),
-							Ok(Selector::Country(_, false) | Selector::Asn(_, false))
-						)
-					}),
+					External(id) => {
+						(id as usize) < self.selectors.len() && {
+							let s = self.selectors.at(id as usize);
+							!dns || matches!(
+								s.selector(self.pool),
+								Ok(Selector::Country(_, false) | Selector::Asn(_, false))
+							)
+						}
+					}
 					_ => !dns,
 				};
-			if !valid || step.hit.get() as usize >= i + FIRST_STEP || step.miss.get() as usize >= i + FIRST_STEP {
+			if !valid || step.hit as usize >= i + FIRST_STEP || step.miss as usize >= i + FIRST_STEP {
 				return Err(GeoDataError::Validate(format!("invalid program instruction {i}")));
 			}
 		}

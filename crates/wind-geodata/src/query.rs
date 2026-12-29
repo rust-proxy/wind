@@ -21,39 +21,29 @@ impl SiteIndex<'_> {
 		let gs = self;
 		let (ex, sf, kw) = (gs.exact_domains.len(), gs.suffix_domains.len(), gs.keyword_domains.len());
 		let mut prev: Option<&str> = None;
-		for c in gs.categories {
-			check_slice(
-				c.attr_start.get(),
-				c.attr_len.get(),
-				gs.attributes.len(),
-				"geosite attributes",
-			)?;
-			let exact = check_slice(c.exact_start.get(), c.exact_len.get(), ex, "geosite exact")?;
+		for c in gs.categories.iter() {
+			check_slice(c.attr_start, c.attr_len, gs.attributes.len(), "geosite attributes")?;
+			let exact = check_slice(c.exact_start, c.exact_len, ex, "geosite exact")?;
 			#[rustfmt::skip]
 			/* The archive adapter supplies the string comparator and formats the exact-domain error.
 			 * Origin Rust: check_ascending(&gs.exact_domains, exact, "geosite exact domains")?;
 			 */
 			check_domain_order(&gs.exact_domains, exact, "geosite exact domains")?;
-			let suffix = check_slice(c.suffix_start.get(), c.suffix_len.get(), sf, "geosite suffix")?;
+			let suffix = check_slice(c.suffix_start, c.suffix_len, sf, "geosite suffix")?;
 			#[rustfmt::skip]
 			/* The archive adapter supplies the string comparator and formats the suffix-domain error.
 			 * Origin Rust: check_ascending(&gs.suffix_domains, suffix, "geosite suffix domains")?;
 			 */
 			check_domain_order(&gs.suffix_domains, suffix, "geosite suffix domains")?;
-			let keyword = check_slice(c.keyword_start.get(), c.keyword_len.get(), kw, "geosite keyword")?;
+			let keyword = check_slice(c.keyword_start, c.keyword_len, kw, "geosite keyword")?;
 			#[rustfmt::skip]
 			/* The archive adapter supplies the string comparator and formats the keyword-domain error.
 			 * Origin Rust: check_ascending(&gs.keyword_domains, keyword, "geosite keyword domains")?;
 			 */
 			check_domain_order(&gs.keyword_domains, keyword, "geosite keyword domains")?;
-			let regex = check_slice(
-				c.regex_start.get(),
-				c.regex_len.get(),
-				gs.regex_domains.len(),
-				"geosite regex",
-			)?;
+			let regex = check_slice(c.regex_start, c.regex_len, gs.regex_domains.len(), "geosite regex")?;
 			check_domain_order(&gs.regex_domains, regex, "geosite regex domains")?;
-			let name = gs.name(c);
+			let name = gs.name(&c);
 			if let Some(p) = prev
 				&& p > name
 			{
@@ -72,16 +62,16 @@ impl IpIndex<'_> {
 		let (v4, v6) = (gi.v4_ranges.len(), gi.v6_ranges.len());
 		let mut prev: Option<&str> = None;
 		for c in gi.countries.iter() {
-			let v4_slice = check_slice(c.v4_start.get(), c.v4_len.get(), v4, "geoip v4")?;
+			let v4_slice = check_slice(c.v4_start, c.v4_len, v4, "geoip v4")?;
 			ranges::v4::validate(v4_slice.start, v4_slice.end, |i| {
-				let [lo, hi] = gi.v4_ranges[i];
-				(lo.get(), hi.get())
+				let [lo, hi] = gi.v4_ranges.at(i);
+				(lo, hi)
 			})
 			.map_err(|e| e.message("geoip v4"))?;
-			let v6_slice = check_slice(c.v6_start.get(), c.v6_len.get(), v6, "geoip v6")?;
+			let v6_slice = check_slice(c.v6_start, c.v6_len, v6, "geoip v6")?;
 			ranges::v6::validate(v6_slice.start, v6_slice.end, |i| {
-				let [lo, hi] = gi.v6_ranges[i];
-				(lo.get(), hi.get())
+				let [lo, hi] = gi.v6_ranges.at(i);
+				(lo, hi)
 			})
 			.map_err(|e| e.message("geoip v6"))?;
 			let name = c.name.get(gi.pool);
@@ -417,12 +407,12 @@ impl SiteBlock {
 impl SiteView<'_> {
 	pub(crate) fn group_matches(&self, row: usize, host: &str) -> bool {
 		self.index
-			.group_matches(&self.index.categories[row], host, &|range, h| self.regex_matches(range, h))
+			.group_matches(&self.index.categories.at(row), host, &|range, h| self.regex_matches(range, h))
 	}
 
 	fn pattern_matches(&self, row: usize, host: &str) -> bool {
 		self.index
-			.pattern_matches(&self.index.categories[row], host, &|range, h| self.regex_matches(range, h))
+			.pattern_matches(&self.index.categories.at(row), host, &|range, h| self.regex_matches(range, h))
 	}
 }
 
@@ -468,7 +458,7 @@ impl SiteIndex<'_> {
 		};
 		let domain = GeoSiteDomain::new(domain);
 		let Some(host) = domain.normalized() else { return false };
-		groups.any(|i| self.group_matches(&self.categories[i], host, &regex_match))
+		groups.any(|i| self.group_matches(&self.categories.at(i), host, &regex_match))
 	}
 
 	// Shared with one-off lookups so attribute filtering has a single
@@ -479,17 +469,17 @@ impl SiteIndex<'_> {
 		let attrs = parts.filter(|key| !key.is_empty());
 		let mut idx = binary_search_cat(self, category)?;
 		// Binary search may return any group with this name.
-		let name = self.name(&self.categories[idx]);
-		while idx > 0 && self.name(&self.categories[idx - 1]) == name {
+		let name = self.name(&self.categories.at(idx));
+		while idx > 0 && self.name(&self.categories.at(idx - 1)) == name {
 			idx -= 1;
 		}
 		Some(
 			(idx..self.categories.len())
-				.take_while(move |&i| self.name(&self.categories[i]) == name)
+				.take_while(move |&i| self.name(&self.categories.at(i)) == name)
 				.filter(move |&i| {
-					let c = &self.categories[i];
-					let start = c.attr_start.get() as usize;
-					let keys = self.attributes.slice(start..start + c.attr_len.get() as usize);
+					let c = &self.categories.at(i);
+					let start = c.attr_start as usize;
+					let keys = self.attributes.slice(start..start + c.attr_len as usize);
 					attrs.clone().all(|key| keys.iter().any(|a| a.eq_ignore_ascii_case(key)))
 				}),
 		)
@@ -501,14 +491,14 @@ impl SiteIndex<'_> {
 		domain: &str,
 		regex_match: &impl Fn(Range<usize>, &str) -> bool,
 	) -> bool {
-		let exact_start = cat.exact_start.get() as usize;
-		let exact_len = cat.exact_len.get() as usize;
+		let exact_start = cat.exact_start as usize;
+		let exact_len = cat.exact_len as usize;
 		if binary_search_str(&self.exact_domains, exact_start, exact_len, domain).is_some() {
 			return true;
 		}
 
-		let suffix_start = cat.suffix_start.get() as usize;
-		let suffix_len = cat.suffix_len.get() as usize;
+		let suffix_start = cat.suffix_start as usize;
+		let suffix_len = cat.suffix_len as usize;
 		if suffix_match(&self.suffix_domains, suffix_start, suffix_len, domain) {
 			return true;
 		}
@@ -517,10 +507,10 @@ impl SiteIndex<'_> {
 	}
 
 	fn pattern_matches(&self, cat: &Category, domain: &str, regex_match: &impl Fn(Range<usize>, &str) -> bool) -> bool {
-		let keyword_start = cat.keyword_start.get() as usize;
-		let keyword_len = cat.keyword_len.get() as usize;
-		let start = cat.regex_start.get() as usize;
-		let len = cat.regex_len.get() as usize;
+		let keyword_start = cat.keyword_start as usize;
+		let keyword_len = cat.keyword_len as usize;
+		let start = cat.regex_start as usize;
+		let len = cat.regex_len as usize;
 		keyword_match(&self.keyword_domains, keyword_start, keyword_len, domain)
 			|| (len != 0 && regex_match(start..start + len, domain))
 	}
@@ -528,7 +518,9 @@ impl SiteIndex<'_> {
 
 /// Case-insensitive binary search over the uppercase-stored category names.
 fn binary_search_cat(index: &SiteIndex<'_>, name: &str) -> Option<usize> {
-	search::find(0, index.categories.len(), |i| cmp_tag(index.name(&index.categories[i]), name))
+	search::find(0, index.categories.len(), |i| {
+		cmp_tag(index.name(&index.categories.at(i)), name)
+	})
 }
 
 // Snapshot tags are uppercase. Fold only the query bytes we actually compare.
@@ -569,18 +561,18 @@ impl IpIndex<'_> {
 	}
 
 	pub(crate) fn contains_literal(&self, idx: usize, ip: IpAddr) -> bool {
-		let c = &self.countries[idx];
+		let c = &self.countries.at(idx);
 		match ip {
 			std::net::IpAddr::V4(v4) => {
 				let addr = u32::from(v4);
-				let start = c.v4_start.get() as usize;
-				let len = c.v4_len.get() as usize;
+				let start = c.v4_start as usize;
+				let len = c.v4_len as usize;
 				range_contains_v4(self.v4_ranges, start, len, addr)
 			}
 			std::net::IpAddr::V6(v6) => {
 				let addr = u128::from(v6);
-				let start = c.v6_start.get() as usize;
-				let len = c.v6_len.get() as usize;
+				let start = c.v6_start as usize;
+				let len = c.v6_len as usize;
 				range_contains_v6(self.v6_ranges, start, len, addr)
 			}
 		}
@@ -591,23 +583,23 @@ impl IpIndex<'_> {
 #[cfg(test)]
 fn binary_search_country(index: &IpIndex<'_>, name: &str) -> Option<usize> {
 	search::find(0, index.countries.len(), |i| {
-		cmp_tag(index.countries[i].name.get(index.pool), name)
+		cmp_tag(index.countries.at(i).name.get(index.pool), name)
 	})
 }
 
 /// Snapshot validation checked these slice bounds and the order of its decoded
 /// intervals.
-fn range_contains_v4(ranges: &[V4], start: usize, len: usize, addr: u32) -> bool {
+fn range_contains_v4(ranges: crate::wire::Table<'_, V4>, start: usize, len: usize, addr: u32) -> bool {
 	ranges::v4::contains(start, start + len, addr, |i| {
-		let [lo, hi] = ranges[i];
-		(lo.get(), hi.get())
+		let [lo, hi] = ranges.at(i);
+		(lo, hi)
 	})
 }
 
-fn range_contains_v6(ranges: &[V6], start: usize, len: usize, addr: u128) -> bool {
+fn range_contains_v6(ranges: crate::wire::Table<'_, V6>, start: usize, len: usize, addr: u128) -> bool {
 	ranges::v6::contains(start, start + len, addr, |i| {
-		let [lo, hi] = ranges[i];
-		(lo.get(), hi.get())
+		let [lo, hi] = ranges.at(i);
+		(lo, hi)
 	})
 }
 
