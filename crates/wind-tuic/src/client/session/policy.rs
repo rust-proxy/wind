@@ -47,7 +47,7 @@ pub(super) enum Heartbeat {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Heartbeat {
-	#[cfg_attr(verus_only, verus_spec(state => ensures state == Self::after(Seq::empty())))]
+	#[cfg_attr(verus_only, verus_spec(returns Self::after(Seq::empty())))]
 	pub(super) fn initial() -> Self {
 		Self::Healthy
 	}

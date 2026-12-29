@@ -1,3 +1,17 @@
+[alias]
+verify-wind = [
+    "verus", "verify", "--locked",
+    "-p", "wind-acl",
+    "-p", "wind-base",
+    "-p", "wind-core",
+    "-p", "wind-geodata",
+    "-p", "wind-hysteria2",
+    "-p", "wind-naive",
+    "-p", "wind-socks",
+    "-p", "wind-tuic",
+    "--no-default-features", "--fwd-verus-args-to", "roots", "--", "--no-cheating",
+]
+
 [build]
 #rustc-wrapper = "sccache"
 # Unlocks reqwest's experimental HTTP/3 client. `wind-tuic`'s `masquerade`

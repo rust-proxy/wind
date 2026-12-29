@@ -35,6 +35,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.2", default-features = false }
 quinn-congestions = { version = "=0.2.1", default-features = false }
 tokio-quiche = { package = "wind-tokio-quiche", version = "=0.23.0-2" }
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
 vest = "=0.2.4"
 vest_lib = { package = "wind-vest_lib", version = "=0.2.4-1", default-features = false }
 

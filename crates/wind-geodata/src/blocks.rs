@@ -1,18 +1,16 @@
 //! Each directory entry owns one independent Vest block. Offsets are
 //! relative to the aligned end of the directory, never to another block.
-#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
 
 use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U64};
 
 use crate::{
 	GeoData, GeoDataError,
 	automata::SiteView,
 	cache::{self, Fingerprint},
 	snapshot::{GeoDataSnapshot, GeoIpIndex, GeoSiteIndex, IpIndex, SiteIndex},
-	wire::{self, Text, invalid, section},
+	wire::{self, DirectoryRow as Row, Text, invalid, section},
 };
 
 #[derive(Default)]
@@ -80,16 +78,6 @@ impl Writer {
 		let directory = self.directory.encode()?;
 		Ok(cache::frame(source, &directory, &self.body))
 	}
-}
-
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-struct Row {
-	kind: u8,
-	name: Text,
-	offset: U64,
-	length: U64,
-	checksum: Fingerprint,
 }
 
 impl Directory {
@@ -550,6 +538,8 @@ pub(super) fn write_cache(snapshot: &GeoDataSnapshot) -> tempfile::NamedTempFile
 
 #[cfg(test)]
 mod tests {
+	use zerocopy::IntoBytes;
+
 	use super::*;
 
 	#[test]

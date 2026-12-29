@@ -30,7 +30,7 @@ download-static = ["libcronet/download-static"]
 
 [dependencies]
 vest_lib = { workspace = true, features = ["alloc"] }
-vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
+vstd = { workspace = true, features = ["alloc"] }
 # Cronet-based networking
 libcronet = { version = "0.2", default-features = false, features = ["tokio"] }
 

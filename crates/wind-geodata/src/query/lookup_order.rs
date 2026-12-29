@@ -12,7 +12,7 @@ spec fn compare<K>(lt: spec_fn(K, K) -> bool, lhs: K, rhs: K) -> Ordering {
 	if lt(lhs, rhs) { Ordering::Less } else if lhs == rhs { Ordering::Equal } else { Ordering::Greater }
 }
 
-proof fn ordered_pair<K>(keys: Seq<K>, lt: spec_fn(K, K) -> bool, i: int, j: int)
+proof fn lemma_ordered_pair<K>(keys: Seq<K>, lt: spec_fn(K, K) -> bool, i: int, j: int)
 	requires
 		0 <= i < j < keys.len(),
 		strict_total_ordering(lt),
@@ -21,11 +21,11 @@ proof fn ordered_pair<K>(keys: Seq<K>, lt: spec_fn(K, K) -> bool, i: int, j: int
 	decreases j - i,
 {
 	if i + 1 < j {
-		ordered_pair(keys, lt, i, j - 1);
+		lemma_ordered_pair(keys, lt, i, j - 1);
 	}
 }
 
-proof fn validated_domain_lookup<K, L: Fn(usize) -> bool, C: Fn(usize) -> Ordering>(
+proof fn lemma_validated_domain_lookup<K, L: Fn(usize) -> bool, C: Fn(usize) -> Ordering>(
 	len: usize, slice: Range<usize>, less: L, cmp: C, keys: Seq<K>, needle: K, lt: spec_fn(K, K) -> bool,
 	result: Option<usize>,
 )
@@ -61,7 +61,7 @@ proof fn validated_domain_lookup<K, L: Fn(usize) -> bool, C: Fn(usize) -> Orderi
 			&&& search::comparison(cmp, j) == Ordering::Less ==> search::comparison(cmp, i) == Ordering::Less
 			&&& search::comparison(cmp, i) == Ordering::Greater ==> search::comparison(cmp, j) == Ordering::Greater
 		} by {
-		ordered_pair(keys, lt, i as int, j as int);
+		lemma_ordered_pair(keys, lt, i as int, j as int);
 	}
 	assert(search::sorted_comparisons(cmp, start, end));
 	if call_ensures(search::find::<C>, (start, end, cmp), result) {

@@ -60,7 +60,7 @@ pub(super) fn encode(target: Address<'_>) -> Result<Vec<u8>, PreSerializeError> 
 		assert forall|p: Seq<u8>| #[trigger] datagram(bytes@ + p) == Some((h, p)) by {
 			UdpHeaderFmt.theorem_serialize_dps_parse_roundtrip(h, p);
 			UdpHeaderFmt.lemma_serialize_equiv(h, p);
-			assert((bytes@ + p)[bytes.len()..] =~= p);
+			assert((bytes@ + p)[bytes.len()..] == p);
 		}
 	}
 	Ok(bytes)

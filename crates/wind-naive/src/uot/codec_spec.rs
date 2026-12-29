@@ -33,7 +33,7 @@ pub open spec fn header_size(tag: PacketTagSpec, domain_len: u8) -> int {
 
 pub open spec fn decode(stream: Seq<u8>) -> Option<(int, PacketHeaderSpec, Seq<u8>)> {
 	match PacketHeaderFmt.spec_parse(stream) {
-		Some((n, header)) => match PayloadFmt::spec(header.length).spec_parse(stream.skip(n)) {
+		Some((n, header)) => match PayloadFmt::spec(header.length).spec_parse(stream[n..]) {
 			Some((k, data)) => Some((n + k, header, data)),
 			None => None,
 		},
@@ -44,19 +44,19 @@ pub open spec fn decode(stream: Seq<u8>) -> Option<(int, PacketHeaderSpec, Seq<u
 // The reader asks for one type byte, the optional domain length, and exactly
 // the rest of the header before allocating the payload.
 pub open spec fn staged_decode(stream: Seq<u8>) -> Option<(int, PacketHeaderSpec, Seq<u8>)> {
-	match PacketTagFmt.spec_parse(stream.take(1)) {
+	match PacketTagFmt.spec_parse(stream[..1]) {
 		Some((tag_len, tag)) if tag_len == 1 && stream.len() >= 2 => {
 			let size = header_size(tag, stream[1]);
 			if size > stream.len() {
 				None
 			} else {
-				match PacketHeaderFmt.spec_parse(stream.take(size)) {
+				match PacketHeaderFmt.spec_parse(stream[..size]) {
 					Some((n, header)) if n == size => {
 						let end = size + header.length as int;
 						if end > stream.len() {
 							None
 						} else {
-							match PayloadFmt::spec(header.length).spec_parse(stream.subrange(size, end)) {
+							match PayloadFmt::spec(header.length).spec_parse(stream[size..end]) {
 								Some((k, data)) if k == header.length => Some((end, header, data)),
 								_ => None,
 							}
@@ -75,7 +75,7 @@ proof fn header_prefix(h: PacketHeaderSpec, tail: Seq<u8>)
 	ensures ({
 		let head = PacketHeaderFmt.spec_serialize(h);
 		let stream = head + tail;
-		&&& PacketTagFmt.spec_parse(stream.take(1)) == Some((1, h.tag))
+		&&& PacketTagFmt.spec_parse(stream[..1]) == Some((1, h.tag))
 		&&& header_size(h.tag, stream[1]) == head.len()
 	}),
 {
@@ -91,7 +91,7 @@ proof fn header_prefix(h: PacketHeaderSpec, tail: Seq<u8>)
 	reveal(PacketTag::into_structural);
 	PacketTagFmt.lemma_serialize_len(h.tag);
 	PacketTagFmt.theorem_serialize_parse_roundtrip(h.tag);
-	assert(stream.take(1) =~= PacketTagFmt.spec_serialize(h.tag));
+	assert(stream[..1] == PacketTagFmt.spec_serialize(h.tag));
 	PacketHeaderFmt.lemma_serialize_len(h);
 	reveal(<PacketHeaderFmt as SpecByteLen>::byte_len);
 	reveal(<PacketHeaderHostFmt as SpecByteLen>::byte_len);
@@ -120,13 +120,13 @@ proof fn packet_prefix(header: PacketHeaderSpec, data: Seq<u8>, tail: Seq<u8>)
 	PacketHeaderFmt.theorem_serialize_dps_parse_roundtrip(header, data + tail);
 	PacketHeaderFmt.lemma_serialize_equiv(header, data + tail);
 	PacketHeaderFmt.lemma_serialize_len(header);
-	assert(stream =~= prefix + (data + tail));
-	assert(stream.skip(prefix.len() as int) =~= data + tail);
-	assert((data + tail).take(data.len() as int) =~= data);
+	assert(stream == prefix + (data + tail));
+	assert(stream[prefix.len()..] == data + tail);
+	assert((data + tail)[..data.len()] == data);
 	header_prefix(header, data + tail);
-	assert(stream.take(prefix.len() as int) =~= prefix);
-	assert(stream.subrange(prefix.len() as int, prefix.len() as int + data.len()) =~= data);
-	assert(data.take(data.len() as int) =~= data);
+	assert(stream[..prefix.len()] == prefix);
+	assert(stream[prefix.len()..prefix.len() + data.len()] == data);
+	assert(data[..data.len()] == data);
 	PacketHeaderFmt.theorem_serialize_parse_roundtrip(header);
 	reveal(<PayloadFmt as SpecParser>::spec_parse);
 }

@@ -10,7 +10,7 @@ pub(crate) proof fn varint_layout(bytes: Seq<u8>)
 			&&& n <= bytes.len()
 			&&& n == crate::varint::encoded_width(bytes[0])
 			&&& p.first == bytes[0]
-			&&& suffix == bytes.subrange(1, n)
+			&&& suffix == bytes[1..n]
 		},
 		None => bytes.len() == 0 || bytes.len() < crate::varint::encoded_width(bytes[0]),
 	},
@@ -22,7 +22,7 @@ pub(crate) proof fn varint_layout(bytes: Seq<u8>)
 	if bytes.len() > 0 {
 		let n = crate::varint::encoded_width(bytes[0]);
 		if bytes.len() >= n {
-			assert(bytes[1..].take(n - 1) =~= bytes.subrange(1, n));
+			assert(bytes[1..][..n - 1] == bytes[1..n]);
 		}
 	}
 }

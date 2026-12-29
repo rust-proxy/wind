@@ -1,10 +1,12 @@
 //! Vest owns all section boundaries. Fixed-width rows inside sections are
 //! padding-free, alignment-one records, so even an odd offset is valid.
-#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
 use vest_lib::prelude::{Parser, Prepare, SerializerExt};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U32};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::GeoDataError;
+
+mod rows;
+pub(crate) use rows::{Category, Country, DirectoryRow, Instruction, Operand, Text};
 
 include!(concat!(env!("OUT_DIR"), "/snapshot.rs"));
 pub(crate) use generated::*;
@@ -64,14 +66,6 @@ impl<'a> Section<'a> {
 	pub fn text(&self) -> Result<&'a str, GeoDataError> {
 		std::str::from_utf8(self.data).map_err(invalid)
 	}
-}
-
-// Byte offsets are relative to a single block's UTF-8 pool.
-#[derive(Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-pub struct Text {
-	pub start: U32,
-	pub end: U32,
 }
 
 impl Text {

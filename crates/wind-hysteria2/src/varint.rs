@@ -62,7 +62,7 @@ pub fn decode(input: &[u8]) -> Option<(usize, u64)> {
 			1 <= i <= n <= 8,
 			n == encoded_width(input[0]),
 			n <= input.len(),
-			suffix@ == input@.subrange(1, n as int),
+			suffix@ == input@[1..n],
 			value == prefix(input@, i as int),
 			value < limit(i as int),
 		decreases n - i,

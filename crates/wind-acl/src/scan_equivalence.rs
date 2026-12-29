@@ -45,9 +45,9 @@ pub(crate) proof fn joined(a: Seq<IrRule>, b: Seq<IrRule>, s: int, t: Check, f: 
         let (hit, next) = t(r.matches, s);
         let z = if hit { f(r.verdict, next) } else { (Resolution::Fallthrough, next) };
         assert((a+b)[0] == r);
-        assert((a+b).drop_first() =~= a.drop_first()+b);
+        assert((a+b).drop_first() == a.drop_first()+b);
         if z.0 is Fallthrough { joined(a.drop_first(), b, z.1, t, f); }
-    } else { assert(a+b =~= b); }
+    } else { assert(a+b == b); }
 }
 
 proof fn skip_misses(rs: Seq<IrRule>, s: int, t: Check, f: Apply)
@@ -89,6 +89,11 @@ proof fn scan_static(rs: Seq<IrRule>, s: int, t: Check, f: Apply, h: spec_fn(IrR
                 assert forall|i: int| 0 <= i < rs.len() implies !h(#[trigger] rs[i]) by {
                     if i > 0 { assert(tail[i - 1] == rs[i]); }
                 }
+            }
+            assert forall|i: int, n: int| 0 <= i < tail.len() implies
+                #[trigger] t(tail[i].matches, n) == (h(tail[i]), n) by {
+                assert(tail[i] == rs[i + 1]);
+                assert(t(rs[i + 1].matches, n) == (h(rs[i + 1]), n));
             }
             scan_static(tail, s, t, f, h, z);
         }
@@ -133,9 +138,9 @@ proof fn one_block(run: Seq<IrRule>, r: IrRule, old: Seq<NamedSet>, new: Seq<Nam
     reveal_with_fuel(scan, 2);
     let t = check(old, p, e);
     let u = check(new, p, e);
-    assert(seq![r].drop_first() =~= Seq::<IrRule>::empty());
+    assert(seq![r].drop_first() == Seq::<IrRule>::empty());
     if run.len() == 1 && r == run[0] {
-        assert(run.drop_first() =~= Seq::<IrRule>::empty());
+        assert(run.drop_first() == Seq::<IrRule>::empty());
         extension(r.matches, old, new, p, e, s);
         assert(same(a(r.verdict, t(r.matches, s).1), b(r.verdict, t(r.matches, s).1)));
         assert(same(scan(run, s, t, a), scan(seq![r], s, u, b)));
@@ -196,28 +201,28 @@ pub(crate) proof fn scan_equivalent(src: Seq<IrRule>, dst: Seq<IrRule>, cuts: Se
     ensures same(scan(src, s, check(old, p, e), a), scan(dst, s, check(new, p, e), b)),
 {
     scan_from(src, dst, cuts, old, new, maps, p, e, ports, s, a, b, permit, 0);
-    assert(src.skip(0) =~= src);
-    assert(dst.skip(0) =~= dst);
+    assert(src[0..] == src);
+    assert(dst[0..] == dst);
 }
 
 proof fn scan_from(src: Seq<IrRule>, dst: Seq<IrRule>, cuts: Seq<int>, old: Seq<NamedSet>,
     new: Seq<NamedSet>, maps: Seq<VerdictMap>, p: Test, e: Effect, ports: Ports, s: int, a: Apply, b: Apply, permit: Permit, i: int)
     requires partition(src, dst, cuts, old, new, maps), old.is_prefix_of(new), valid_matches(src, old), 0 <= i <= dst.len(),
         port_context(p, ports), applies(src, a, b), terminals(a, b), allows(src, permit), expands(maps, ports, b, permit),
-    ensures same(scan(src.skip(cuts[i]), s, check(old, p, e), a), scan(dst.skip(i), s, check(new, p, e), b)),
+    ensures same(scan(src[cuts[i]..], s, check(old, p, e), a), scan(dst[i..], s, check(new, p, e), b)),
     decreases dst.len()-i,
 {
     if i < dst.len() {
-        let run = src.subrange(cuts[i], cuts[i + 1]);
+        let run = src[cuts[i]..cuts[i + 1]];
         let r = dst[i];
         assert forall|j: int| 0 <= j < run.len() implies (#[trigger] run[j]) == src[cuts[i]+j] by {};
         one_block(run, r, old, new, maps, p, e, ports, s, a, b, permit);
         let x = scan(run, s, check(old, p, e), a);
         let y = scan(seq![r], s, check(new, p, e), b);
-        joined(run, src.skip(cuts[i + 1]), s, check(old, p, e), a);
-        joined(seq![r], dst.skip(i + 1), s, check(new, p, e), b);
-        assert(run+src.skip(cuts[i + 1]) =~= src.skip(cuts[i]));
-        assert(seq![r]+dst.skip(i + 1) =~= dst.skip(i));
+        joined(run, src[cuts[i + 1]..], s, check(old, p, e), a);
+        joined(seq![r], dst[i + 1..], s, check(new, p, e), b);
+        assert(run+src[cuts[i + 1]..] == src[cuts[i]..]);
+        assert(seq![r]+dst[i + 1..] == dst[i..]);
         if x.0 is Fallthrough { scan_from(src, dst, cuts, old, new, maps, p, e, ports, x.1, a, b, permit, i + 1); }
     }
 }

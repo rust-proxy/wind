@@ -6,10 +6,10 @@ use vstd::prelude::*;
 /* Upload negotiation now caps the client's sending rate using the authenticated server response.
  * Origin Rust: <none; new executable code>
  */
-#[cfg_attr(verus_only, verus_spec(result =>
-	ensures match server_rx {
-		None => result == 0,
-		Some(rx) => if rx == 0 || local_tx <= rx { result == local_tx } else { result == rx },
+#[cfg_attr(verus_only, verus_spec(
+	returns match server_rx {
+		None => 0,
+		Some(rx) => if rx == 0 || local_tx <= rx { local_tx } else { rx },
 	},
 ))]
 pub(crate) fn negotiated_upload(local_tx: u64, server_rx: Option<u64>) -> u64 {

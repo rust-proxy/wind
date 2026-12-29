@@ -18,7 +18,7 @@ pub(crate) open spec fn canonical(ranges: Seq<Interval>) -> bool {
 		0 <= i < j < ranges.len() ==> ranges[i].1 + 1 < ranges[j].0
 }
 
-proof fn covers_push(s: Seq<Interval>, r: Interval, ip: Address)
+proof fn lemma_covers_push(s: Seq<Interval>, r: Interval, ip: Address)
 	ensures covers(s.push(r), ip) == (covers(s, ip) || r.0 <= ip <= r.1),
 {
 	if covers(s.push(r), ip) {
@@ -32,7 +32,7 @@ proof fn covers_push(s: Seq<Interval>, r: Interval, ip: Address)
 	lemma_seq_contains_after_push(s, r, r);
 }
 
-proof fn permutation_preserves_coverage(input: Seq<Interval>, sorted: Seq<Interval>)
+proof fn lemma_permutation_preserves_coverage(input: Seq<Interval>, sorted: Seq<Interval>)
 	requires input.to_multiset() == sorted.to_multiset(),
 	ensures
 		forall|r: Interval| #[trigger] sorted.contains(r) == input.contains(r),
@@ -90,7 +90,7 @@ pub(crate) open spec fn country_slice<F: Fn(usize) -> Interval>(read: F, start: 
 	Seq::new((end - start) as nat, |k: int| decoded(read, (start + k) as usize))
 }
 
-proof fn scan_membership<F: Fn(usize) -> Interval>(read: F, start: usize, end: usize, ip: Address)
+proof fn lemma_scan_membership<F: Fn(usize) -> Interval>(read: F, start: usize, end: usize, ip: Address)
 	requires start <= end,
 	ensures covers(country_slice(read, start, end), ip) == (exists|i: usize| start <= i < end
 		&& (#[trigger] decoded(read, i)).0 <= ip <= decoded(read, i).1),
@@ -108,7 +108,7 @@ proof fn scan_membership<F: Fn(usize) -> Interval>(read: F, start: usize, end: u
 	}
 }
 
-proof fn merged_country_lookup<F: Fn(usize) -> Interval>(
+proof fn lemma_merged_country_lookup<F: Fn(usize) -> Interval>(
 	input: Vec<Interval>, merged: Vec<Interval>, read: F, start: usize, end: usize, ip: Address,
 	validation: Result<(), super::RangeError<Address>>, found: bool,
 )

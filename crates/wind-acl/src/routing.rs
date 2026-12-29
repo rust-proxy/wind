@@ -158,7 +158,7 @@ fn eval_chain<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
     let ghost apply = apply_at(*rs,(fuel-1) as nat,test,ports);
     let ghost pending = scan(rules@,env.state(),test,apply);
     proof {
-        assert(rules@.skip(0) =~= rules@);
+        assert(rules@[0..] == rules@);
         reveal_with_fuel(chain_result, 2);
         assert(pending == chain_result(*rs,chain,fuel as nat,env.state(),test,ports));
     }
@@ -167,14 +167,14 @@ fn eval_chain<'a, F: Fn(Leaf<'a>) -> bool, O: PredicateOracle>(
         invariant
             i <= rules.len(),
             env.effect() == old(env).effect(),
-            scan(rules@.skip(i as int),env.state(),test,apply) == pending,
+            scan(rules@[i..],env.state(),test,apply) == pending,
         decreases rules.len() - i,
     {
         let rule = &rules[i];
         let ghost state = env.state();
         proof {
-            assert(rules@.skip(i as int).first() == *rule);
-            assert(rules@.skip(i as int).drop_first() =~= rules@.skip(i+1));
+            assert(rules@[i..].first() == *rule);
+            assert(rules@[i..].drop_first() == rules@[i + 1..]);
             assert(matches::valid(rule.matches,rs.sets.len() as int));
         }
         if matches::evaluate(&rule.matches,&rs.sets,typed,env) {

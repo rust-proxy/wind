@@ -1,9 +1,6 @@
-#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
-use zerocopy::{
-	FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-	byteorder::little_endian::{U32, U128},
-};
+use zerocopy::byteorder::little_endian::{U32, U128};
 
+pub(crate) use crate::wire::{Category, Country};
 use crate::{
 	GeoDataError,
 	wire::{self, Text, section, size},
@@ -70,33 +67,6 @@ pub struct RangeV4 {
 pub struct RangeV6 {
 	pub start: u128,
 	pub end: u128,
-}
-
-// The public builder types above never double as on-disk records.
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-pub(crate) struct Category {
-	pub name: Text,
-	pub attr_start: U32,
-	pub attr_len: U32,
-	pub exact_start: U32,
-	pub exact_len: U32,
-	pub suffix_start: U32,
-	pub suffix_len: U32,
-	pub keyword_start: U32,
-	pub keyword_len: U32,
-	pub regex_start: U32,
-	pub regex_len: U32,
-}
-
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-pub(crate) struct Country {
-	pub name: Text,
-	pub v4_start: U32,
-	pub v4_len: U32,
-	pub v6_start: U32,
-	pub v6_len: U32,
 }
 
 // Each list has one terminal offset, even when empty. Subranges share

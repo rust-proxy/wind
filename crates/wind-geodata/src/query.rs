@@ -130,26 +130,29 @@ fn check_domain_order(v: &Strings<'_>, slice: Range<usize>, what: &str) -> Resul
 	})
 }
 
-vstd::prelude::verus! {
+#[cfg(verus_only)]
+verus! {
 
 spec fn ascending_at<F: Fn(usize) -> bool>(less: F, i: int) -> bool {
 	call_ensures(less, (i as usize,), true)
 }
 
-spec fn comparable<F: Fn(usize) -> bool>(less: F, len: usize) -> bool {
-	&&& forall|i: usize| 0 < i < len ==> #[trigger] call_requires(less, (i,))
-	&&& forall|i: usize| 0 < i < len && #[trigger] call_ensures(less, (i,), false) ==> !call_ensures(less, (i,), true)
+spec fn comparable<F: Fn(usize) -> bool>(less: F, start: usize, end: usize) -> bool {
+	&&& forall|i: usize| start < i < end ==> #[trigger] call_requires(less, (i,))
+	&&& forall|i: usize| start < i < end && #[trigger] call_ensures(less, (i,), false) ==> !call_ensures(less, (i,), true)
 }
 
 spec fn strictly_ascending<F: Fn(usize) -> bool>(less: F, start: usize, end: usize) -> bool {
 	forall|i: int| start < i < end ==> #[trigger] ascending_at(less, i)
 }
 
+}
+
 // The comparator reads keys i-1 and i from the same borrowed offset table.
-fn check_ascending<F: Fn(usize) -> bool>(_len: usize, slice: Range<usize>, less: F) -> (result: Result<(), usize>)
+#[cfg_attr(verus_only, verus_spec(result =>
 	requires
 		slice.start <= slice.end <= _len,
-		comparable(less, _len),
+		comparable(less, slice.start, slice.end),
 	ensures
 		result.is_ok() == strictly_ascending(less, slice.start, slice.end),
 		result matches Err(i) ==> {
@@ -157,21 +160,22 @@ fn check_ascending<F: Fn(usize) -> bool>(_len: usize, slice: Range<usize>, less:
 			&&& strictly_ascending(less, slice.start, i)
 			&&& !ascending_at(less, i as int)
 		},
-{
-	for i in slice.start..slice.end
+))]
+fn check_ascending<F: Fn(usize) -> bool>(_len: usize, slice: Range<usize>, less: F) -> Result<(), usize> {
+	#[cfg_attr(verus_only, verus_spec(
 		invariant
 			slice.start <= i <= slice.end <= _len,
-			comparable(less, _len),
+			comparable(less, slice.start, slice.end),
 			strictly_ascending(less, slice.start, i),
-	{
+	))]
+	for i in slice.start..slice.end {
 		if i > slice.start && !less(i) {
-			assert(!ascending_at(less, i as int));
+			#[cfg(verus_only)]
+			proof! { assert(!ascending_at(less, i as int)); }
 			return Err(i);
 		}
 	}
 	Ok(())
-}
-
 }
 
 /// One host shared across GeoSite rules. Normalization is lazy so other

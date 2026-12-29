@@ -82,7 +82,7 @@ proof fn minimum(best: Option<(Key, Instant)>, visits: Seq<(Key, Instant)>)
             _ => Some(next),
         };
         minimum(winner, visits.drop_first());
-        assert(visits =~= seq![next] + visits.drop_first());
+        assert(visits == seq![next] + visits.drop_first());
     }
 }
 
@@ -135,7 +135,7 @@ proof fn capacity_step(groups: Table, incoming: Key, capacity: nat, order: Seq<K
 {
     if !groups.contains_key(incoming) && groups.dom().len() == capacity {
         if order.len() == 0 {
-            assert(order.to_set() =~= Set::empty());
+            assert(order.to_set() == Set::empty());
         }
         let visits = updates(groups, order);
         minimum(None, visits);
@@ -149,7 +149,7 @@ proof fn capacity_step(groups: Table, incoming: Key, capacity: nat, order: Seq<K
             let i = order.index_of(k);
             assert(visits[i] == (k, groups[k].updated));
         }
-        assert(groups.remove(victim).dom() =~= groups.dom().remove(victim));
+        assert(groups.remove(victim).dom() == groups.dom().remove(victim));
     }
 }
 
@@ -230,7 +230,7 @@ proof fn reuse_after_capacity(
     let evicted = make_room(groups, incoming, capacity, order);
     let before_reuse = after_admission(evicted, incoming, admitted);
     if admitted.is_some() {
-        assert(before_reuse.dom() =~= evicted.dom().insert(incoming));
+        assert(before_reuse.dom() == evicted.dom().insert(incoming));
     }
     capacity_step(before_reuse, oldest(groups, order), capacity, next_order);
 }
@@ -262,7 +262,7 @@ fn open_vacant(total: u8) -> (slots: FragmentSlots)
         matches_history(slots.parts@, Seq::empty()),
 {
     let slots = FragmentSlots::new(total);
-    assert(slots.parts@ =~= empty_parts(total));
+    assert(slots.parts@ == empty_parts(total));
     slots
 }
 
@@ -283,7 +283,7 @@ fn accept(
             0 <= i < final(slots).parts.len() ==> latest(history.push((id, bytes)), i).is_some()),
 {
     let complete = slots.insert(id, bytes);
-    assert(history.push((id, bytes)).drop_last() =~= history);
+    assert(history.push((id, bytes)).drop_last() == history);
     let ghost next = history.push((id, bytes));
     assert(matches_history(slots.parts@, next));
     assert forall|i: int| 0 <= i < slots.parts.len() implies #[trigger] latest(next, i)
@@ -306,7 +306,7 @@ fn deliver(slots: FragmentSlots, Ghost(history): Ghost<Seq<Arrival>>) -> (packet
 {
     proof {
         super::spec::lemma_empty_slots(slots.parts@, slots.parts@.len());
-        assert(slots.parts@ =~= Seq::new(slots.parts@.len(), |i: int| latest(history, i)));
+        assert(slots.parts@ == Seq::new(slots.parts@.len(), |i: int| latest(history, i)));
         assert forall|i: int| 0 <= i < slots.parts.len() implies (#[trigger] latest(
             history,
             i,

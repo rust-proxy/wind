@@ -1,7 +1,6 @@
 //! Acyclic, short-circuit decision programs. The last instruction is the
 //! entry point. Every edge points to an earlier instruction or to a terminal
 //! (0 = miss, 1 = hit), so evaluation needs neither recursion nor a stack.
-#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
 
 use std::{ops::Range, sync::Arc};
 

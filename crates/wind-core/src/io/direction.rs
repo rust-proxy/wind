@@ -106,11 +106,11 @@ impl CopyDirection {
                 Some(Ok(n)) => n,
             };
             if length > self.buffer.len() { return Err(I::fault(Fault::InvalidCount)); }
-            let ghost bytes = self.buffer@.take(length as int);
+            let ghost bytes = self.buffer@[..length];
             self.read = Ghost(self.read@ + bytes);
             self.events = Ghost(Events { read: Some(bytes), ..self.events@ });
             if length == 0 {
-                assert(bytes =~= Seq::<u8>::empty());
+                assert(bytes == Seq::<u8>::empty());
                 self.eof = Ghost(true);
                 self.phase = Phase::ShuttingDown;
             } else {
@@ -122,7 +122,7 @@ impl CopyDirection {
         match self.phase {
             Phase::Writing { position, length } => {
                 let offer = &self.buffer[position..length];
-                assert(offer@ =~= self.read@.skip(self.written@.len() as int));
+                assert(offer@ == self.read@[self.written@.len()..]);
                 self.events = Ghost(Events { write: Some((offer@, 0)), ..self.events@ });
                 let n = match io.write(offer) {
                     None => return Ok(progress),
@@ -132,12 +132,12 @@ impl CopyDirection {
                 if n == 0 { return Err(I::fault(Fault::ZeroWrite)); }
                 if n > offer.len() { return Err(I::fault(Fault::InvalidCount)); }
                 let ghost previous = self.written@;
-                self.written = Ghost(previous + offer@.take(n as int));
+                self.written = Ghost(previous + offer@[..n]);
                 self.events = Ghost(Events { write: Some((offer@, n as nat)), ..self.events@ });
                 let next = position + n;
                 self.transferred = advance_count(self.transferred, n, Ghost(previous.len()));
                 proof {
-                    assert(self.read@ =~= self.written@ + self.buffer@.subrange(next as int,length as int));
+                    assert(self.read@ =~= self.written@ + self.buffer@[next..length]);
                 }
                 self.phase = if next == length { Phase::Reading } else { Phase::Writing { position: next, length } };
                 progress = true;
@@ -166,7 +166,7 @@ impl CopyDirection {
             Phase::Reading => !self.eof@ && self.written@ == self.read@,
             Phase::Writing {position, length} =>
                 !self.eof@ && position < length <= self.buffer.len()
-                    && self.read@ == self.written@ + self.buffer@.subrange(position as int,length as int),
+                    && self.read@ == self.written@ + self.buffer@[position..length],
             Phase::ShuttingDown | Phase::Done => self.eof@ && self.written@ == self.read@,
         }
     }
@@ -197,8 +197,8 @@ impl CopyDirection {
         &&& match after.events@.write {
             Some((offer, accepted)) => {
                 &&& accepted <= offer.len()
-                &&& offer == after.read@.skip(before.written@.len() as int)
-                &&& after.written@ == before.written@ + offer.take(accepted as int)
+                &&& offer == after.read@[before.written@.len()..]
+                &&& after.written@ == before.written@ + offer[..accepted]
             },
             None => after.written@ == before.written@,
         }

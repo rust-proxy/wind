@@ -13,7 +13,7 @@ verify = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [dependencies]
-vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
+vstd = { workspace = true, features = ["alloc"] }
 
 # Wind framework
 wind-rule.workspace = true

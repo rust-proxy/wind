@@ -129,13 +129,13 @@ fn fold_next(rules: &mut [IrRule], i: usize, skip_ports_until: &mut usize, sets:
     requires i < old(rules).len(), initial.is_prefix_of(old(sets)@),
     ensures
         i < result.1 <= old(rules).len() == final(rules).len(),
-        final(rules)@.skip(result.1 as int) == old(rules)@.skip(result.1 as int),
+        final(rules)@[result.1..] == old(rules)@[result.1..],
         old(sets)@.is_prefix_of(final(sets)@), old(maps)@.is_prefix_of(final(maps)@),
-        block(old(rules)@.subrange(i as int, result.1 as int), result.0, initial, final(sets)@, final(maps)@),
+        block(old(rules)@[i..result.1], result.0, initial, final(sets)@, final(maps)@),
 {
     let j = bucket_end(rules, i);
     if j - i >= 2 {
-        let ghost input = rules@.subrange(i as int, j as int);
+        let ghost input = rules@[i..j];
         proof {
             assert forall|k: int| 0 <= k < input.len() implies same_bucket(input[0], #[trigger] input[k]) by {
                 assert(input[k] == rules@[i + k]);
@@ -147,7 +147,7 @@ fn fold_next(rules: &mut [IrRule], i: usize, skip_ports_until: &mut usize, sets:
                 assert forall|k: int| 0 <= k < input.len() implies
                     truth((#[trigger] input[k]).matches, initial, p) == truth(input[k].matches, old(sets)@, p) by {};
             }
-            assert(rules@.skip(j as int) =~= old(rules)@.skip(j as int));
+            assert(rules@[j..] == old(rules)@[j..]);
         }
         return (rule, j);
     }
@@ -156,7 +156,7 @@ fn fold_next(rules: &mut [IrRule], i: usize, skip_ports_until: &mut usize, sets:
         if k - i >= 2 {
             match crate::port_map::try_port_vmap(&mut rules[i..k], maps) {
                 Ok(rule) => {
-                    assert(rules@.skip(k as int) =~= old(rules)@.skip(k as int));
+                    assert(rules@[k..] == old(rules)@[k..]);
                     return (rule, k);
                 }
                 Err(skip) => *skip_ports_until = i + skip,
@@ -165,7 +165,7 @@ fn fold_next(rules: &mut [IrRule], i: usize, skip_ports_until: &mut usize, sets:
     }
     let mut rule = IrRule { matches: Match::Always, stmts: Vec::new(), verdict: Verdict::Return };
     std::mem::swap(&mut rule, &mut rules[i]);
-    assert(rules@.skip(i + 1) =~= old(rules)@.skip(i + 1));
+    assert(rules@[i + 1..] == old(rules)@[i + 1..]);
     (rule, i + 1)
 }
 
@@ -177,27 +177,27 @@ proof fn append_block(
 )
     requires
         0 <= i < end <= orig.len(),
-        partition(orig.take(i), out, cuts, initial, old_sets, old_maps),
+        partition(orig[..i], out, cuts, initial, old_sets, old_maps),
         old_sets.is_prefix_of(sets), old_maps.is_prefix_of(maps),
-        block(orig.subrange(i, end), rule, initial, sets, maps),
-    ensures partition(orig.take(end), out.push(rule), cuts.push(end), initial, sets, maps),
+        block(orig[i..end], rule, initial, sets, maps),
+    ensures partition(orig[..end], out.push(rule), cuts.push(end), initial, sets, maps),
 {
-    let src = orig.take(end);
+    let src = orig[..end];
     let next = out.push(rule);
     let ends = cuts.push(end);
     assert forall|j: int| 0 <= j < next.len() implies 0 <= (#[trigger] ends[j]) < ends[j+1] <= src.len() by {
         if j < out.len() { assert(cuts[j+1] <= i); }
     }
     assert forall|j: int| 0 <= j < next.len() implies
-        block(src.subrange(ends[j], ends[j+1]), #[trigger] next[j], initial, sets, maps) by {
+        block(src[ends[j]..ends[j + 1]], #[trigger] next[j], initial, sets, maps) by {
         if j < out.len() {
-            let run = orig.take(i).subrange(cuts[j], cuts[j+1]);
+            let run = orig[..i][cuts[j]..cuts[j + 1]];
             assert(block(run, out[j], initial, old_sets, old_maps));
-            assert(run =~= src.subrange(ends[j], ends[j+1]));
+            assert(run == src[ends[j]..ends[j + 1]]);
             extend_block(run, out[j], initial, old_sets, old_maps, sets, maps);
         } else {
             assert(cuts[j] == i);
-            assert(src.subrange(i, end) =~= orig.subrange(i, end));
+            assert(src[i..end] == orig[i..end]);
         }
     }
 }
@@ -216,9 +216,9 @@ fn optimize_rules(mut rules: Vec<IrRule>, sets: &mut Vec<NamedSet>, maps: &mut V
     let mut i = 0;
     while i < rules.len()
         invariant
-            i <= rules.len() == orig.len(), orig.skip(i as int) == rules@.skip(i as int),
+            i <= rules.len() == orig.len(), orig[i..] == rules@[i..],
             old(sets)@.is_prefix_of(sets@), old(maps)@.is_prefix_of(maps@),
-            partition(orig.take(i as int), out@, cuts, initial, sets@, maps@),
+            partition(orig[..i], out@, cuts, initial, sets@, maps@),
         decreases rules.len() - i,
     {
         let ghost before = rules@;
@@ -226,9 +226,9 @@ fn optimize_rules(mut rules: Vec<IrRule>, sets: &mut Vec<NamedSet>, maps: &mut V
         let ghost old_maps = maps@;
         let (rule, end) = fold_next(&mut rules, i, &mut skip_ports_until, sets, maps, Ghost(initial));
         proof {
-            assert(before.subrange(i as int, end as int) =~= orig.subrange(i as int, end as int));
-            assert(before.skip(end as int) =~= before.skip(i as int).skip(end - i));
-            assert(orig.skip(end as int) =~= orig.skip(i as int).skip(end - i));
+            assert(before[i..end] == orig[i..end]);
+            assert(before[end..] == before[i..][end - i..]);
+            assert(orig[end..] == orig[i..][end - i..]);
             append_block(orig, i as int, end as int, out@, cuts, rule, initial, old_sets, sets@, old_maps, maps@);
             cuts = cuts.push(end as int);
         }
@@ -236,7 +236,7 @@ fn optimize_rules(mut rules: Vec<IrRule>, sets: &mut Vec<NamedSet>, maps: &mut V
         i = end;
     }
     proof {
-        assert(orig.take(i as int) =~= orig);
+        assert(orig[..i] == orig);
         assert(partition(orig, out@, cuts, initial, sets@, maps@));
     }
     (out, Ghost(cuts))

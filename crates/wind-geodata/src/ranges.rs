@@ -1,11 +1,9 @@
 //! GeoIP interval algorithms, instantiated at the native address width.
-use vstd::prelude::*;
 
-verus! {
-	pub(crate) enum RangeError<T> {
-		Inverted(T, T),
-		Overlap(T, T),
-	}
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
+pub(crate) enum RangeError<T> {
+	Inverted(T, T),
+	Overlap(T, T),
 }
 
 impl<T: std::fmt::Display> RangeError<T> {

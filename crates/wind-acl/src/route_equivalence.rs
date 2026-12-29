@@ -130,8 +130,8 @@ impl Comparison<'_> {
             assert(old == new);
             folds::unchanged(old.rules@,a.sets@,b.sets@,self.typed,self.effect,s,f,g);
         }
-        assert(folds::check(a.sets@,self.typed,self.effect) =~= self.test(a));
-        assert(folds::check(b.sets@,self.typed,self.effect) =~= self.test(b));
+        assert(folds::check(a.sets@,self.typed,self.effect) == self.test(a));
+        assert(folds::check(b.sets@,self.typed,self.effect) == self.test(b));
     }
 
     proof fn verdict_agrees(self, v: Verdict, depth: nat, s: int)

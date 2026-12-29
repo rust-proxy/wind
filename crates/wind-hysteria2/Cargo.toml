@@ -18,7 +18,7 @@ client = ["dep:bytes", "dep:eyre", "dep:h3", "dep:http", "dep:quinn-congestions"
 
 [dependencies]
 vest_lib = { workspace = true, features = ["alloc"] }
-vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
+vstd = { workspace = true, features = ["alloc"] }
 bytes = { version = "1", optional = true }
 eyre = { version = "0.6", optional = true }
 h3 = { version = "0.0.8", optional = true }

@@ -52,7 +52,7 @@ wind-quic.workspace = true
 
 # Pin the generator and runtime together for 32-bit TUIC targets.
 vest_lib.workspace = true
-vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false, features = ["alloc"] }
+vstd = { workspace = true, features = ["alloc"] }
 
 # Async
 async-trait = "0.1"

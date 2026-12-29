@@ -15,7 +15,7 @@ use crate::udp::{
 verus! {
 
 spec fn expected<A>(plan: &DatagramPlan<A>, i: int) -> Seq<u8> {
-    plan.payload@.subrange(plan.boundary(i), plan.boundary(i + 1))
+    plan.payload@[plan.boundary(i)..plan.boundary(i + 1)]
 }
 
 proof fn join_planned_slots<A>(plan: &DatagramPlan<A>, parts: Seq<Option<Bytes>>, n: nat)
@@ -64,7 +64,7 @@ fn planned_roundtrip<'a, A>(
             exists|id: int| 0 <= id < plan.total && (#[trigger] slots.parts@[id]).is_none(),
             forall|id: int| 0 <= id < plan.total ==> {
                 let part = #[trigger] slots.parts@[id];
-                &&& part.is_some() == order@.take(pos as int).contains(id as u8)
+                &&& part.is_some() == order@[..pos].contains(id as u8)
                 &&& part matches Some(b) ==> b@ == expected(plan, id)
             },
             target == (if slots.parts@[0].is_some() { plan.target } else { placeholder }),
@@ -85,8 +85,8 @@ fn planned_roundtrip<'a, A>(
         let bytes = vstd::slice::slice_to_vec(fragment.payload);
         let complete = slots.insert(fragment.id, bytes);
         proof {
-            let prefix = order@.take(pos as int);
-            assert(order@.take(pos + 1) =~= prefix.push(id));
+            let prefix = order@[..pos];
+            assert(order@[..pos + 1] == prefix.push(id));
             assert forall|i: int| 0 <= i < plan.total implies {
                 let part = #[trigger] slots.parts@[i];
                 &&& part.is_some() == prefix.push(id).contains(i as u8)
@@ -108,7 +108,7 @@ fn planned_roundtrip<'a, A>(
         pos += 1;
     }
     proof {
-        assert(order@.take(pos as int) =~= order@);
+        assert(order@[..pos] == order@);
         let missing = choose|i: int| 0 <= i < plan.total && (#[trigger] slots.parts@[i]).is_none();
         assert(order@.contains(missing as u8));
     }

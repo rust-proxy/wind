@@ -134,6 +134,26 @@ If a check cannot run because of the platform, toolchain, network, native
 library, privileges, or an external service, state exactly what ran and what
 remains unverified.
 
+## Verus
+
+- Attach contracts and loop invariants to the production Rust with
+  `#[cfg_attr(verus_only, verus_spec(...))]`. Gate proof-only imports, modules,
+  `proof!` and `proof_decl!` with `#[cfg(verus_only)]`. Reserve `verus!` for
+  models, lemmas and syntax the attribute macros cannot express.
+- Use `returns` for an exact result of the same type, `ensures` for other
+  guarantees, and `requires` only for facts the caller can establish. Prefer
+  `seq[lo..hi]` and `==` in specs. Keep explicit extensional equality when
+  verification needs it. Prefix reusable proof functions with `lemma_`.
+- Preserve executable behavior and existing `Origin Rust:` comments. When a
+  verifier limitation forces a Rust rewrite, place the reason and original
+  code in a block comment immediately above the replacement.
+- Keep external models narrow. Record the unverified operation and its caller
+  obligations in [VERSU.md](VERSU.md). Never bypass a failed obligation with
+  `assume`, `admit`, a new external body or a weaker postcondition.
+- Run [the verification command](VERSU.md#running-the-verifier) on both target
+  widths and run ordinary Rust tests to check the code after proof erasure.
+  Review trigger warnings and the executable diff separately.
+
 ## Documentation and commits
 
 Update public documentation and examples when changing configuration, commands,

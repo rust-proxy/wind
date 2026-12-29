@@ -1,6 +1,5 @@
 //! First matching rule across a run of selectors. The priority is the
 //! original rule position, independent of the specificity of a match.
-#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
 use std::{
 	collections::{BTreeMap, HashSet},
 	net::IpAddr,

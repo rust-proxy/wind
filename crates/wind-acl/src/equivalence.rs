@@ -38,7 +38,7 @@ pub(crate) open spec fn partition(src: Seq<IrRule>, dst: Seq<IrRule>, cuts: Seq<
     &&& cuts.len() == dst.len() + 1 && cuts[0] == 0 && cuts.last() == src.len()
     &&& forall|j: int| 0 <= j < dst.len() ==> 0 <= (#[trigger] cuts[j]) < cuts[j + 1] <= src.len()
     &&& forall|j: int| 0 <= j < dst.len() ==>
-        block(src.subrange(cuts[j], cuts[j + 1]), #[trigger] dst[j], old_sets, sets, maps)
+        block(src[cuts[j]..cuts[j + 1]], #[trigger] dst[j], old_sets, sets, maps)
 }
 
 pub(crate) open spec fn aligned(orig: Ruleset, compiled: Ruleset) -> bool {
@@ -100,7 +100,7 @@ proof fn valid_output(src: Seq<IrRule>, dst: Seq<IrRule>, cuts: Seq<int>, sets: 
         forall|j: int| 0 <= j < src.len() ==> valid((#[trigger] src[j]).matches, sets.len() as int),
     ensures valid(dst[i].matches, new_sets.len() as int),
 {
-    let run = src.subrange(cuts[i], cuts[i+1]);
+    let run = src[cuts[i]..cuts[i + 1]];
     let rule = dst[i];
     assert(block(run, rule, sets, new_sets, maps));
     if run.len() == 1 && rule == run[0] {

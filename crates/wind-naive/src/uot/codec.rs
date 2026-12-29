@@ -71,8 +71,8 @@ pub fn append(out: &mut Vec<u8>, host: Host, port: u16, data: &[u8]) -> (res: Re
             && old(out).len() + MAX_HEADER + data.len() <= usize::MAX ==> res.is_ok(),
         res.is_ok() ==> {
             let n = old(out).len() as int;
-            let frame = final(out)@.skip(n);
-            &&& final(out)@.take(n) == old(out)@
+            let frame = final(out)@[n..];
+            &&& final(out)@[..n] == old(out)@
             &&& forall|tail: Seq<u8>| #[trigger] staged_decode(frame + tail) == decode(frame + tail)
             &&& forall|tail: Seq<u8>| #[trigger] decode(frame + tail) matches Some((used, h, p))
                 && used == frame.len() && h.host == packet_host(host) && h.port == port && p == data@
@@ -119,8 +119,8 @@ pub fn append(out: &mut Vec<u8>, host: Host, port: u16, data: &[u8]) -> (res: Re
     proof {
         let n = old(out).len() as int;
         let frame = PacketHeaderFmt.spec_serialize(header.deep_view()) + data@;
-        assert(out@.take(n) =~= old(out)@);
-        assert(out@.skip(n) =~= frame);
+        assert(out@[..n] == old(out)@);
+        assert(out@[n..] == frame);
         assert forall|tail: Seq<u8>| #[trigger] staged_decode(frame + tail) == decode(frame + tail) by {
             packet_prefix(header.deep_view(), data@, tail);
         }
@@ -160,7 +160,7 @@ pub fn parse_header(input: &[u8]) -> (r: PResult<PacketHeader<'_>>)
 pub fn parse_data(size: u16, input: &[u8]) -> (r: PResult<&[u8]>)
     ensures
         vest_lib::core::exec::parser::parse_matches_spec(r, PayloadFmt::spec(size).spec_parse(input@)),
-        r matches Ok((n, p)) ==> n == size && p@ == input@.take(n as int),
+        r matches Ok((n, p)) ==> n == size && p@ == input@[..n],
 {
     proof { reveal(<PayloadFmt as SpecParser>::spec_parse); }
     PayloadFmt { length: size }.parse(&input)

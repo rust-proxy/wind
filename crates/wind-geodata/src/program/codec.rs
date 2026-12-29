@@ -1,31 +1,12 @@
 //! v5 instructions have fixed stride. Decode only the visited predicates.
 //! Text arguments hold two byte offsets in the program's immutable pool.
-#![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U32};
 
 use super::{Program, Selector, Test};
+pub(super) use crate::wire::{Instruction, Operand};
 use crate::{
 	GeoDataError,
 	wire::{self, Text, invalid, section},
 };
-
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-pub(super) struct Instruction {
-	pub hit: U32,
-	pub miss: U32,
-	pub resolve: u8,
-	pub predicate: Operand,
-}
-
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-pub(super) struct Operand {
-	tag: u8,
-	flags: u8,
-	a: U32,
-	b: U32,
-}
 
 impl Operand {
 	fn new(tag: u8, flags: u8, a: u32, b: u32) -> Self {

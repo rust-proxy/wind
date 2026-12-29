@@ -113,7 +113,7 @@ impl<'a, A> DatagramPlan<'a, A> {
 		ensures
 			f.id == id,
 			f.target == (if id == 0 { Some(self.target) } else { None }),
-			f.payload@ == self.payload@.subrange(self.boundary(id as int), self.boundary(id + 1)),
+			f.payload@ == self.payload@[self.boundary(id as int)..self.boundary(id + 1)],
 			f.payload.len() <= (if id == 0 { self.first_len } else { self.stride }),
 			self.payload.len() > 0 ==> f.payload.len() > 0,
 	))]
@@ -174,14 +174,14 @@ impl<'a, A> DatagramPlan<'a, A> {
 			Seq::empty()
 		} else {
 			self.joined((n - 1) as nat)
-				+ self.payload@.subrange(self.boundary(n - 1), self.boundary(n as int))
+				+ self.payload@[self.boundary(n - 1)..self.boundary(n as int)]
 		}
 	}
 
 	proof fn joined_prefix(&self, n: u8)
 		requires self.valid(), n <= self.total,
 		ensures
-			self.joined(n as nat) == self.payload@.take(self.boundary(n as int)),
+			self.joined(n as nat) == self.payload@[..self.boundary(n as int)],
 			n == self.total ==> self.joined(n as nat) == self.payload@,
 		decreases n,
 	{
@@ -189,7 +189,7 @@ impl<'a, A> DatagramPlan<'a, A> {
 			self.joined_prefix((n - 1) as u8);
 			self.step_bounds(n - 1);
 		}
-		assert(self.joined(n as nat) =~= self.payload@.take(self.boundary(n as int)));
+		assert(self.joined(n as nat) == self.payload@[..self.boundary(n as int)]);
 	}
 }
 

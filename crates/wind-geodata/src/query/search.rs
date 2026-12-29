@@ -57,10 +57,9 @@ pub(super) fn find<F: Fn(usize) -> Ordering>(start: usize, end: usize, cmp: F) -
 	None
 }
 
-#[cfg_attr(verus_only, verus_spec(found =>
+#[cfg_attr(verus_only, verus_spec(
 	requires suffix_lookup(domain@, lookup),
-	ensures
-		found == (exists|i: usize| is_suffix_start(domain@, i) && #[trigger] suffix_matches(lookup, i)),
+	returns exists|i: usize| is_suffix_start(domain@, i) && #[trigger] suffix_matches(lookup, i),
 ))]
 pub(super) fn any_suffix<F: Fn(usize) -> bool>(domain: &[u8], lookup: F) -> bool {
 	if lookup(0) {

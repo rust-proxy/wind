@@ -146,7 +146,7 @@ pub(crate) fn bucket_same_verdict(run: &mut [IrRule], sets: &mut Vec<NamedSet>) 
             0 <= i <= run.len() == old(run).len(),
             run@[0].stmts == old(run)@[0].stmts && run@[0].verdict == old(run)@[0].verdict,
             forall|j: int| i <= j < run.len() ==> (#[trigger] run@[j]) == old(run)@[j],
-            forall|p: Test| #[trigger] b.hit(p) == run_matches(old(run)@.take(i as int), old(sets)@, p),
+            forall|p: Test| #[trigger] b.hit(p) == run_matches(old(run)@[..i], old(sets)@, p),
         decreases run.len() - i,
     {
         assert(run@[i as int] == old(run)@[i as int]);
@@ -154,16 +154,16 @@ pub(crate) fn bucket_same_verdict(run: &mut [IrRule], sets: &mut Vec<NamedSet>) 
         std::mem::swap(&mut m, &mut run[i].matches);
         b.insert(m);
         proof {
-            let before = old(run)@.take(i as int);
-            assert(old(run)@.take(i + 1) =~= before.push(old(run)@[i as int]));
-            assert forall|p: Test| #[trigger] b.hit(p) == run_matches(old(run)@.take(i + 1), old(sets)@, p) by {
+            let before = old(run)@[..i];
+            assert(old(run)@[..i + 1] == before.push(old(run)@[i as int]));
+            assert forall|p: Test| #[trigger] b.hit(p) == run_matches(old(run)@[..i + 1], old(sets)@, p) by {
                 assert(truth(m, Seq::empty(), p) == truth(m, old(sets)@, p));
                 any_push(before, |r: IrRule| truth(r.matches, old(sets)@, p), old(run)@[i as int]);
             }
         }
         i += 1;
     }
-    proof { assert(old(run)@.take(i as int) =~= old(run)@); }
+    proof { assert(old(run)@[..i] == old(run)@); }
     let mut alts = Vec::new();
     emit(sets, &mut alts, Side::Dst, SetData::Domains(b.domains));
     emit(sets, &mut alts, Side::Dst, SetData::Ips(b.dst_ips));

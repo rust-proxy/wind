@@ -12,9 +12,9 @@ pub(super) fn within_lifetime(age: Duration, lifetime: Duration) -> bool {
 }
 
 /// Select the first group with the least recent update in map iteration order.
-#[cfg_attr(verus_only, verus_spec(result =>
+#[cfg_attr(verus_only, verus_spec(
 	requires updates.obeys_prophetic_iter_laws(), updates.decrease().is_some(),
-	ensures result == oldest_from(None, updates.remaining()),
+	returns oldest_from(None, updates.remaining()),
 ))]
 pub(super) fn oldest_update<I: Iterator<Item = ((u16, u16), Instant)>>(updates: I) -> Option<((u16, u16), Instant)> {
 	let mut oldest = None;

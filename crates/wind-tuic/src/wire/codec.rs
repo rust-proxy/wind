@@ -101,7 +101,7 @@ pub fn parse_payload(size: u16, input: &[u8]) -> (r: PResult<&[u8]>)
             r,
             PayloadFmt::spec(size).spec_parse(input@),
         ),
-        r matches Ok((n, data)) ==> n == size && data@ == input@.take(n as int),
+        r matches Ok((n, data)) ==> n == size && data@ == input@[..n],
 {
     let fmt = PayloadFmt { size };
     proof {
@@ -138,7 +138,7 @@ pub fn address_size(value: &Address<'_>) -> (r: Result<usize, PreSerializeError>
 pub fn encode_frame(body: FrameBody<'_>, out: &mut [u8]) -> (r: Result<usize, PreSerializeError>)
     ensures
         r matches Ok(n) ==> n <= final(out).len() && (FrameFmt.spec_parse(
-            final(out)@.take(n as int),
+            final(out)@[..n],
         ) matches Some((used, frame)) && used == n && frame.version == 5 && frame.body
             == body.deep_view()),
 {
@@ -159,7 +159,7 @@ pub fn encode_frame(body: FrameBody<'_>, out: &mut [u8]) -> (r: Result<usize, Pr
     proof {
         reveal(<Frame as DeepView>::deep_view);
         FrameFmt.theorem_serialize_parse_roundtrip(frame.deep_view());
-        assert(out@.take(len as int) =~= FrameFmt.spec_serialize(frame.deep_view()));
+        assert(out@[..len] == FrameFmt.spec_serialize(frame.deep_view()));
     }
     Ok(len)
 }
