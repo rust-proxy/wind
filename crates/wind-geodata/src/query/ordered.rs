@@ -85,9 +85,9 @@ fn bucket(name: &str, count: usize) -> usize {
 struct Names {
 	min_len: u32,
 	max_len: u32,
-	buckets: Vec<[u8; 4]>,
+	buckets: Vec<wire::Packed<u32>>,
 	// Group-local string offset and position in the run's rank table.
-	entries: Vec<[u8; 8]>,
+	entries: Vec<wire::Packed<[u32; 2]>>,
 }
 
 struct Group {
@@ -140,8 +140,12 @@ impl Names {
 		for i in 1..=count {
 			buckets[i] += buckets[i - 1];
 		}
-		// Fill backwards so the first matching entry always has lowest rank.
-		let mut entries = vec![[0; 8]; len];
+		#[rustfmt::skip]
+		/* Fill backwards so the first matching entry always has lowest rank.
+		 * Let the packed word pair determine the index stride.
+		 * Origin Rust: let mut entries = vec![[0; 8]; len];
+		 */
+		let mut entries = vec![wire::Packed::<[u32; 2]>::default(); len];
 		for (rule, group) in groups.iter().enumerate().rev() {
 			for (i, name) in group.names(suffix).iter().enumerate() {
 				let end = &mut buckets[bucket(name, count)];
@@ -228,7 +232,7 @@ impl<'a> SiteIndex<'a> {
 		})
 	}
 
-	fn build(groups: &[Group], ranks: Vec<[u8; 8]>) -> Result<Vec<u8>, GeoDataError> {
+	fn build(groups: &[Group], ranks: Vec<wire::Packed<u64>>) -> Result<Vec<u8>, GeoDataError> {
 		let patterns: Vec<_> = groups
 			.iter()
 			.enumerate()
@@ -471,7 +475,7 @@ fn parse_ports(bytes: &[u8]) -> Result<SpanView<'_, u16>, GeoDataError> {
 // padding each IPv6 boundary to the alignment of a (u128, u32) tuple.
 struct Spans {
 	starts: Vec<u8>,
-	ranks: Vec<[u8; 4]>,
+	ranks: Vec<wire::Packed<u32>>,
 }
 
 // Derived ordering removes ending intervals before inserting new ones at

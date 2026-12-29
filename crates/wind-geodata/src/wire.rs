@@ -4,9 +4,12 @@ use vest_lib::prelude::{Parser, Prepare, SerializerExt};
 
 use crate::GeoDataError;
 
+#[macro_use]
+mod layout;
 mod read;
 mod rows;
-pub(crate) use rows::{Fixed, Pack, Table};
+pub(crate) use layout::{HEADER_DIGEST_OFFSET, HEADER_LEN, PREFIX_LEN, RECORD_DIGEST_OFFSET, RECORD_LEN};
+pub(crate) use rows::{Fixed, Pack, Packed, Table};
 
 include!(concat!(env!("OUT_DIR"), "/snapshot.rs"));
 pub(crate) use generated::*;

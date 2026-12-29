@@ -604,7 +604,12 @@ mod tests {
 		for offsets in [vec![], vec![1, 2], vec![3, 1], vec![1, u32::MAX]] {
 			let mut b = wire::SiteBlock::parse(&site).unwrap();
 			let offsets: Vec<_> = offsets.into_iter().map(Pack::pack).collect();
-			b.exact = column(&offsets).unwrap();
+			#[rustfmt::skip]
+			/* Corrupt the same domain offsets through the nested Vest record.
+			 * Origin Rust: b.exact = column(&offsets).unwrap();
+			 */
+			let exact = column(&offsets).unwrap();
+			b.domains.exact = exact;
 			let mut writer = Writer::default();
 			writer.push("A".into(), b.encode().unwrap(), true, TAG);
 			let db = GeoData::from_snapshot_bytes(&writer.finish(&[0; 32]).unwrap()).unwrap();

@@ -20,6 +20,8 @@ pub(crate) trait Fixed: Copy {
 	fn read(bytes: &Self::Bytes) -> Self::Value<'_>;
 }
 
+pub(crate) type Packed<T> = <T as Pack>::Bytes;
+
 pub(crate) trait Pack {
 	type Bytes: AsRef<[u8]>;
 	fn pack(self) -> Self::Bytes;
@@ -27,17 +29,24 @@ pub(crate) trait Pack {
 
 // Only unconditional, fixed-size Vest formats belong here. After split()
 // every possible bit pattern is a valid input, including an all-ones row.
+#[rustfmt::skip]
 macro_rules! fixed {
-	($ty:ty, $n:literal, $fmt:ident, $wire:ty, $read:expr) => {
-		fixed!($ty, $n, $fmt, $wire, $read, $ty);
+	($ty:ident, $fmt:ident, $decode:ident) => {
+		fixed!($ty, $ty, $fmt, $ty, |b: &[u8; width!($ty)]| $decode(*b), $ty);
 	};
-	($ty:ty, $n:literal, $fmt:ident, $wire:ty, $read:expr, $value:ty) => {
+	($ty:ty, $name:ident, $fmt:ident, $wire:ty) => {
+		fixed!($ty, $name, $fmt, $wire, read::$name, $ty);
+	};
+	($ty:ty, $name:ident, $fmt:ident, $wire:ty, $read:expr, $value:ty) => {
 		impl Fixed for $ty {
-			type Bytes = [u8; $n];
+			type Bytes = [u8; width!($name)];
 			type Value<'a> = $value;
 
 			fn split(data: &[u8]) -> Result<&[Self::Bytes], GeoDataError> {
-				let (rows, tail) = data.as_chunks::<$n>();
+				/* Use the schema stride for the borrowed view and the serializer.
+				 * Origin Rust: let (rows, tail) = data.as_chunks::<$n>();
+				 */
+				let (rows, tail) = data.as_chunks::<{ width!($name) }>();
 				if !tail.is_empty() {
 					return Err(invalid("partial v5 table row"));
 				}
@@ -50,11 +59,14 @@ macro_rules! fixed {
 			}
 		}
 		impl<'a> Pack for $value {
-			type Bytes = [u8; $n];
+			type Bytes = [u8; width!($name)];
 
 			#[inline]
 			fn pack(self) -> Self::Bytes {
-				let mut bytes = [0; $n];
+				/* Allocate exactly the same row width as split().
+				 * Origin Rust: let mut bytes = [0; $n];
+				 */
+				let mut bytes = [0; width!($name)];
 				$fmt.serialize(&<$wire>::from(self), &mut bytes);
 				bytes
 			}
@@ -64,22 +76,22 @@ macro_rules! fixed {
 
 fixed!(
 	DirectoryRowFmt,
-	57,
+	directory_row,
 	DirectoryRowFmt,
 	DirectoryRow<'a>,
-	read::entry,
+	read::directory_row,
 	DirectoryRow<'a>
 );
-fixed!(Category, 48, CategoryFmt, Category, read::category);
-fixed!(Country, 24, CountryFmt, Country, read::country);
-fixed!(Operand, 10, OperandFmt, Operand, read::operand);
-fixed!(Instruction, 19, InstructionFmt, Instruction, read::instruction);
-fixed!(u16, 2, U16Le, u16, |b: &[u8; 2]| u16_from_le_bytes(*b));
-fixed!(u32, 4, U32Le, u32, |b: &[u8; 4]| u32_from_le_bytes(*b));
-fixed!(u64, 8, U64Le, u64, |b: &[u8; 8]| u64_from_le_bytes(*b));
-fixed!(u128, 16, WideFmt, Wide, read::wide);
-fixed!([u32; 2], 8, WordPairFmt, WordPair, read::pair);
-fixed!([u128; 2], 32, WidePairFmt, WidePair, read::wide_pair);
+fixed!(Category, category, CategoryFmt, Category);
+fixed!(Country, country, CountryFmt, Country);
+fixed!(Operand, operand, OperandFmt, Operand);
+fixed!(Instruction, instruction, InstructionFmt, Instruction);
+fixed!(u16, U16Le, u16_from_le_bytes);
+fixed!(u32, U32Le, u32_from_le_bytes);
+fixed!(u64, U64Le, u64_from_le_bytes);
+fixed!(u128, wide, WideFmt, Wide);
+fixed!([u32; 2], word_pair, WordPairFmt, WordPair);
+fixed!([u128; 2], wide_pair, WidePairFmt, WidePair);
 
 impl From<u128> for Wide {
 	fn from(value: u128) -> Self {

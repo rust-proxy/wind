@@ -16,15 +16,18 @@ use memmap2::{Mmap, MmapMut, MmapOptions};
 use sha2::{Digest, Sha256};
 use vest_lib::prelude::{Parser, SerializerExt};
 
-use crate::{GeoData, GeoDataError, wire};
+use crate::{
+	GeoData, GeoDataError,
+	wire::{self, HEADER_DIGEST_OFFSET, HEADER_LEN, PREFIX_LEN, RECORD_DIGEST_OFFSET, RECORD_LEN},
+};
 
 const MAGIC: [u8; 8] = *b"WINDGEO\0";
 const VERSION: u32 = 5;
-const PREFIX_LEN: usize = 16;
-const HEADER_LEN: usize = 96;
 const CHECKSUM_MARKER: &[u8; 4] = b"SHA2";
 
 pub(super) type Fingerprint = [u8; 32];
+const _: () = assert!(HEADER_LEN - HEADER_DIGEST_OFFSET == size_of::<Fingerprint>());
+const _: () = assert!(RECORD_LEN - RECORD_DIGEST_OFFSET == size_of::<Fingerprint>());
 
 fn checksum(prefix: &[u8], payload: &[u8]) -> Fingerprint {
 	Sha256::new().chain_update(prefix).chain_update(payload).finalize().into()
@@ -42,12 +45,21 @@ pub(super) fn frame(source: &Fingerprint, directory: &[u8], body: &[u8]) -> Vec<
 			source,
 			directory_len: directory.len() as u64,
 			body_len: body.len() as u64,
-			digest: &[0; 32],
+			#[rustfmt::skip]
+			/* Match the placeholder to the SHA-256 output type.
+			 * Origin Rust: digest: &[0; 32],
+			 */
+			digest: &Fingerprint::default(),
 		},
 		&mut bytes,
 	);
-	let digest = checksum(&bytes[..64], directory);
-	bytes[64..].copy_from_slice(&digest);
+	#[rustfmt::skip]
+	/* Sign the fields preceding the digest in snapshot_header.
+	 * Origin Rust: let digest = checksum(&bytes[..64], directory);
+	 * bytes[64..].copy_from_slice(&digest);
+	 */
+	let digest = checksum(&bytes[..HEADER_DIGEST_OFFSET], directory);
+	bytes[HEADER_DIGEST_OFFSET..].copy_from_slice(&digest);
 	let start = (HEADER_LEN + directory.len()).next_multiple_of(16);
 	let mut file = Vec::with_capacity(start + body.len());
 	file.extend_from_slice(&bytes);
@@ -100,7 +112,12 @@ pub(super) fn directory_range(bytes: &[u8], expected: Option<&Fingerprint>) -> R
 	if expected.is_some_and(|source| header.source != source) {
 		return Err(GeoDataError::Validate("cache inputs changed".into()));
 	}
-	if header.digest != checksum(&bytes[..64], &bytes[range.clone()]) {
+	#[rustfmt::skip]
+	/* Verify the same schema-defined prefix as frame().
+	 * Origin Rust: if header.digest != checksum(&bytes[..64], &bytes[range.clone()]) {
+	 */
+	let digest = checksum(&bytes[..HEADER_DIGEST_OFFSET], &bytes[range.clone()]);
+	if header.digest != digest {
 		return Err(GeoDataError::Validate("header or directory checksum mismatch".into()));
 	}
 	Ok((range, body_end))
@@ -216,8 +233,7 @@ fn stage<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T, GeoDataErr
 // Bump the magic for changes to an index layout or matcher semantics.
 const INDEX_MAGIC: [u8; 8] = *b"WINDIDX2";
 // The append log extends the directory without rewriting mapped pages.
-// Magic, length, key, absolute data offset, kind, then SHA-256.
-const RECORD_LEN: usize = 96;
+// The trailer repeats the first bytes of the record digest.
 const TRAILER_LEN: usize = 16;
 // Bound growth across policy reloads. A full rebuild resets this budget.
 const INDEX_LIMIT: usize = 128 << 20;
@@ -232,11 +248,15 @@ impl IndexCache {
 	// The directory digest and fixed-width (block, priority, group) triples
 	// include attribute selection without storing ACL text or target names.
 	pub fn key(&self, kind: &'static [u8; 8], rules: impl Iterator<Item = (usize, usize, usize)>) -> IndexKey<'_> {
+		#[rustfmt::skip]
+		/* The index key includes the complete snapshot digest.
+		 * Origin Rust: .chain_update(&self.initial[64..HEADER_LEN]);
+		 */
 		let mut hash = Sha256::new()
 			.chain_update(INDEX_MAGIC)
 			.chain_update([usize::BITS as u8, cfg!(target_endian = "little") as u8])
 			.chain_update(kind.as_slice())
-			.chain_update(&self.initial[64..HEADER_LEN]);
+			.chain_update(&self.initial[HEADER_DIGEST_OFFSET..HEADER_LEN]);
 		for (rank, block, group) in rules {
 			hash.update(block.to_le_bytes());
 			hash.update(rank.to_le_bytes());
@@ -314,7 +334,12 @@ impl IndexCache {
 				pos = (end + TRAILER_LEN).next_multiple_of(16);
 				continue;
 			}
-			if record.digest == checksum(&header[..64], &map[start..end])
+			#[rustfmt::skip]
+			/* Use record_header's own digest boundary when checking the log.
+			 * Origin Rust: if record.digest == checksum(&header[..64], &map[start..end])
+			 */
+			let digest = checksum(&header[..RECORD_DIGEST_OFFSET], &map[start..end]);
+			if record.digest == digest
 				&& let Ok(hit) = validate(Archive::Mapped {
 					map: map.clone(),
 					range: start..end,
@@ -353,12 +378,21 @@ impl IndexCache {
 					key: &key.digest,
 					offset: (pos + RECORD_LEN) as u64,
 					kind: key.kind,
-					digest: &[0; 32],
+					#[rustfmt::skip]
+					/* Match the placeholder to the SHA-256 output type.
+					 * Origin Rust: digest: &[0; 32],
+					 */
+					digest: &Fingerprint::default(),
 				},
 				&mut header,
 			);
-			let digest = checksum(&header[..64], bytes);
-			header[64..].copy_from_slice(&digest);
+			#[rustfmt::skip]
+			/* Use the same record_header boundary as scan().
+			 * Origin Rust: let digest = checksum(&header[..64], bytes);
+			 * header[64..].copy_from_slice(&digest);
+			 */
+			let digest = checksum(&header[..RECORD_DIGEST_OFFSET], bytes);
+			header[RECORD_DIGEST_OFFSET..].copy_from_slice(&digest);
 			file.write_all(&[0; 16][..pos - end])?;
 			file.write_all(&header)?;
 			file.write_all(bytes)?;

@@ -14,11 +14,10 @@ section = { @size: u32, data: [u8; @size], }
 directory = { sites: section, ips: section, programs: section, pool: section, }
 // Attributes and each domain list are little-endian u32 offsets into pool.
 // The terminal offset is present even for a list of zero elements.
-site_block = {
-    categories: section, attributes: section,
-    exact: section, suffix: section, keywords: section, regexes: section,
-    pool: section,
-}
+// The nested record has no length prefix or padding of its own. Vest
+// proves serialization of the four lists independently of the outer block.
+domain_lists = { exact: section, suffix: section, keywords: section, regexes: section, }
+site_block = { categories: section, attributes: section, domains: domain_lists, pool: section, }
 // IPv4 and IPv6 rows are pairs of little-endian inclusive endpoints.
 ip_block = { countries: section, v4: section, v6: section, pool: section, }
 program_block = {

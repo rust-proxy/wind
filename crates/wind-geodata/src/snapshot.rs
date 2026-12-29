@@ -117,7 +117,10 @@ impl<'a> Strings<'a> {
 		&self.pool.as_bytes()[self.extent(i)]
 	}
 
-	fn encode<'s>(pool: &mut Vec<u8>, values: impl Iterator<Item = &'s String>) -> Result<Vec<[u8; 4]>, GeoDataError> {
+	fn encode<'s>(
+		pool: &mut Vec<u8>,
+		values: impl Iterator<Item = &'s String>,
+	) -> Result<Vec<wire::Packed<u32>>, GeoDataError> {
 		let mut offsets = Vec::with_capacity(values.size_hint().0 + 1);
 		offsets.push(size(pool.len())?.pack());
 		for s in values {
@@ -166,10 +169,20 @@ impl GeoSiteIndex {
 		wire::SiteBlock {
 			categories: column(&categories)?,
 			attributes: column(&attributes)?,
-			exact: column(&names(&self.exact_domains)?)?,
-			suffix: column(&names(&self.suffix_domains)?)?,
-			keywords: column(&names(&self.keyword_domains)?)?,
-			regexes: column(&names(&self.regex_domains)?)?,
+			#[rustfmt::skip]
+			/* The flat seven-section serializer exhausted Verus's resource limit.
+			 * Group the domain sections without changing pool insertion order.
+			 * Origin Rust: exact: column(&names(&self.exact_domains)?)?,
+			 * suffix: column(&names(&self.suffix_domains)?)?,
+			 * keywords: column(&names(&self.keyword_domains)?)?,
+			 * regexes: column(&names(&self.regex_domains)?)?,
+			 */
+			domains: wire::DomainLists {
+				exact: column(&names(&self.exact_domains)?)?,
+				suffix: column(&names(&self.suffix_domains)?)?,
+				keywords: column(&names(&self.keyword_domains)?)?,
+				regexes: column(&names(&self.regex_domains)?)?,
+			},
 			pool: section(&pool)?,
 		}
 		.encode()
@@ -184,13 +197,24 @@ impl<'a> SiteIndex<'a> {
 		for c in categories.iter() {
 			c.name.checked(pool)?;
 		}
+		#[rustfmt::skip]
+		/* Read the four sections from the nested Vest value, retaining the same pool.
+		 * Origin Rust: let index = Self {
+		 *     categories,
+		 *     attributes: Strings::parse(b.attributes, pool)?,
+		 *     exact_domains: Strings::parse(b.exact, pool)?,
+		 *     suffix_domains: Strings::parse(b.suffix, pool)?,
+		 *     keyword_domains: Strings::parse(b.keywords, pool)?,
+		 *     regex_domains: Strings::parse(b.regexes, pool)?,
+		 * };
+		 */
 		let index = Self {
 			categories,
 			attributes: Strings::parse(b.attributes, pool)?,
-			exact_domains: Strings::parse(b.exact, pool)?,
-			suffix_domains: Strings::parse(b.suffix, pool)?,
-			keyword_domains: Strings::parse(b.keywords, pool)?,
-			regex_domains: Strings::parse(b.regexes, pool)?,
+			exact_domains: Strings::parse(b.domains.exact, pool)?,
+			suffix_domains: Strings::parse(b.domains.suffix, pool)?,
+			keyword_domains: Strings::parse(b.domains.keywords, pool)?,
+			regex_domains: Strings::parse(b.domains.regexes, pool)?,
 		};
 		index.validate_offsets().map_err(GeoDataError::Validate)?;
 		Ok(index)
