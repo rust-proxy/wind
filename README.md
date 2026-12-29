@@ -20,7 +20,7 @@ Wind is organized as a layered Cargo workspace:
 | `wind-base` | lib | Reusable primitives: direct, lazy, load-balanced, loopback, resolved outbounds, and TCP/UDP tunnel inbounds |
 | `wind-rule` | lib | Leaf crate for routing rule types, parsing, and matching (no internal Wind dependencies) |
 | `wind-acl` | lib | nftables-shaped ACL syntax, typed IR, compiler optimizations, and routing engine |
-| `wind-geodata` | lib | DAT and MMDB import, named rule sets, `rkyv` zero-copy mmap snapshots, and query engine |
+| `wind-geodata` | lib | DAT and MMDB import, named rule sets, Vest zero-copy mmap snapshots, and query engine |
 | `wind-dns` | lib | DNS configuration and Hickory-based resolver integration |
 | `wind-socks` | lib | HTTP/1, SOCKS4/4a, SOCKS5, and mixed inbound listeners with [per-listener authentication](crates/wind-socks/src/auth.rs) plus SOCKS5 TCP/UDP outbound |
 | `wind-quic` | lib | Backend-agnostic QUIC traits, [congestion control](crates/wind-quic/src/congestion.rs), and `quinn` / `quiche` adapters, plus an HTTP/3 server surface |
@@ -200,7 +200,7 @@ Use `build()` for memory-only storage, `open_or_build(path)` for cache reuse or 
 
 ### Importing external rule sets
 
-Enable the input formats you need on `wind-geodata`. Its default features are `dat` and `mmdb`. With `default-features = false` you can still build native rule sets and read any v4 snapshot. A snapshot reader needs no source decoders.
+Enable the input formats you need on `wind-geodata`. Its default features are `dat` and `mmdb`. With `default-features = false` you can still build native rule sets and read any v5 snapshot. A snapshot reader needs no source decoders.
 
 | Cargo feature | Input | Builder method or `RuleSetFormat` |
 | --- | --- | --- |
@@ -242,16 +242,17 @@ On subsequent runs, `GeoData::open(path)` needs no original files or decoders. T
 | `GeoData::open_or_build(geosite, geoip, path)` | Reuse a cache across restarts. Supply both original `.dat` byte slices on every call. |
 | `GeoData::build_and_open(geosite, geoip, path)` | Force a rebuild and map the result. |
 | `GeoData::from_bytes(geosite, geoip)` | Compile the two `.dat` byte slices entirely in memory without creating a file. |
-| `GeoData::open(path)` | Memory-map an existing v4 snapshot without the original inputs. |
-| `GeoData::from_snapshot_bytes(bytes)` | Copy the v4 directory and data blocks into aligned memory. Build derived indexes on demand. |
+| `GeoData::open(path)` | Memory-map an existing v5 snapshot without the original inputs. |
+| `GeoData::from_snapshot_bytes(bytes)` | Copy the v5 directory and data blocks into owned memory. Build derived indexes on demand. |
+| `GeoData::from_snapshot_vec(bytes)` | Transfer an owned v5 buffer without copying it. Appended indexes are ignored but their bytes stay allocated. |
 
-Wind maps one v4 file. `open` validates only the header and directory. GeoSite tags, GeoIP countries, ASN buckets, rule programs and the domain and IP parts of named sets have independent offsets, lengths and SHA-256 checksums. Each ASN bucket covers up to 256 consecutive numbers. On first use, Wind checks the block checksum, validates the `rkyv` archive and checks its names, offsets and ordering. For programs it also checks jump targets, row IDs and DNS requirements. Subsequent bindings share the validated block.
+Wind maps one v5 file. `open` validates only the header and directory. GeoSite tags, GeoIP countries, ASN buckets, rule programs and the domain and IP parts of named sets have independent offsets, lengths and SHA-256 checksums. Each ASN bucket covers up to 256 consecutive numbers. On first use, Wind checks the block checksum, validates the [Vest sections](crates/wind-geodata/src/snapshot.vest) and checks its names, offsets and ordering. For programs it also checks jump targets, row IDs and DNS requirements. Subsequent bindings share the validated block.
 
 The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite`, `try_bind_geoip`, `try_bind_asn`, `try_bind_rule_program` and `try_bind_rule_set` report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup`, `try_geoip_lookup`, `try_asn_lookup` and `try_rule_set_lookup` for fallible direct queries. For contextual sets use `try_bind_rule_program` with a full flow context. `try_bind_rule_set` and `try_rule_set_lookup` accept only destination unions. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
 
 Wind appends per-category DFA tables and ordered ACL indexes on demand. Each appended block has its own directory record and checksum. Wind rebuilds damaged indexes and uses memory for missing tables when the file is read-only or the 128 MiB append budget is full. Never overwrite or truncate mapped bytes.
 
-Use a cache path separate from the input files. Pass the original sources to `open_or_build` to replace a v1, v2 or v3 cache, refresh stale data or repair a damaged header or directory. If binding reports a damaged data block, use `build_and_open` to rebuild the file from those inputs.
+Use a cache path separate from the input files. Pass the original sources to `open_or_build` to replace a v1–v4 cache, refresh stale data or repair a damaged header or directory. If binding reports a damaged data block, use `build_and_open` to rebuild the file from those inputs.
 
 ## QUIC backends
 

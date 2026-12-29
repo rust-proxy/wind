@@ -2,8 +2,6 @@
 
 use std::{net::IpAddr, path::Path};
 
-use rkyv::util::AlignedVec;
-
 use crate::cache::Archive;
 
 mod automata;
@@ -15,6 +13,7 @@ mod program;
 mod query;
 mod ranges;
 pub mod snapshot;
+mod wire;
 
 pub use builder::{ClashBehavior, GeoDataBuilder, RuleSet, RuleSetExpr, RuleSetFormat};
 pub use error::GeoDataError;
@@ -39,30 +38,31 @@ impl GeoData {
 		GeoDataBuilder::default()
 	}
 
-	/// Map a v4 snapshot and validate its header and directory. Binding
+	/// Map a v5 snapshot and validate its header and directory. Binding
 	/// validates the selected data blocks and may append DFA and ACL records.
 	/// Replace by rename, never modify or truncate existing mapped bytes.
 	pub fn open(cache_path: &Path) -> Result<Self, GeoDataError> {
 		Archive::open(cache_path, None)
 	}
 
-	/// Compile the two .dat inputs into an owned, aligned archive without file
+	/// Compile the two .dat inputs into an owned archive without file
 	/// I/O.
 	#[cfg(feature = "dat")]
 	pub fn from_bytes(geosite_bytes: &[u8], geoip_bytes: &[u8]) -> Result<Self, GeoDataError> {
 		Self::builder().geosite_dat(geosite_bytes).geoip_dat(geoip_bytes).build()
 	}
 
-	/// Copy the directory and data blocks into owned, aligned storage.
+	/// Copy the directory and data blocks into owned storage.
 	/// Rebuild optional indexes on demand instead of copying the append log.
 	pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self, GeoDataError> {
-		let (_, end) = cache::bounds(bytes)?;
-		let mut aligned = AlignedVec::with_capacity(end);
-		aligned.extend_from_slice(&bytes[..end]);
-		Self::memory(aligned)
+		let end = cache::snapshot_len(bytes)?;
+		Self::from_snapshot_vec(bytes[..end].to_vec())
 	}
 
-	fn memory(bytes: AlignedVec) -> Result<Self, GeoDataError> {
+	/// Take ownership of a v5 snapshot without copying its bytes. The entire
+	/// allocation is retained, including any unused appended index records.
+	/// Use [`Self::open`] to share persisted indexes from a file.
+	pub fn from_snapshot_vec(bytes: Vec<u8>) -> Result<Self, GeoDataError> {
 		let (blocks, _) = blocks::Blocks::open(Archive::Memory(bytes), None)?;
 		Ok(Self {
 			blocks,
@@ -673,7 +673,7 @@ mod tests {
 		let rebuilt = GeoData::open_or_build(&gs, &gi, &path).unwrap();
 		assert!(rebuilt.geosite_lookup()("google", "mail.google.com"));
 		let bytes = std::fs::read(&path).unwrap();
-		assert_eq!(&bytes[8..12], &4u32.to_le_bytes());
+		assert_eq!(&bytes[8..12], &5u32.to_le_bytes());
 		assert_eq!(&bytes[12..16], b"SHA2");
 		assert!(GeoData::from_snapshot_bytes(&bytes).unwrap().geosite_lookup()(
 			"google",
@@ -787,7 +787,7 @@ mod tests {
 	fn first_access_rejects_out_of_bounds_offsets() {
 		use crate::snapshot::{CategoryInfo, CountryInfo, GeoDataSnapshot, GeoIpIndex, GeoSiteIndex};
 
-		// Structurally valid rkyv archive, but a category claims exact domains
+		// Structurally valid v5 archive, but a category claims exact domains
 		// far beyond the (empty) exact_domains vector. Must be rejected, not
 		// allowed to panic later during a query.
 		let snapshot = GeoDataSnapshot {
@@ -998,7 +998,7 @@ mod tests {
 		// for every builder inside one process. Two builders sharing a cache
 		// path then staged their bytes to the same file.
 		let dir = tempfile::tempdir().unwrap();
-		let cache = dir.path().join("geodata.rkyv");
+		let cache = dir.path().join("geodata.cache");
 
 		let first = temp_cache_path(&cache);
 		let second = temp_cache_path(&cache);
@@ -1017,7 +1017,7 @@ mod tests {
 		// handle, and the cache left behind must still be complete.
 		let (gs, gi) = fixture();
 		let dir = tempfile::tempdir().unwrap();
-		let cache = dir.path().join("geodata.rkyv");
+		let cache = dir.path().join("geodata.cache");
 		let barrier = std::sync::Barrier::new(2);
 		let built = AtomicUsize::new(0);
 		let built = &built;
@@ -1107,7 +1107,7 @@ mod tests {
 		assert_eq!(db.blocks.loaded(), (2, 0));
 		build_maps(&db, 1);
 		let full = fs::read(&path).unwrap();
-		assert_eq!(&full[regex_start..regex_start + 8], b"WINDIDX1");
+		assert_eq!(&full[regex_start..regex_start + 8], b"WINDIDX2");
 		assert!(full.starts_with(&base) && full.len() > base.len());
 		build_maps(&db, 1);
 		build_maps(&Arc::new(GeoData::open_or_build(&sites, &ips, &path).unwrap()), 1);
@@ -1221,7 +1221,7 @@ mod tests {
 		assert!(initial.geoip_lookup()("US", "8.8.8.8".parse().unwrap()));
 		let bytes = std::fs::read(&path).unwrap();
 		let start = original.len().next_multiple_of(16);
-		assert_eq!(&bytes[start..start + 8], b"WINDIDX1");
+		assert_eq!(&bytes[start..start + 8], b"WINDIDX2");
 		let len = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap()) as usize;
 		assert_eq!(bytes.len(), start + 96 + len + 16);
 	}

@@ -46,7 +46,7 @@ fn import(format: Format, bytes: &[u8]) -> GeoData {
 	drop(build());
 	drop(build());
 	let data = std::fs::read(path).unwrap();
-	assert_eq!(&data[8..12], &4u32.to_le_bytes());
+	assert_eq!(&data[8..12], &5u32.to_le_bytes());
 	GeoData::from_snapshot_bytes(&data).unwrap()
 }
 
@@ -243,7 +243,7 @@ fn mapped_classical_cidr_runs_match_individual_rules() {
 		.collect();
 	for (format, input) in classical_inputs(&lines) {
 		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("geo.rkyv");
+		let path = dir.path().join("geo.cache");
 		drop(
 			GeoData::builder()
 				.rule_set_bytes("net", format, input.as_bytes())
@@ -424,7 +424,7 @@ fn program_dfas_and_bindings_survive_reopen_and_atomic_replacement() {
 	use wind_rule::MatchContext;
 
 	let dir = tempfile::tempdir().unwrap();
-	let path = dir.path().join("geo.rkyv");
+	let path = dir.path().join("geo.cache");
 	let build = |port| {
 		let raw = format!(r#"{{"version":2,"rules":[{{"domain_regex":"^node[0-9]+$","port":{port}}}]}}"#);
 		GeoData::builder()

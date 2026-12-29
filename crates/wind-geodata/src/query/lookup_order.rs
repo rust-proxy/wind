@@ -25,16 +25,16 @@ proof fn ordered_pair<K>(keys: Seq<K>, lt: spec_fn(K, K) -> bool, i: int, j: int
 	}
 }
 
-proof fn validated_domain_lookup<T, K, L: Fn(&T, &T) -> bool, C: Fn(usize) -> Ordering>(
-	names: &[T], slice: Range<usize>, less: L, cmp: C, keys: Seq<K>, needle: K, lt: spec_fn(K, K) -> bool,
+proof fn validated_domain_lookup<K, L: Fn(usize) -> bool, C: Fn(usize) -> Ordering>(
+	len: usize, slice: Range<usize>, less: L, cmp: C, keys: Seq<K>, needle: K, lt: spec_fn(K, K) -> bool,
 	result: Option<usize>,
 )
 	requires
-		slice.start <= slice.end <= names.len(), keys.len() == names.len(),
-		call_ensures(check_ascending::<T, L>, (names, slice, less), Ok(())),
+		slice.start <= slice.end <= len, keys.len() == len,
+		call_ensures(check_ascending::<L>, (len, slice, less), Ok(())),
 		strict_total_ordering(lt),
 		forall|i: int| slice.start < i < slice.end ==>
-			(#[trigger] ascending_at(names@, less, i)) == lt(keys[i - 1], keys[i]),
+			(#[trigger] ascending_at(less, i)) == lt(keys[i - 1], keys[i]),
 		forall|i: usize| slice.start <= i < slice.end ==> #[trigger] call_requires(cmp, (i,)),
 		forall|i: usize, o: Ordering| slice.start <= i < slice.end ==>
 			(#[trigger] call_ensures(cmp, (i,), o)) == (o == compare(lt, keys[i as int], needle)),
@@ -49,7 +49,7 @@ proof fn validated_domain_lookup<T, K, L: Fn(&T, &T) -> bool, C: Fn(usize) -> Or
 	let start = slice.start;
 	let end = slice.end;
 	assert forall|k: int| start < k < end implies lt(keys[k - 1], #[trigger] keys[k]) by {
-		assert(ascending_at(names@, less, k));
+		assert(ascending_at(less, k));
 	}
 	assert forall|i: usize| start <= i < end implies
 		#[trigger] search::comparison(cmp, i) == compare(lt, keys[i as int], needle) by {

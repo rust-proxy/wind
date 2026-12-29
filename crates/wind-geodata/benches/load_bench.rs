@@ -30,9 +30,10 @@ fn bench_load(c: &mut Criterion) {
 	// Seed an isolated cache once. No download, cache creation or snapshot
 	// file read belongs in the timed in-memory load.
 	let dir = tempfile::tempdir().unwrap();
-	let cache = dir.path().join("geodata.rkyv");
+	let cache = dir.path().join("geodata.cache");
 	drop(GeoData::build_and_open(&geosite, &geoip, &cache).unwrap());
 	let snapshot = fs::read(&cache).unwrap();
+	eprintln!("Snapshot size: {} bytes", snapshot.len());
 
 	c.bench_function("build/from_dat", |b| {
 		b.iter(|| builder::build_snapshot(black_box(&geosite), black_box(&geoip)).unwrap())
@@ -46,6 +47,15 @@ fn bench_load(c: &mut Criterion) {
 	c.bench_function("mmap/open", |b| b.iter(|| GeoData::open(black_box(&cache)).unwrap()));
 	c.bench_function("cache/open_or_build/hit", |b| {
 		b.iter(|| GeoData::open_or_build(black_box(&geosite), black_box(&geoip), black_box(&cache)).unwrap())
+	});
+	// Include first-use checksums and ordering checks on each fresh handle.
+	c.bench_function("mmap/open_and_bind", |b| {
+		b.iter(|| {
+			let db = std::sync::Arc::new(GeoData::open(black_box(&cache)).unwrap());
+			let ip = db.try_bind_geoip("CN").unwrap().expect("fixture needs GeoIP CN");
+			let site = db.try_bind_geosite("GOOGLE").unwrap().expect("fixture needs GeoSite GOOGLE");
+			black_box((ip, site))
+		})
 	});
 }
 

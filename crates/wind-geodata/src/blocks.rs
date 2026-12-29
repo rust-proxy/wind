@@ -1,20 +1,21 @@
-//! Each directory entry owns one independent rkyv archive. Offsets are
+//! Each directory entry owns one independent Vest block. Offsets are
 //! relative to the aligned end of the directory, never to another block.
 #![cfg_attr(verus_only, verifier::allow(unknown_automatic_derive))]
 
 use std::sync::{Arc, OnceLock};
 
-use rkyv::{Archive, Serialize, util::AlignedVec};
 use sha2::{Digest, Sha256};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U64};
 
 use crate::{
 	GeoData, GeoDataError,
 	automata::SiteView,
 	cache::{self, Fingerprint},
-	snapshot::{ArchivedGeoIpIndex, ArchivedGeoSiteIndex, GeoDataSnapshot, GeoIpIndex, GeoSiteIndex},
+	snapshot::{GeoDataSnapshot, GeoIpIndex, GeoSiteIndex, IpIndex, SiteIndex},
+	wire::{self, Text, invalid, section},
 };
 
-#[derive(Archive, Serialize, Default)]
+#[derive(Default)]
 struct Directory {
 	sites: Vec<Entry>,
 	ips: Vec<Entry>,
@@ -31,7 +32,6 @@ const ASN: u8 = 2;
 const PROGRAM: u8 = 3;
 const RESOLVING_PROGRAM: u8 = 4;
 
-#[derive(Archive, Serialize)]
 struct Entry {
 	kind: u8,
 	name: String,
@@ -43,11 +43,11 @@ struct Entry {
 #[derive(Default)]
 struct Writer {
 	directory: Directory,
-	body: AlignedVec,
+	body: Vec<u8>,
 }
 
 impl Writer {
-	fn push(&mut self, name: String, bytes: AlignedVec, site: bool, kind: u8) {
+	fn push(&mut self, name: String, bytes: Vec<u8>, site: bool, kind: u8) {
 		let entries = if matches!(kind, PROGRAM | RESOLVING_PROGRAM) {
 			&mut self.directory.programs
 		} else if site {
@@ -67,33 +67,89 @@ impl Writer {
 	}
 
 	fn site(&mut self, kind: u8, name: String, site: GeoSiteIndex) -> Result<(), GeoDataError> {
-		self.push(
-			name,
-			rkyv::to_bytes::<rkyv::rancor::Error>(&site).map_err(serialize)?,
-			true,
-			kind,
-		);
+		self.push(name, site.encode()?, true, kind);
 		Ok(())
 	}
 
 	fn country(&mut self, kind: u8, name: String, country: GeoIpIndex) -> Result<(), GeoDataError> {
-		self.push(
-			name,
-			rkyv::to_bytes::<rkyv::rancor::Error>(&country).map_err(serialize)?,
-			false,
-			kind,
-		);
+		self.push(name, country.encode()?, false, kind);
 		Ok(())
 	}
 
-	fn finish(self, source: &Fingerprint) -> Result<AlignedVec, GeoDataError> {
-		let directory = rkyv::to_bytes::<rkyv::rancor::Error>(&self.directory).map_err(serialize)?;
+	fn finish(self, source: &Fingerprint) -> Result<Vec<u8>, GeoDataError> {
+		let directory = self.directory.encode()?;
 		Ok(cache::frame(source, &directory, &self.body))
 	}
 }
 
-fn serialize(err: rkyv::rancor::Error) -> GeoDataError {
-	GeoDataError::Serialize(err.to_string())
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct Row {
+	kind: u8,
+	name: Text,
+	offset: U64,
+	length: U64,
+	checksum: Fingerprint,
+}
+
+impl Directory {
+	fn encode(&self) -> Result<Vec<u8>, GeoDataError> {
+		let mut pool = Vec::new();
+		let mut rows = |entries: &[Entry]| -> Result<Vec<Row>, GeoDataError> {
+			entries
+				.iter()
+				.map(|e| {
+					Ok(Row {
+						kind: e.kind,
+						name: Text::push(&mut pool, &e.name)?,
+						offset: e.offset.into(),
+						length: e.length.into(),
+						checksum: e.checksum,
+					})
+				})
+				.collect()
+		};
+		wire::Directory {
+			sites: section(&rows(&self.sites)?)?,
+			ips: section(&rows(&self.ips)?)?,
+			programs: section(&rows(&self.programs)?)?,
+			pool: section(&pool)?,
+		}
+		.encode()
+	}
+}
+
+struct DirectoryView<'a> {
+	sites: &'a [Row],
+	ips: &'a [Row],
+	programs: &'a [Row],
+	pool: &'a str,
+}
+
+impl<'a> DirectoryView<'a> {
+	fn parse(bytes: &'a [u8]) -> Result<Self, GeoDataError> {
+		let dir = wire::Directory::parse(bytes)?;
+		let view = Self {
+			sites: dir.sites.rows()?,
+			ips: dir.ips.rows()?,
+			programs: dir.programs.rows()?,
+			pool: dir.pool.text()?,
+		};
+		for row in view.sites.iter().chain(view.ips).chain(view.programs) {
+			row.name.checked(view.pool)?;
+		}
+		Ok(view)
+	}
+
+	fn find(&self, entries: &[Row], kind: u8, name: &str) -> Option<usize> {
+		entries
+			.binary_search_by(|e| {
+				e.kind
+					.cmp(&kind)
+					.then_with(|| crate::query::cmp_tag(e.name.get(self.pool), name))
+			})
+			.ok()
+	}
 }
 
 // The builder emits contiguous slices in category order. Move each
@@ -104,7 +160,7 @@ pub(super) fn encode(
 	asns: impl Iterator<Item = Result<(String, GeoIpIndex), GeoDataError>>,
 	programs: std::collections::BTreeMap<String, crate::program::Program>,
 	source: &Fingerprint,
-) -> Result<AlignedVec, GeoDataError> {
+) -> Result<Vec<u8>, GeoDataError> {
 	let mut writer = Writer::default();
 	encode_sites(&mut writer, TAG, data.geosite)?;
 	encode_sites(&mut writer, SET, sets.geosite)?;
@@ -116,12 +172,7 @@ pub(super) fn encode(
 	}
 	for (name, program) in programs {
 		let kind = if program.needs_ip() { RESOLVING_PROGRAM } else { PROGRAM };
-		writer.push(
-			name,
-			rkyv::to_bytes::<rkyv::rancor::Error>(&program).map_err(serialize)?,
-			false,
-			kind,
-		);
+		writer.push(name, program.encode()?, false, kind);
 	}
 	writer.finish(source)
 }
@@ -172,11 +223,6 @@ fn encode_ips(writer: &mut Writer, kind: u8, geoip: GeoIpIndex) -> Result<(), Ge
 	Ok(())
 }
 
-fn invalid(msg: impl ToString) -> GeoDataError {
-	GeoDataError::Validate(msg.to_string())
-}
-
-type DirectoryView<'a> = &'a ArchivedDirectory;
 self_cell::self_cell! {
 	struct Catalog {
 		owner: Arc<cache::Archive>,
@@ -193,7 +239,7 @@ self_cell::self_cell! {
 	}
 }
 
-type IpView<'a> = &'a ArchivedGeoIpIndex;
+type IpView<'a> = IpIndex<'a>;
 self_cell::self_cell! {
 	pub(crate) struct IpBlock {
 		owner: Arc<cache::Archive>,
@@ -204,8 +250,8 @@ self_cell::self_cell! {
 
 impl SiteBlock {
 	#[inline]
-	pub fn index(&self) -> &ArchivedGeoSiteIndex {
-		self.borrow_dependent().index
+	pub fn index(&self) -> &SiteIndex<'_> {
+		&self.borrow_dependent().index
 	}
 }
 
@@ -225,7 +271,7 @@ impl IpSelection<'_> {
 
 impl IpBlock {
 	#[inline]
-	pub fn index(&self) -> &ArchivedGeoIpIndex {
+	pub fn index(&self) -> &IpIndex<'_> {
 		self.borrow_dependent()
 	}
 }
@@ -253,35 +299,36 @@ impl Blocks {
 		let (range, end) = cache::directory_range(archive.payload(), expected)?;
 		let start = range.end.next_multiple_of(16);
 		let catalog = Catalog::try_new(Arc::new(archive), |owner| {
-			let dir = rkyv::access::<ArchivedDirectory, rkyv::rancor::Error>(&owner.payload()[range]).map_err(invalid)?;
+			let dir = DirectoryView::parse(&owner.payload()[range])?;
 			let mut next = 0;
-			for (entries, max_kind) in [(&dir.sites, SET), (&dir.ips, ASN), (&dir.programs, RESOLVING_PROGRAM)] {
+			for (entries, max_kind) in [(dir.sites, SET), (dir.ips, ASN), (dir.programs, RESOLVING_PROGRAM)] {
 				let program = max_kind == RESOLVING_PROGRAM;
-				let order = |e: &ArchivedEntry| if program { PROGRAM } else { e.kind };
+				let order = |e: &Row| if program { PROGRAM } else { e.kind };
 				if !entries
 					.windows(2)
-					.all(|w| (order(&w[0]), w[0].name.as_str()) < (order(&w[1]), w[1].name.as_str()))
+					.all(|w| (order(&w[0]), w[0].name.get(dir.pool)) < (order(&w[1]), w[1].name.get(dir.pool)))
 				{
 					return Err(invalid("duplicate or unordered directory entries"));
 				}
-				for entry in entries.iter() {
-					let len = entry.length.to_native();
+				for entry in entries {
+					let name = entry.name.get(dir.pool);
+					let len = entry.length.get();
 					if program
 						&& (entry.kind < PROGRAM
-							|| Self::find(&dir.sites, SET, entry.name.as_str()).is_some()
-							|| Self::find(&dir.ips, SET, entry.name.as_str()).is_some())
+							|| dir.find(dir.sites, SET, name).is_some()
+							|| dir.find(dir.ips, SET, name).is_some())
 					{
 						return Err(invalid("invalid or ambiguous program entry"));
 					}
-					if (program || entry.kind == SET) && !crate::builder::valid_set_name(entry.name.as_str()) {
+					if (program || entry.kind == SET) && !crate::builder::valid_set_name(name) {
 						return Err(invalid("invalid RULE-SET name"));
 					}
 					if entry.kind > max_kind
-						|| (entry.kind == ASN && (entry.name.len() != 6 || !entry.name.bytes().all(|b| b.is_ascii_hexdigit())))
+						|| (entry.kind == ASN && (name.len() != 6 || !name.bytes().all(|b| b.is_ascii_hexdigit())))
 					{
 						return Err(invalid("invalid block kind or ASN bucket"));
 					}
-					if entry.offset.to_native() != next || len == 0 || entry.name.bytes().any(|b| b.is_ascii_lowercase()) {
+					if entry.offset.get() != next || len == 0 || name.bytes().any(|b| b.is_ascii_lowercase()) {
 						return Err(invalid("invalid category name, offset or length"));
 					}
 					next = next
@@ -314,22 +361,17 @@ impl Blocks {
 		))
 	}
 
-	fn find(entries: &[ArchivedEntry], kind: u8, name: &str) -> Option<usize> {
-		entries
-			.binary_search_by(|e| e.kind.cmp(&kind).then_with(|| crate::query::cmp_tag(e.name.as_str(), name)))
-			.ok()
-	}
-
 	fn load<'a, T>(
 		&self,
-		entry: &ArchivedEntry,
+		entry: &Row,
 		slot: &'a Slot<T>,
 		kind: &str,
 		init: impl FnOnce(Arc<cache::Archive>, std::ops::Range<usize>) -> Result<T, GeoDataError>,
 	) -> Result<&'a Arc<T>, GeoDataError> {
 		slot.get_or_init(|| {
-			let start = self.start + entry.offset.to_native() as usize;
-			let range = start..start + entry.length.to_native() as usize;
+			let name = entry.name.get(self.catalog.borrow_dependent().pool);
+			let start = self.start + entry.offset.get() as usize;
+			let range = start..start + entry.length.get() as usize;
 			let owner = self.catalog.borrow_owner();
 			let bytes = &owner.payload()[range.clone()];
 			let hash: Fingerprint = Sha256::digest(bytes).into();
@@ -341,7 +383,7 @@ impl Blocks {
 			result.map(Arc::new).map_err(|e| {
 				format!(
 					"{kind} {}: {e}. Rebuild with GeoDataBuilder::build_and_open using the original sources",
-					entry.name.as_str()
+					name
 				)
 				.into_boxed_str()
 			})
@@ -361,21 +403,21 @@ impl GeoData {
 	}
 
 	fn site_block(&self, kind: u8, tag: &str) -> Result<Option<(usize, &Arc<SiteBlock>)>, GeoDataError> {
-		let entries = &self.blocks.catalog.borrow_dependent().sites;
-		let Some(i) = Blocks::find(entries, kind, tag) else {
+		let dir = self.blocks.catalog.borrow_dependent();
+		let entries = dir.sites;
+		let Some(i) = dir.find(entries, kind, tag) else {
 			return Ok(None);
 		};
 		let entry = &entries[i];
+		let name = entry.name.get(dir.pool);
 		let block = self.blocks.load(
 			entry,
 			&self.blocks.sites[i],
 			if kind == SET { "RULE-SET domains" } else { "GeoSite" },
 			|owner, range| {
 				SiteBlock::try_new(owner, |archive| {
-					let index = rkyv::access::<ArchivedGeoSiteIndex, rkyv::rancor::Error>(&archive.payload()[range])
-						.map_err(invalid)?;
-					index.validate_offsets().map_err(invalid)?;
-					if index.categories.is_empty() || index.categories.iter().any(|c| c.name.as_str() != entry.name.as_str()) {
+					let index = SiteIndex::parse(&archive.payload()[range])?;
+					if index.categories.is_empty() || index.categories.iter().any(|c| index.name(c) != name) {
 						return Err(invalid("GeoSite directory name mismatch"));
 					}
 					SiteView::load(index, self.indexes.as_ref(), i)
@@ -390,21 +432,21 @@ impl GeoData {
 	}
 
 	pub fn has_rule_set(&self, name: &str) -> bool {
-		Blocks::find(&self.blocks.catalog.borrow_dependent().sites, SET, name).is_some()
-			|| self.program_entry(name).is_some()
-			|| Blocks::find(&self.blocks.catalog.borrow_dependent().ips, SET, name).is_some()
+		let dir = self.blocks.catalog.borrow_dependent();
+		dir.find(dir.sites, SET, name).is_some() || self.program_entry(name).is_some() || dir.find(dir.ips, SET, name).is_some()
 	}
 
 	/// Inspect only directory metadata when planning the ACL DNS boundary.
 	pub fn rule_set_has_ip(&self, name: &str) -> bool {
-		Blocks::find(&self.blocks.catalog.borrow_dependent().ips, SET, name).is_some()
-			|| self.program_entry(name).is_some_and(|(_, e)| e.kind == RESOLVING_PROGRAM)
+		let dir = self.blocks.catalog.borrow_dependent();
+		dir.find(dir.ips, SET, name).is_some() || self.program_entry(name).is_some_and(|(_, e)| e.kind == RESOLVING_PROGRAM)
 	}
 
-	fn program_entry(&self, name: &str) -> Option<(usize, &ArchivedEntry)> {
-		let entries = &self.blocks.catalog.borrow_dependent().programs;
+	fn program_entry(&self, name: &str) -> Option<(usize, &Row)> {
+		let dir = self.blocks.catalog.borrow_dependent();
+		let entries = dir.programs;
 		let i = entries
-			.binary_search_by(|e| crate::query::cmp_tag(e.name.as_str(), name))
+			.binary_search_by(|e| crate::query::cmp_tag(e.name.get(dir.pool), name))
 			.ok()?;
 		Some((i, &entries[i]))
 	}
@@ -439,21 +481,22 @@ impl GeoData {
 		let Some(selection) = self.ip_block(ASN, &key[..6])? else {
 			return Ok(None);
 		};
-		Ok(selection
-			.block
-			.index()
+		let index = selection.block.index();
+		Ok(index
 			.countries
-			.binary_search_by(|row| row.name.as_str().cmp(key.as_str()))
+			.binary_search_by(|row| row.name.get(index.pool).cmp(key.as_str()))
 			.ok()
 			.map(|row| IpSelection { row, ..selection }))
 	}
 
 	fn ip_block(&self, kind: u8, tag: &str) -> Result<Option<IpSelection<'_>>, GeoDataError> {
-		let entries = &self.blocks.catalog.borrow_dependent().ips;
-		let Some(i) = Blocks::find(entries, kind, tag) else {
+		let dir = self.blocks.catalog.borrow_dependent();
+		let entries = dir.ips;
+		let Some(i) = dir.find(entries, kind, tag) else {
 			return Ok(None);
 		};
 		let entry = &entries[i];
+		let name = entry.name.get(dir.pool);
 		let block = self.blocks.load(
 			entry,
 			&self.blocks.ips[i],
@@ -464,21 +507,22 @@ impl GeoData {
 			},
 			|owner, range| {
 				IpBlock::try_new(owner, |archive| {
-					let index =
-						rkyv::access::<ArchivedGeoIpIndex, rkyv::rancor::Error>(&archive.payload()[range]).map_err(invalid)?;
-					index.validate_offsets().map_err(invalid)?;
+					let index = IpIndex::parse(&archive.payload()[range])?;
 					if kind == ASN {
 						if index.countries.is_empty()
-							|| !index.countries.windows(2).all(|w| w[0].name.as_str() < w[1].name.as_str())
+							|| !index
+								.countries
+								.windows(2)
+								.all(|w| w[0].name.get(index.pool) < w[1].name.get(index.pool))
 							|| index.countries.iter().any(|c| {
-								let name = c.name.as_str();
-								name.len() != 8
-									|| !name.starts_with(entry.name.as_str())
-									|| !name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+								let row = c.name.get(index.pool);
+								row.len() != 8
+									|| !row.starts_with(name)
+									|| !row.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
 							}) {
 							return Err(invalid("invalid ASN bucket rows"));
 						}
-					} else if index.countries.len() != 1 || index.countries[0].name.as_str() != entry.name.as_str() {
+					} else if index.countries.len() != 1 || index.countries[0].name.get(index.pool) != name {
 						return Err(invalid("GeoIP directory name mismatch"));
 					}
 					Ok(index)
@@ -493,20 +537,10 @@ impl GeoData {
 pub(super) fn write_cache(snapshot: &GeoDataSnapshot) -> tempfile::NamedTempFile {
 	let mut writer = Writer::default();
 	if let Some(tag) = snapshot.geosite.categories.first() {
-		writer.push(
-			tag.name.clone(),
-			rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot.geosite).unwrap(),
-			true,
-			TAG,
-		);
+		writer.push(tag.name.clone(), snapshot.geosite.encode().unwrap(), true, TAG);
 	}
 	if let Some(tag) = snapshot.geoip.countries.first() {
-		writer.push(
-			tag.name.clone(),
-			rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot.geoip).unwrap(),
-			false,
-			TAG,
-		);
+		writer.push(tag.name.clone(), snapshot.geoip.encode().unwrap(), false, TAG);
 	}
 	let bytes = writer.finish(&[0; 32]).unwrap();
 	let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -519,13 +553,97 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn directory_domains_and_ip_rows_borrow_the_same_file_mapping() {
+		let tmp = tempfile::tempdir().unwrap();
+		let path = tmp.path().join("geo.cache");
+		let set = crate::RuleSet::new()
+			.domain("example.test")
+			.ip_cidr("192.0.2.0/24".parse().unwrap())
+			.ip_cidr("2001:db8::/32".parse().unwrap());
+		drop(GeoData::builder().rule_set("demo", set).build_and_open(&path).unwrap());
+		let db = GeoData::open(&path).unwrap();
+		let catalog = &db.blocks.catalog;
+		let cache::Archive::Mapped { map, .. } = catalog.borrow_owner().as_ref() else {
+			panic!("expected mmap")
+		};
+		let mapped = |bytes: &[u8]| {
+			assert!(!bytes.is_empty());
+			assert!(map.as_ptr_range().contains(&bytes.as_ptr()));
+			assert!(bytes.as_ptr_range().end <= map.as_ptr_range().end);
+		};
+		mapped(catalog.borrow_dependent().sites.as_bytes());
+		let site = db.set_site("demo").unwrap().unwrap().1.index();
+		mapped(site.categories.as_bytes());
+		mapped(site.exact_domains.get(0).as_bytes());
+		assert_eq!(site.exact_domains.get(0), "example.test");
+		let ips = db.set_ip("demo").unwrap().unwrap().block.index();
+		mapped(ips.countries.as_bytes());
+		mapped(ips.v4_ranges.as_bytes());
+		mapped(ips.v6_ranges.as_bytes());
+	}
+
+	#[test]
+	fn owned_snapshot_reuses_the_supplied_allocation() {
+		let bytes = Writer::default().finish(&[0; 32]).unwrap();
+		let start = bytes.as_ptr();
+		let db = GeoData::from_snapshot_vec(bytes).unwrap();
+		assert_eq!(db.blocks.catalog.borrow_owner().payload().as_ptr(), start);
+	}
+
+	#[test]
+	fn invalid_domain_offsets_are_rejected_even_with_a_valid_checksum() {
+		let site = GeoSiteIndex {
+			categories: vec![crate::snapshot::CategoryInfo {
+				name: "A".into(),
+				exact_len: 1,
+				..Default::default()
+			}],
+			exact_domains: vec!["é".into()],
+			..Default::default()
+		}
+		.encode()
+		.unwrap();
+		for offsets in [vec![], vec![1, 2], vec![3, 1], vec![1, u32::MAX]] {
+			let mut b = wire::SiteBlock::parse(&site).unwrap();
+			let offsets: Vec<_> = offsets
+				.into_iter()
+				.map(zerocopy::byteorder::little_endian::U32::new)
+				.collect();
+			b.exact = section(&offsets).unwrap();
+			let mut writer = Writer::default();
+			writer.push("A".into(), b.encode().unwrap(), true, TAG);
+			let db = GeoData::from_snapshot_bytes(&writer.finish(&[0; 32]).unwrap()).unwrap();
+			assert!(matches!(db.site("A"),Err(GeoDataError::Validate(msg)) if msg.contains("string offsets")));
+		}
+	}
+
+	#[test]
+	fn vest_blocks_reject_partial_rows_truncation_and_trailing_data() {
+		let mut bytes = GeoIpIndex {
+			countries: vec![],
+			v4_ranges: vec![crate::snapshot::RangeV4 { start: 1, end: 2 }],
+			v6_ranges: vec![],
+		}
+		.encode()
+		.unwrap();
+		for end in 0..bytes.len() {
+			assert!(IpIndex::parse(&bytes[..end]).is_err());
+		}
+		let mut block = wire::IpBlock::parse(&bytes).unwrap();
+		block.v4 = section(&[0u8; 7]).unwrap();
+		assert!(IpIndex::parse(&block.encode().unwrap()).is_err());
+		bytes.push(0);
+		assert!(IpIndex::parse(&bytes).is_err());
+	}
+
+	#[test]
 	fn valid_checksums_do_not_bypass_structural_validation() {
 		let source = [0; 32];
 		let invalid_dir = cache::frame(&source, &[0xff; 8], &[]);
 		assert!(GeoData::from_snapshot_bytes(&invalid_dir).is_err());
 
 		let mut writer = Writer::default();
-		let mut bad = AlignedVec::new();
+		let mut bad = Vec::new();
 		bad.extend_from_slice(&[0xff; 4]);
 		writer.push("EVIL".into(), bad, true, TAG);
 		let bytes = writer.finish(&source).unwrap();
@@ -623,9 +741,9 @@ mod tests {
 				},
 				selectors: vec![],
 			};
-			let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program).unwrap();
+			let bytes = program.encode().unwrap();
 			writer.push("BAD".into(), bytes, false, kind);
-			let mut truncated = AlignedVec::new();
+			let mut truncated = Vec::new();
 			truncated.extend_from_slice(&[0xff; 4]);
 			writer.push("TRUNCATED".into(), truncated, false, PROGRAM);
 			let db = GeoData::from_snapshot_bytes(&writer.finish(&[0; 32]).unwrap()).unwrap();

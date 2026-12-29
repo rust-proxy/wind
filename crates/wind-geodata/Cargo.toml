@@ -3,7 +3,7 @@ name = "wind-geodata"
 version.workspace = true
 repository.workspace = true
 edition.workspace = true
-description = "GeoSite/GeoIP data loader with rkyv zero-copy mmap support"
+description = "GeoSite/GeoIP data loader with Vest zero-copy mmap support"
 license.workspace = true
 
 [package.metadata.verus]
@@ -23,6 +23,9 @@ clash-text = []
 sing-box-json = ["dep:serde", "dep:serde_json"]
 all-formats = ["dat", "mmdb", "mrs", "srs", "clash-yaml", "clash-text", "sing-box-json"]
 
+[build-dependencies]
+vest.workspace = true
+
 [dependencies]
 wind-rule.workspace = true
 arrayvec = "0.7"
@@ -38,7 +41,8 @@ zstd = { version = "0.14", default-features = false, optional = true }
 regex = "1"
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "syntax", "std", "unicode"] }
 self_cell = "1"
-rkyv = { version = "0.8", features = ["bytecheck"] }
+vest_lib.workspace = true
+zerocopy = { version = "0.8", features = ["derive"] }
 memmap2 = "0.9"
 sha2 = "0.11"
 

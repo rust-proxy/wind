@@ -13,7 +13,7 @@ use geosite_rs::{
 	domain::{Attribute, Type},
 	encode_geoip, encode_geosite,
 };
-use wind_geodata::{GeoData, GeoSiteDomain};
+use wind_geodata::{GeoData, GeoIpMap, GeoSiteDomain, GeoSiteMap, PortMap};
 
 fn domain(kind: Type, value: &str, keys: &[&str]) -> Domain {
 	Domain {
@@ -150,9 +150,25 @@ fn bench_geoip(c: &mut Criterion, geo: &Arc<GeoData>) {
 }
 
 fn bench_queries(c: &mut Criterion) {
-	let geo = Arc::new(GeoData::from_bytes(&sites(), &countries()).unwrap());
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("geo.cache");
+	let geo = Arc::new(GeoData::build_and_open(&sites(), &countries(), &path).unwrap());
 	bench_geosite(c, &geo);
 	bench_geoip(c, &geo);
+
+	let groups = ["exact", "suffix"].map(|s| geo.bind_geosite(s).unwrap());
+	let names = GeoSiteMap::new(groups.iter().enumerate()).unwrap();
+	let regions = ["region122", "region123"].map(|s| geo.bind_geoip(s).unwrap());
+	let ips = GeoIpMap::new(regions.iter().enumerate()).unwrap();
+	let ports = PortMap::new(Some(&geo), (0..4096u16).map(|n| (n as usize, n * 4, n * 4 + 1))).unwrap();
+	let host = GeoSiteDomain::new("www.site1731.test");
+	let ip = "10.123.86.1".parse().unwrap();
+	assert_eq!(names.first_before(&host, 2), Some(1));
+	assert_eq!(ips.first(ip), Some(1));
+	assert_eq!(ports.first(4001), Some(1000));
+	c.bench_function("ordered/suffix", |b| b.iter(|| names.first_before(black_box(&host), 2)));
+	c.bench_function("ordered/ipv4", |b| b.iter(|| ips.first(black_box(ip))));
+	c.bench_function("ordered/port", |b| b.iter(|| ports.first(black_box(4001))));
 }
 
 criterion_group!(benches, bench_queries);

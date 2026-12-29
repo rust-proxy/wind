@@ -100,7 +100,7 @@ async fn mmdb_sources_bind_in_both_directions_and_preserve_bucket_rows() {
 	assert!(GeoData::builder().asn_mmdb(&country).build().is_err());
 	assert!(GeoData::builder().geoip_mmdb(&asn).build().is_err());
 	let tmp = tempfile::tempdir().unwrap();
-	let path = tmp.path().join("geo.rkyv");
+	let path = tmp.path().join("geo.cache");
 	let db = Arc::new(
 		GeoData::builder()
 			.geoip_mmdb(&country)
@@ -272,7 +272,7 @@ async fn rule_sets_bind_before_dns_respect_no_resolve_and_preserve_negation() {
 #[test]
 fn damaged_asn_and_set_are_rejected_only_when_referenced() {
 	let tmp = tempfile::tempdir().unwrap();
-	let path = tmp.path().join("geo.rkyv");
+	let path = tmp.path().join("geo.cache");
 	let asn = mmdb("GeoLite2-ASN", 4, &asn_record(64512), &asn_record(65536));
 	drop(
 		GeoData::builder()
@@ -283,7 +283,9 @@ fn damaged_asn_and_set_are_rejected_only_when_referenced() {
 	);
 	let mut bytes = std::fs::read(&path).unwrap();
 	for key in [b"bad.example".as_slice(), b"0000FC00".as_slice()] {
-		let at = bytes.windows(key.len()).position(|w| w == key).unwrap();
+		// Adjacent ASN bucket names in the directory can also spell the row
+		// key. The block follows the directory.
+		let at = bytes.windows(key.len()).rposition(|w| w == key).unwrap();
 		bytes[at] ^= 1;
 	}
 	std::fs::write(&path, bytes).unwrap();

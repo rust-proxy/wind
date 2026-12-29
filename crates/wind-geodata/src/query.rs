@@ -6,7 +6,6 @@ use std::{
 };
 
 use arrayvec::ArrayString;
-use rkyv::{Archived, vec::ArchivedVec};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -17,65 +16,44 @@ mod lookup_order;
 pub(crate) mod ordered;
 mod search;
 
-impl ArchivedRangeV4 {
-	fn bounds(&self) -> (u32, u32) {
-		(self.start.to_native(), self.end.to_native())
-	}
-}
-
-impl ArchivedRangeV6 {
-	fn bounds(&self) -> (u128, u128) {
-		(self.start.to_native(), self.end.to_native())
-	}
-}
-
-impl ArchivedGeoDataSnapshot {
-	/// Verify every category/country slice `[start, start + len)` lies within
-	/// its backing vector, that the name lists are sorted for the binary
-	/// searches, and that each domain/range slice itself carries the order the
-	/// queries rely on. rkyv's structural check does not cover these
-	/// application-level invariants, so a corrupt or bit-flipped cache that
-	/// still passes it could otherwise drive an out-of-bounds index panic on
-	/// every query (DoS) or, for an unordered slice, silently answer with wrong
-	/// match results.
-	pub fn validate_offsets(&self) -> Result<(), String> {
-		self.geosite.validate_offsets()?;
-		self.geoip.validate_offsets()
-	}
-}
-
-impl ArchivedGeoSiteIndex {
+impl SiteIndex<'_> {
 	pub(crate) fn validate_offsets(&self) -> Result<(), String> {
 		let gs = self;
 		let (ex, sf, kw) = (gs.exact_domains.len(), gs.suffix_domains.len(), gs.keyword_domains.len());
 		let mut prev: Option<&str> = None;
-		for c in gs.categories.iter() {
-			let exact = check_slice(c.exact_start.to_native(), c.exact_len.to_native(), ex, "geosite exact")?;
+		for c in gs.categories {
+			check_slice(
+				c.attr_start.get(),
+				c.attr_len.get(),
+				gs.attributes.len(),
+				"geosite attributes",
+			)?;
+			let exact = check_slice(c.exact_start.get(), c.exact_len.get(), ex, "geosite exact")?;
 			#[rustfmt::skip]
 			/* The archive adapter supplies the string comparator and formats the exact-domain error.
 			 * Origin Rust: check_ascending(&gs.exact_domains, exact, "geosite exact domains")?;
 			 */
 			check_domain_order(&gs.exact_domains, exact, "geosite exact domains")?;
-			let suffix = check_slice(c.suffix_start.to_native(), c.suffix_len.to_native(), sf, "geosite suffix")?;
+			let suffix = check_slice(c.suffix_start.get(), c.suffix_len.get(), sf, "geosite suffix")?;
 			#[rustfmt::skip]
 			/* The archive adapter supplies the string comparator and formats the suffix-domain error.
 			 * Origin Rust: check_ascending(&gs.suffix_domains, suffix, "geosite suffix domains")?;
 			 */
 			check_domain_order(&gs.suffix_domains, suffix, "geosite suffix domains")?;
-			let keyword = check_slice(c.keyword_start.to_native(), c.keyword_len.to_native(), kw, "geosite keyword")?;
+			let keyword = check_slice(c.keyword_start.get(), c.keyword_len.get(), kw, "geosite keyword")?;
 			#[rustfmt::skip]
 			/* The archive adapter supplies the string comparator and formats the keyword-domain error.
 			 * Origin Rust: check_ascending(&gs.keyword_domains, keyword, "geosite keyword domains")?;
 			 */
 			check_domain_order(&gs.keyword_domains, keyword, "geosite keyword domains")?;
 			let regex = check_slice(
-				c.regex_start.to_native(),
-				c.regex_len.to_native(),
+				c.regex_start.get(),
+				c.regex_len.get(),
 				gs.regex_domains.len(),
 				"geosite regex",
 			)?;
 			check_domain_order(&gs.regex_domains, regex, "geosite regex domains")?;
-			let name = c.name.as_str();
+			let name = gs.name(c);
 			if let Some(p) = prev
 				&& p > name
 			{
@@ -88,19 +66,25 @@ impl ArchivedGeoSiteIndex {
 	}
 }
 
-impl ArchivedGeoIpIndex {
+impl IpIndex<'_> {
 	pub(crate) fn validate_offsets(&self) -> Result<(), String> {
 		let gi = self;
 		let (v4, v6) = (gi.v4_ranges.len(), gi.v6_ranges.len());
 		let mut prev: Option<&str> = None;
 		for c in gi.countries.iter() {
-			let v4_slice = check_slice(c.v4_start.to_native(), c.v4_len.to_native(), v4, "geoip v4")?;
-			ranges::v4::validate(v4_slice.start, v4_slice.end, |i| gi.v4_ranges[i].bounds())
-				.map_err(|e| e.message("geoip v4"))?;
-			let v6_slice = check_slice(c.v6_start.to_native(), c.v6_len.to_native(), v6, "geoip v6")?;
-			ranges::v6::validate(v6_slice.start, v6_slice.end, |i| gi.v6_ranges[i].bounds())
-				.map_err(|e| e.message("geoip v6"))?;
-			let name = c.name.as_str();
+			let v4_slice = check_slice(c.v4_start.get(), c.v4_len.get(), v4, "geoip v4")?;
+			ranges::v4::validate(v4_slice.start, v4_slice.end, |i| {
+				let [lo, hi] = gi.v4_ranges[i];
+				(lo.get(), hi.get())
+			})
+			.map_err(|e| e.message("geoip v4"))?;
+			let v6_slice = check_slice(c.v6_start.get(), c.v6_len.get(), v6, "geoip v6")?;
+			ranges::v6::validate(v6_slice.start, v6_slice.end, |i| {
+				let [lo, hi] = gi.v6_ranges[i];
+				(lo.get(), hi.get())
+			})
+			.map_err(|e| e.message("geoip v6"))?;
+			let name = c.name.get(gi.pool);
 			if let Some(p) = prev
 				&& p > name
 			{
@@ -125,13 +109,13 @@ fn check_slice(start: u32, len: u32, total: usize, what: &str) -> Result<Range<u
 /// builder sorts and dedups every list and the queries binary-search it, so an
 /// out-of-order slice would silently miss entries instead of failing.
 #[rustfmt::skip]
-fn check_domain_order(v: &ArchivedVec<Archived<String>>, slice: Range<usize>, what: &str) -> Result<(), String> {
-	/* vstd has no model for rkyv string access or diagnostic formatting. Supply Rust's strict comparison
+fn check_domain_order(v: &Strings<'_>, slice: Range<usize>, what: &str) -> Result<(), String> {
+	/* vstd has no model for pool access or diagnostic formatting. Supply Rust's strict comparison
 	 * to the checked scan and format the same first offending pair at the archive boundary.
 	 * Origin Rust:
 	 * let mut prev: Option<&str> = None;
 	 * for i in slice {
-	 *     let cur = v[i].as_str();
+	 *     let cur = v.get(i);
 	 *     if let Some(p) = prev && p >= cur {
 	 *         return Err(format!("{what} not sorted: {p:?} before {cur:?}"));
 	 *     }
@@ -139,51 +123,49 @@ fn check_domain_order(v: &ArchivedVec<Archived<String>>, slice: Range<usize>, wh
 	 * }
 	 * Ok(())
 	 */
-	check_ascending(v.as_slice(), slice, |a, b| a.as_str() < b.as_str()).map_err(|i| {
-		let p = v[i - 1].as_str();
-		let cur = v[i].as_str();
+	check_ascending(v.len(), slice, |i| v.get(i - 1) < v.get(i)).map_err(|i| {
+		let p = v.get(i - 1);
+		let cur = v.get(i);
 		format!("{what} not sorted: {p:?} before {cur:?}")
 	})
 }
 
 vstd::prelude::verus! {
 
-spec fn ascending_at<T, F: Fn(&T, &T) -> bool>(names: Seq<T>, less: F, i: int) -> bool {
-	call_ensures(less, (&names[i - 1], &names[i]), true)
+spec fn ascending_at<F: Fn(usize) -> bool>(less: F, i: int) -> bool {
+	call_ensures(less, (i as usize,), true)
 }
 
-spec fn comparable<T, F: Fn(&T, &T) -> bool>(less: F) -> bool {
-	&&& forall|a: &T, b: &T| #[trigger] call_requires(less, (a, b))
-	&&& forall|a: &T, b: &T| #[trigger] call_ensures(less, (a, b), false) ==> !call_ensures(less, (a, b), true)
+spec fn comparable<F: Fn(usize) -> bool>(less: F, len: usize) -> bool {
+	&&& forall|i: usize| 0 < i < len ==> #[trigger] call_requires(less, (i,))
+	&&& forall|i: usize| 0 < i < len && #[trigger] call_ensures(less, (i,), false) ==> !call_ensures(less, (i,), true)
 }
 
-spec fn strictly_ascending<T, F: Fn(&T, &T) -> bool>(names: Seq<T>, less: F, start: usize, end: usize) -> bool {
-	forall|i: int| start < i < end ==> #[trigger] ascending_at(names, less, i)
+spec fn strictly_ascending<F: Fn(usize) -> bool>(less: F, start: usize, end: usize) -> bool {
+	forall|i: int| start < i < end ==> #[trigger] ascending_at(less, i)
 }
 
-/* The verified loop uses a slice and a comparator so it can check adjacent elements without rkyv specifications.
- * Origin Rust: <none; new executable code>
- */
-fn check_ascending<T, F: Fn(&T, &T) -> bool>(names: &[T], slice: Range<usize>, less: F) -> (result: Result<(), usize>)
+// The comparator reads keys i-1 and i from the same borrowed offset table.
+fn check_ascending<F: Fn(usize) -> bool>(_len: usize, slice: Range<usize>, less: F) -> (result: Result<(), usize>)
 	requires
-		slice.start <= slice.end <= names.len(),
-		comparable::<T, F>(less),
+		slice.start <= slice.end <= _len,
+		comparable(less, _len),
 	ensures
-		result.is_ok() == strictly_ascending(names@, less, slice.start, slice.end),
+		result.is_ok() == strictly_ascending(less, slice.start, slice.end),
 		result matches Err(i) ==> {
 			&&& slice.start < i < slice.end
-			&&& strictly_ascending(names@, less, slice.start, i)
-			&&& !ascending_at(names@, less, i as int)
+			&&& strictly_ascending(less, slice.start, i)
+			&&& !ascending_at(less, i as int)
 		},
 {
 	for i in slice.start..slice.end
 		invariant
-			slice.start <= i <= slice.end <= names.len(),
-			comparable::<T, F>(less),
-			strictly_ascending(names@, less, slice.start, i),
+			slice.start <= i <= slice.end <= _len,
+			comparable(less, _len),
+			strictly_ascending(less, slice.start, i),
 	{
-		if i > slice.start && !less(&names[i - 1], &names[i]) {
-			assert(!ascending_at(names@, less, i as int));
+		if i > slice.start && !less(i) {
+			assert(!ascending_at(less, i as int));
 			return Err(i);
 		}
 	}
@@ -463,14 +445,16 @@ impl GeoIp {
 	}
 }
 
-impl ArchivedGeoSiteIndex {
+impl SiteIndex<'_> {
 	/// For repeated queries use GeoData::geosite_lookup, which keeps the
 	/// compiled expressions for the lifetime of the mapping.
+	#[cfg(all(test, feature = "dat"))]
 	pub fn contains(&self, category: &str, domain: &str) -> bool {
 		self.contains_with(category, domain, |i, host| {
-			self.regex_domains[i]
+			self.regex_domains
+				.slice(i)
 				.iter()
-				.any(|p| crate::compile_regex(p.as_str()).is_ok_and(|re| re.is_match(host)))
+				.any(|p| crate::compile_regex(p).is_ok_and(|re| re.is_match(host)))
 		})
 	}
 
@@ -489,38 +473,38 @@ impl ArchivedGeoSiteIndex {
 		let mut parts = selector.split('@').map(str::trim);
 		let category = parts.next().filter(|key| !key.is_empty())?;
 		let attrs = parts.filter(|key| !key.is_empty());
-		let mut idx = binary_search_cat(&self.categories, category)?;
+		let mut idx = binary_search_cat(self, category)?;
 		// Binary search may return any group with this name.
-		let name = self.categories[idx].name.as_str();
-		while idx > 0 && self.categories[idx - 1].name.as_str() == name {
+		let name = self.name(&self.categories[idx]);
+		while idx > 0 && self.name(&self.categories[idx - 1]) == name {
 			idx -= 1;
 		}
 		Some(
 			(idx..self.categories.len())
-				.take_while(move |&i| self.categories[i].name.as_str() == name)
+				.take_while(move |&i| self.name(&self.categories[i]) == name)
 				.filter(move |&i| {
-					let keys = &self.categories[i].attributes;
-					attrs
-						.clone()
-						.all(|key| keys.iter().any(|a| a.as_str().eq_ignore_ascii_case(key)))
+					let c = &self.categories[i];
+					let start = c.attr_start.get() as usize;
+					let keys = self.attributes.slice(start..start + c.attr_len.get() as usize);
+					attrs.clone().all(|key| keys.iter().any(|a| a.eq_ignore_ascii_case(key)))
 				}),
 		)
 	}
 
 	pub(crate) fn group_matches(
 		&self,
-		cat: &ArchivedCategoryInfo,
+		cat: &Category,
 		domain: &str,
 		regex_match: &impl Fn(Range<usize>, &str) -> bool,
 	) -> bool {
-		let exact_start = cat.exact_start.to_native() as usize;
-		let exact_len = cat.exact_len.to_native() as usize;
+		let exact_start = cat.exact_start.get() as usize;
+		let exact_len = cat.exact_len.get() as usize;
 		if binary_search_str(&self.exact_domains, exact_start, exact_len, domain).is_some() {
 			return true;
 		}
 
-		let suffix_start = cat.suffix_start.to_native() as usize;
-		let suffix_len = cat.suffix_len.to_native() as usize;
+		let suffix_start = cat.suffix_start.get() as usize;
+		let suffix_len = cat.suffix_len.get() as usize;
 		if suffix_match(&self.suffix_domains, suffix_start, suffix_len, domain) {
 			return true;
 		}
@@ -528,24 +512,19 @@ impl ArchivedGeoSiteIndex {
 		self.pattern_matches(cat, domain, regex_match)
 	}
 
-	fn pattern_matches(
-		&self,
-		cat: &ArchivedCategoryInfo,
-		domain: &str,
-		regex_match: &impl Fn(Range<usize>, &str) -> bool,
-	) -> bool {
-		let keyword_start = cat.keyword_start.to_native() as usize;
-		let keyword_len = cat.keyword_len.to_native() as usize;
-		let start = cat.regex_start.to_native() as usize;
-		let len = cat.regex_len.to_native() as usize;
+	fn pattern_matches(&self, cat: &Category, domain: &str, regex_match: &impl Fn(Range<usize>, &str) -> bool) -> bool {
+		let keyword_start = cat.keyword_start.get() as usize;
+		let keyword_len = cat.keyword_len.get() as usize;
+		let start = cat.regex_start.get() as usize;
+		let len = cat.regex_len.get() as usize;
 		keyword_match(&self.keyword_domains, keyword_start, keyword_len, domain)
 			|| (len != 0 && regex_match(start..start + len, domain))
 	}
 }
 
 /// Case-insensitive binary search over the uppercase-stored category names.
-fn binary_search_cat(cats: &ArchivedVec<ArchivedCategoryInfo>, name: &str) -> Option<usize> {
-	search::find(0, cats.len(), |i| cmp_tag(cats[i].name.as_str(), name))
+fn binary_search_cat(index: &SiteIndex<'_>, name: &str) -> Option<usize> {
+	search::find(0, index.categories.len(), |i| cmp_tag(index.name(&index.categories[i]), name))
 }
 
 // Snapshot tags are uppercase. Fold only the query bytes we actually compare.
@@ -553,14 +532,14 @@ pub(crate) fn cmp_tag(stored: &str, query: &str) -> std::cmp::Ordering {
 	stored.bytes().cmp(query.bytes().map(|b| b.to_ascii_uppercase()))
 }
 
-fn binary_search_str(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, needle: &str) -> Option<usize> {
-	search::find(start, start + len, |i| v[i].as_str().cmp(needle))
+fn binary_search_str(v: &Strings<'_>, start: usize, len: usize, needle: &str) -> Option<usize> {
+	search::find(start, start + len, |i| v.bytes(i).cmp(needle.as_bytes()))
 }
 
 /// Matches `domain` against a v2ray "Domain" (suffix) list: the domain itself,
 /// or any parent reached by stripping leading labels. `domain` must already be
 /// lowercase.
-fn suffix_match(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, domain: &str) -> bool {
+fn suffix_match(v: &Strings<'_>, start: usize, len: usize, domain: &str) -> bool {
 	if len == 0 {
 		return false;
 	}
@@ -570,22 +549,15 @@ fn suffix_match(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, dom
 }
 
 /// Matches `domain` (already lowercase) against a v2ray "Plain" keyword list.
-fn keyword_match(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, domain: &str) -> bool {
+fn keyword_match(v: &Strings<'_>, start: usize, len: usize, domain: &str) -> bool {
 	if len == 0 {
 		return false;
 	}
 	let end = start + len;
-	(start..end).any(|i| domain.contains(v[i].as_str()))
+	(start..end).any(|i| domain.contains(v.get(i)))
 }
 
-impl ArchivedGeoIpIndex {
-	pub fn contains(&self, country: &str, ip: std::net::IpAddr) -> bool {
-		let Some(idx) = binary_search_country(&self.countries, country) else {
-			return false;
-		};
-		self.contains_at(idx, ip)
-	}
-
+impl IpIndex<'_> {
 	pub(crate) fn contains_at(&self, idx: usize, ip: IpAddr) -> bool {
 		// Dispatch by endpoint identity so an IPv4-mapped IPv6 spelling cannot
 		// bypass the IPv4 ranges used by GeoIP policy.
@@ -597,38 +569,47 @@ impl ArchivedGeoIpIndex {
 		match ip {
 			std::net::IpAddr::V4(v4) => {
 				let addr = u32::from(v4);
-				let start = c.v4_start.to_native() as usize;
-				let len = c.v4_len.to_native() as usize;
-				range_contains_v4(&self.v4_ranges, start, len, addr)
+				let start = c.v4_start.get() as usize;
+				let len = c.v4_len.get() as usize;
+				range_contains_v4(self.v4_ranges, start, len, addr)
 			}
 			std::net::IpAddr::V6(v6) => {
 				let addr = u128::from(v6);
-				let start = c.v6_start.to_native() as usize;
-				let len = c.v6_len.to_native() as usize;
-				range_contains_v6(&self.v6_ranges, start, len, addr)
+				let start = c.v6_start.get() as usize;
+				let len = c.v6_len.get() as usize;
+				range_contains_v6(self.v6_ranges, start, len, addr)
 			}
 		}
 	}
 }
 
 /// Case-insensitive binary search over the uppercase-stored country names.
-fn binary_search_country(cs: &ArchivedVec<ArchivedCountryInfo>, name: &str) -> Option<usize> {
-	search::find(0, cs.len(), |i| cmp_tag(cs[i].name.as_str(), name))
+#[cfg(test)]
+fn binary_search_country(index: &IpIndex<'_>, name: &str) -> Option<usize> {
+	search::find(0, index.countries.len(), |i| {
+		cmp_tag(index.countries[i].name.get(index.pool), name)
+	})
 }
 
 /// Snapshot validation checked these slice bounds and the order of its decoded
 /// intervals.
-fn range_contains_v4(ranges: &ArchivedVec<ArchivedRangeV4>, start: usize, len: usize, addr: u32) -> bool {
-	ranges::v4::contains(start, start + len, addr, |i| ranges[i].bounds())
+fn range_contains_v4(ranges: &[V4], start: usize, len: usize, addr: u32) -> bool {
+	ranges::v4::contains(start, start + len, addr, |i| {
+		let [lo, hi] = ranges[i];
+		(lo.get(), hi.get())
+	})
 }
 
-fn range_contains_v6(ranges: &ArchivedVec<ArchivedRangeV6>, start: usize, len: usize, addr: u128) -> bool {
-	ranges::v6::contains(start, start + len, addr, |i| ranges[i].bounds())
+fn range_contains_v6(ranges: &[V6], start: usize, len: usize, addr: u128) -> bool {
+	ranges::v6::contains(start, start + len, addr, |i| {
+		let [lo, hi] = ranges[i];
+		(lo.get(), hi.get())
+	})
 }
 
 #[cfg(test)]
 mod tests {
-	use rkyv::rancor;
+
 
 	use super::*;
 
@@ -685,13 +666,17 @@ mod tests {
 	/// Serialise a name list into the archived representation the queries
 	/// binary-search, so the tests exercise the archived bytes rather than the
 	/// live `Vec<String>`.
-	fn archived_domains(names: &[&str]) -> rkyv::util::AlignedVec {
-		let list: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
-		rkyv::api::high::to_bytes::<rancor::Error>(&list).expect("serialize a Vec<String>")
+	fn archived_domains(names: &[&str]) -> Vec<u8> {
+		GeoSiteIndex {
+			exact_domains: names.iter().map(|s| s.to_string()).collect(),
+			..Default::default()
+		}
+		.encode()
+		.unwrap()
 	}
 
-	fn domains(bytes: &rkyv::util::AlignedVec) -> &ArchivedVec<Archived<String>> {
-		rkyv::access::<ArchivedVec<Archived<String>>, rancor::Error>(&bytes[..]).expect("access the archived list")
+	fn domains(bytes: &[u8]) -> Strings<'_> {
+		SiteIndex::parse(bytes).unwrap().exact_domains
 	}
 
 	#[rustfmt::skip]
@@ -701,7 +686,7 @@ mod tests {
 	#[test]
 	fn domain_order_reports_the_first_nonascending_pair_in_the_slice() {
 		let bytes = archived_domains(&["z", "", "a", "é", "é", "b", "a", "x\ny", "a"]);
-		let names = domains(&bytes);
+		let names = &domains(&bytes);
 		for slice in [0..0, 3..4, 1..4, 8..9, 9..9] {
 			assert_eq!(check_domain_order(names, slice, "domains"), Ok(()));
 		}
@@ -715,17 +700,19 @@ mod tests {
 		}
 	}
 
-	fn slice<T>(items: &[T], start: usize, len: usize) -> impl Iterator<Item = (usize, &T)> {
-		(start..start + len).filter_map(move |i| items.get(i).map(|item| (i, item)))
-	}
-
 	#[test]
 	fn ipv4_search_matches_scan_in_every_country_slice() {
 		let max = u32::MAX;
 		let intervals = [(0, 2), (3, 4), (7, 7), (max - 1, max)];
 		let native: Vec<_> = intervals.iter().map(|&(start, end)| RangeV4 { start, end }).collect();
-		let bytes = rkyv::to_bytes::<rancor::Error>(&native).unwrap();
-		let archive = rkyv::access::<ArchivedVec<ArchivedRangeV4>, rancor::Error>(&bytes).unwrap();
+		let bytes = GeoIpIndex {
+			countries: vec![],
+			v4_ranges: native,
+			v6_ranges: vec![],
+		}
+		.encode()
+		.unwrap();
+		let archive = IpIndex::parse(&bytes).unwrap().v4_ranges;
 		for start in 0..=intervals.len() {
 			for end in start..=intervals.len() {
 				for ip in [0, 1, 2, 3, 4, 5, 6, 7, 8, max - 2, max - 1, max] {
@@ -738,13 +725,13 @@ mod tests {
 
 	/// Independent oracle for the search: a plain linear scan, not the binary
 	/// search under test.
-	fn linear_scan(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, needle: &str) -> Option<usize> {
-		(start..start + len).find(|&i| i < v.len() && v[i].as_str() == needle)
+	fn linear_scan(v: &Strings<'_>, start: usize, len: usize, needle: &str) -> Option<usize> {
+		(start..start + len).find(|&i| i < v.len() && v.get(i) == needle)
 	}
 
 	/// Independent oracle for suffix matching: the searched entries intersected
 	/// with the candidate suffixes of `domain`.
-	fn suffix_model(v: &ArchivedVec<Archived<String>>, start: usize, len: usize, domain: &str) -> bool {
+	fn suffix_model(v: &Strings<'_>, start: usize, len: usize, domain: &str) -> bool {
 		if len == 0 {
 			return false;
 		}
@@ -754,13 +741,13 @@ mod tests {
 				candidates.push(&domain[i + 1..]);
 			}
 		}
-		slice(v, start, len).any(|(_, entry)| candidates.contains(&entry.as_str()))
+		(start..start + len).any(|i| candidates.contains(&v.get(i)))
 	}
 
 	#[test]
 	fn binary_search_str_finds_the_needle_inside_the_slice() {
 		let bytes = archived_domains(&["a.example", "b.example", "c.example"]);
-		let v = domains(&bytes);
+		let v = &domains(&bytes);
 
 		assert_eq!(binary_search_str(v, 0, 3, "a.example"), Some(0));
 		assert_eq!(binary_search_str(v, 0, 3, "b.example"), Some(1));
@@ -771,7 +758,7 @@ mod tests {
 	#[test]
 	fn binary_search_str_only_searches_the_given_slice() {
 		let bytes = archived_domains(&["a.example", "b.example", "c.example", "d.example"]);
-		let v = domains(&bytes);
+		let v = &domains(&bytes);
 
 		// A search over the middle slice sees neither of its neighbours, even
 		// though both are present in the backing vector.
@@ -785,7 +772,7 @@ mod tests {
 	fn binary_search_str_matches_a_linear_scan_on_every_slice() {
 		let names = ["a.example", "b.example", "c.example", "d.example", "e.example"];
 		let bytes = archived_domains(&names);
-		let v = domains(&bytes);
+		let v = &domains(&bytes);
 		let mut needles: Vec<&str> = names.to_vec();
 		needles.extend(["f.example", "A.example", ""]);
 
@@ -808,7 +795,7 @@ mod tests {
 	#[test]
 	fn an_empty_or_inverted_slice_is_a_miss_instead_of_a_panic() {
 		let bytes = archived_domains(&["a.example", "b.example"]);
-		let v = domains(&bytes);
+		let v = &domains(&bytes);
 
 		// The builder never records an empty slice, but a malformed cache can;
 		// both queries must answer "no match" rather than index past the end.
@@ -850,15 +837,21 @@ mod tests {
 				v6_len: 0,
 			})
 			.collect();
-		let bytes = rkyv::to_bytes::<rancor::Error>(&countries).unwrap();
-		let archive = rkyv::access::<ArchivedVec<ArchivedCountryInfo>, rancor::Error>(&bytes).unwrap();
+		let bytes = GeoIpIndex {
+			countries,
+			v4_ranges: vec![],
+			v6_ranges: vec![],
+		}
+		.encode()
+		.unwrap();
+		let archive = &IpIndex::parse(&bytes).unwrap();
 		assert_eq!(binary_search_country(archive, "us"), Some(2));
 	}
 
 	#[test]
 	fn suffix_boundaries_preserve_utf8_and_empty_labels() {
 		let bytes = archived_domains(&["", ".example", "example", "例子"]);
-		let v = domains(&bytes);
+		let v = &domains(&bytes);
 		assert!(suffix_match(v, 3, 1, "前缀.例子"));
 		assert!(!suffix_match(v, 3, 1, "前缀例子"));
 		assert!(suffix_match(v, 1, 1, "host..example"));
@@ -869,7 +862,7 @@ mod tests {
 	#[test]
 	fn suffix_membership_covers_the_domain_and_its_parent_labels() {
 		let bytes = archived_domains(&["com", "example.com", "other.example"]);
-		let v = domains(&bytes);
+		let v = &domains(&bytes);
 
 		// The full domain is a candidate, and every label boundary yields a
 		// parent candidate.
@@ -894,7 +887,7 @@ mod tests {
 		// enforces: the binary search is only meaningful on sorted slices.
 		let names = ["a.example", "b.example", "c.example", "d.example"];
 		let bytes = archived_domains(&names);
-		let v = domains(&bytes);
+		let v = &domains(&bytes);
 		let queries = [
 			"a.example",
 			"b.example",

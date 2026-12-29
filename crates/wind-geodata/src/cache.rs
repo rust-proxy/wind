@@ -1,4 +1,4 @@
-//! v4 starts with a checksummed directory and independent data blocks, followed
+//! v5 starts with a checksummed directory and independent data blocks, followed
 //! by append-only index records. All payloads start at 16-byte boundaries.
 use std::{
 	collections::HashMap,
@@ -13,15 +13,14 @@ use std::{
 };
 
 use memmap2::{Mmap, MmapMut, MmapOptions};
-use rkyv::util::AlignedVec;
 use sha2::{Digest, Sha256};
+use vest_lib::prelude::{Parser, SerializerExt};
 
-use crate::{GeoData, GeoDataError};
+use crate::{GeoData, GeoDataError, wire};
 
 const MAGIC: [u8; 8] = *b"WINDGEO\0";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const PREFIX_LEN: usize = 16;
-const SOURCE_END: usize = PREFIX_LEN + 32;
 const HEADER_LEN: usize = 96;
 const CHECKSUM_MARKER: &[u8; 4] = b"SHA2";
 
@@ -31,18 +30,26 @@ fn checksum(prefix: &[u8], payload: &[u8]) -> Fingerprint {
 	Sha256::new().chain_update(prefix).chain_update(payload).finalize().into()
 }
 
-pub(super) fn frame(source: &Fingerprint, directory: &[u8], body: &[u8]) -> AlignedVec {
+pub(super) fn frame(source: &Fingerprint, directory: &[u8], body: &[u8]) -> Vec<u8> {
 	let mut bytes = [0; HEADER_LEN];
-	bytes[..8].copy_from_slice(&MAGIC);
-	bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
-	bytes[12..16].copy_from_slice(CHECKSUM_MARKER);
-	bytes[PREFIX_LEN..SOURCE_END].copy_from_slice(source);
-	bytes[48..56].copy_from_slice(&(directory.len() as u64).to_le_bytes());
-	bytes[56..64].copy_from_slice(&(body.len() as u64).to_le_bytes());
+	wire::SnapshotHeaderFmt.serialize(
+		&wire::SnapshotHeader {
+			prefix: wire::SnapshotPrefix {
+				magic: &MAGIC,
+				version: VERSION,
+				marker: CHECKSUM_MARKER,
+			},
+			source,
+			directory_len: directory.len() as u64,
+			body_len: body.len() as u64,
+			digest: &[0; 32],
+		},
+		&mut bytes,
+	);
 	let digest = checksum(&bytes[..64], directory);
 	bytes[64..].copy_from_slice(&digest);
 	let start = (HEADER_LEN + directory.len()).next_multiple_of(16);
-	let mut file = AlignedVec::with_capacity(start + body.len());
+	let mut file = Vec::with_capacity(start + body.len());
 	file.extend_from_slice(&bytes);
 	file.extend_from_slice(directory);
 	file.resize(start, 0);
@@ -50,43 +57,50 @@ pub(super) fn frame(source: &Fingerprint, directory: &[u8], body: &[u8]) -> Alig
 	file
 }
 
-// Bounds only. All readers still validate the header and the directory
-// checksum before accessing the archived directory.
-pub(super) fn bounds(bytes: &[u8]) -> Result<(Range<usize>, usize), GeoDataError> {
-	let prefix = bytes.first_chunk::<PREFIX_LEN>().ok_or(GeoDataError::Truncated)?;
-	if prefix[..8] != MAGIC {
+// Older versions can have shorter headers. Decode the common prefix
+// before reporting a truncated v5 file so callers get rebuild guidance.
+fn header(bytes: &[u8]) -> Result<wire::SnapshotHeader<'_>, GeoDataError> {
+	let (_, prefix) = wire::SnapshotPrefixFmt.parse(&bytes).map_err(|_| GeoDataError::Truncated)?;
+	if prefix.magic != MAGIC {
 		return Err(GeoDataError::BadMagic);
 	}
-	let version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
-	if version != VERSION {
-		return Err(GeoDataError::UnsupportedVersion(version));
+	if prefix.version != VERSION {
+		return Err(GeoDataError::UnsupportedVersion(prefix.version));
 	}
-	if &prefix[12..16] != CHECKSUM_MARKER {
+	if prefix.marker != CHECKSUM_MARKER {
 		return Err(GeoDataError::Validate("invalid cache checksum marker".into()));
 	}
-	let header = bytes.first_chunk::<HEADER_LEN>().ok_or(GeoDataError::Truncated)?;
-	let len = u64::from_le_bytes(header[48..56].try_into().unwrap());
+	let (_, header) = wire::SnapshotHeaderFmt.parse(&bytes).map_err(|_| GeoDataError::Truncated)?;
+	Ok(header)
+}
+
+pub(super) fn snapshot_len(bytes: &[u8]) -> Result<usize, GeoDataError> {
+	Ok(bounds(&header(bytes)?, bytes.len())?.1)
+}
+
+fn bounds(header: &wire::SnapshotHeader<'_>, file_len: usize) -> Result<(Range<usize>, usize), GeoDataError> {
+	let len = header.directory_len;
 	let end = usize::try_from(len)
 		.ok()
 		.and_then(|n| HEADER_LEN.checked_add(n))
 		.ok_or(GeoDataError::Truncated)?;
 	let range = HEADER_LEN..end;
-	let body_len = u64::from_le_bytes(header[56..64].try_into().unwrap());
+	let body_len = header.body_len;
 	let body_end = usize::try_from(body_len)
 		.ok()
 		.and_then(|len| end.checked_next_multiple_of(16)?.checked_add(len))
-		.filter(|&n| n <= bytes.len())
+		.filter(|&n| n <= file_len)
 		.ok_or(GeoDataError::Truncated)?;
 	Ok((range, body_end))
 }
 
 pub(super) fn directory_range(bytes: &[u8], expected: Option<&Fingerprint>) -> Result<(Range<usize>, usize), GeoDataError> {
-	let (range, body_end) = bounds(bytes)?;
-	let header = &bytes[..HEADER_LEN];
-	if expected.is_some_and(|source| bytes[PREFIX_LEN..SOURCE_END] != *source) {
+	let header = header(bytes)?;
+	let (range, body_end) = bounds(&header, bytes.len())?;
+	if expected.is_some_and(|source| header.source != source) {
 		return Err(GeoDataError::Validate("cache inputs changed".into()));
 	}
-	if header[64..] != checksum(&header[..64], &bytes[range.clone()]) {
+	if header.digest != checksum(&bytes[..64], &bytes[range.clone()]) {
 		return Err(GeoDataError::Validate("header or directory checksum mismatch".into()));
 	}
 	Ok((range, body_end))
@@ -94,7 +108,7 @@ pub(super) fn directory_range(bytes: &[u8], expected: Option<&Fingerprint>) -> R
 
 pub(super) enum Archive {
 	Mapped { map: Arc<Mmap>, range: Range<usize> },
-	Memory(AlignedVec),
+	Memory(Vec<u8>),
 }
 
 fn map_file(file: &File) -> Result<Arc<Mmap>, GeoDataError> {
@@ -142,7 +156,7 @@ impl Archive {
 
 	// Read-only files and full caches still use read-only
 	// mapped tables without writing to a second path.
-	fn anonymous(bytes: AlignedVec) -> Self {
+	fn anonymous(bytes: Vec<u8>) -> Self {
 		if let Ok(mut map) = MmapMut::map_anon(bytes.len()) {
 			map.copy_from_slice(&bytes);
 			if let Ok(map) = map.make_read_only() {
@@ -165,7 +179,7 @@ pub(super) fn temp_cache_path(cache_path: &Path) -> PathBuf {
 	cache_path.with_file_name(tmp_name)
 }
 
-pub(super) fn publish(path: &Path, source: &Fingerprint, payload: AlignedVec) -> Result<GeoData, GeoDataError> {
+pub(super) fn publish(path: &Path, source: &Fingerprint, payload: Vec<u8>) -> Result<GeoData, GeoDataError> {
 	stage(path, |mut file, tmp| {
 		file.write_all(&payload)?;
 		drop(file);
@@ -200,7 +214,7 @@ fn stage<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T, GeoDataErr
 // Repeat part of the digest after the data so an interrupted append
 // cannot swallow a later record when skipping an unrelated key.
 // Bump the magic for changes to an index layout or matcher semantics.
-const INDEX_MAGIC: [u8; 8] = *b"WINDIDX1";
+const INDEX_MAGIC: [u8; 8] = *b"WINDIDX2";
 // The append log extends the directory without rewriting mapped pages.
 // Magic, length, key, absolute data offset, kind, then SHA-256.
 const RECORD_LEN: usize = 96;
@@ -281,25 +295,26 @@ impl IndexCache {
 	) -> Option<T> {
 		while let Some(header) = map.get(pos..)?.first_chunk::<RECORD_LEN>() {
 			let start = pos + RECORD_LEN;
-			let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+			let (_, record) = wire::RecordHeaderFmt.parse(&header.as_slice()).ok()?;
+			let len = record.length;
 			// A torn or damaged frame cannot hide later aligned records.
 			pos += 16;
-			if header[..8] != INDEX_MAGIC
-				|| header[48..56] != ((base + start) as u64).to_le_bytes()
+			if record.magic != INDEX_MAGIC
+				|| record.offset != (base + start) as u64
 				|| len > INDEX_LIMIT as u64
 				|| len as usize > map.len() - start
 			{
 				continue;
 			}
 			let end = start + len as usize;
-			if map.get(end..).and_then(|s| s.get(..TRAILER_LEN)) != Some(&header[64..64 + TRAILER_LEN]) {
+			if map.get(end..).and_then(|s| s.get(..TRAILER_LEN)) != Some(&record.digest[..TRAILER_LEN]) {
 				continue;
 			}
-			if header[16..48] != key.digest || header[56..64] != key.kind.as_slice()[..] {
+			if record.key != key.digest || record.kind != key.kind {
 				pos = (end + TRAILER_LEN).next_multiple_of(16);
 				continue;
 			}
-			if header[64..] == checksum(&header[..64], &map[start..end])
+			if record.digest == checksum(&header[..64], &map[start..end])
 				&& let Ok(hit) = validate(Archive::Mapped {
 					map: map.clone(),
 					range: start..end,
@@ -331,11 +346,17 @@ impl IndexCache {
 				return Err(GeoDataError::IndexOverflow("index cache full".into()));
 			}
 			let mut header = [0; RECORD_LEN];
-			header[..8].copy_from_slice(&INDEX_MAGIC);
-			header[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-			header[16..48].copy_from_slice(&key.digest);
-			header[48..56].copy_from_slice(&((pos + RECORD_LEN) as u64).to_le_bytes());
-			header[56..64].copy_from_slice(key.kind.as_slice());
+			wire::RecordHeaderFmt.serialize(
+				&wire::RecordHeader {
+					magic: &INDEX_MAGIC,
+					length: bytes.len() as u64,
+					key: &key.digest,
+					offset: (pos + RECORD_LEN) as u64,
+					kind: key.kind,
+					digest: &[0; 32],
+				},
+				&mut header,
+			);
 			let digest = checksum(&header[..64], bytes);
 			header[64..].copy_from_slice(&digest);
 			file.write_all(&[0; 16][..pos - end])?;
@@ -360,7 +381,7 @@ impl IndexCache {
 
 pub(super) fn index<T>(
 	key: Option<IndexKey<'_>>,
-	build: impl FnOnce() -> Result<AlignedVec, GeoDataError>,
+	build: impl FnOnce() -> Result<Vec<u8>, GeoDataError>,
 	validate: impl Fn(Archive) -> Result<T, GeoDataError>,
 ) -> Result<T, GeoDataError> {
 	let Some(key) = key else {
@@ -380,7 +401,7 @@ enum FileIndex<T> {
 
 fn file_index<T>(
 	key: IndexKey<'_>,
-	build: impl FnOnce() -> Result<AlignedVec, GeoDataError>,
+	build: impl FnOnce() -> Result<Vec<u8>, GeoDataError>,
 	validate: impl Fn(Archive) -> Result<T, GeoDataError>,
 ) -> Result<FileIndex<T>, GeoDataError> {
 	if let Some(hit) = key.source.find(&key, &validate) {
@@ -395,11 +416,11 @@ fn file_index<T>(
 
 pub(super) type Verified<T> = Mutex<HashMap<Fingerprint, Arc<T>>>;
 
-// Reuse immutable ACL tables after their checksum, rkyv layout and
+// Reuse immutable ACL tables after their checksum, Vest sections and
 // rule references have all been checked. Queries hold the Arc directly.
 pub(super) fn acl_index<T>(
 	cache: Option<(IndexKey<'_>, &Verified<T>)>,
-	build: impl FnOnce() -> Result<AlignedVec, GeoDataError>,
+	build: impl FnOnce() -> Result<Vec<u8>, GeoDataError>,
 	validate: impl Fn(Archive) -> Result<T, GeoDataError>,
 ) -> Result<Arc<T>, GeoDataError> {
 	let Some((key, tables)) = cache else {
@@ -428,14 +449,18 @@ mod tests {
 		let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
 		let db = GeoData::builder().build_and_open(&path).unwrap();
 		let cache = db.indexes.as_ref().unwrap();
-		let key = cache.key(b"ACLSITE1", std::iter::empty());
-		// Publish a structurally invalid rkyv record with a valid checksum.
+		let key = cache.key(b"ACLSITE2", std::iter::empty());
+		// Publish a structurally invalid record with a valid checksum.
 		cache.append(&key, &[0xff; 4], &Ok).unwrap();
-		let valid =
-			|| rkyv::to_bytes::<rkyv::rancor::Error>(&vec![1u32, 2]).map_err(|e| GeoDataError::Serialize(e.to_string()));
+		let valid = || {
+			wire::Spans {
+				starts: wire::section(&[1u8, 2])?,
+				ranks: wire::section(&[0u8; 4])?,
+			}
+			.encode()
+		};
 		let check = |archive: Archive| {
-			rkyv::access::<rkyv::Archived<Vec<u32>>, rkyv::rancor::Error>(archive.payload())
-				.map_err(|e| GeoDataError::Validate(e.to_string()))?;
+			wire::Spans::parse(archive.payload())?;
 			Ok(archive)
 		};
 		let tables = Verified::default();
@@ -448,7 +473,7 @@ mod tests {
 		.unwrap();
 		assert!(Arc::ptr_eq(&first, &same));
 		let db = GeoData::open(&path).unwrap();
-		let key = db.indexes.as_ref().unwrap().key(b"ACLSITE1", std::iter::empty());
+		let key = db.indexes.as_ref().unwrap().key(b"ACLSITE2", std::iter::empty());
 		let reopened = acl_index(Some((key, &Verified::default())), || panic!("missed repaired block"), check).unwrap();
 		assert_eq!(first.payload(), reopened.payload());
 	}
@@ -466,7 +491,7 @@ mod tests {
 			initial,
 		};
 		let key = cache.key(b"testdata", std::iter::empty());
-		let mut payload = AlignedVec::new();
+		let mut payload = Vec::new();
 		payload.extend_from_slice(b"test");
 		let tables = Verified::default();
 		let table = acl_index(Some((key, &tables)), || Ok(payload), Ok).unwrap();

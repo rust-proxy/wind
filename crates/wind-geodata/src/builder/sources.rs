@@ -1,7 +1,6 @@
 use std::{collections::BTreeMap, io::ErrorKind, path::Path};
 
 use ipnet::IpNet;
-use rkyv::util::AlignedVec;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "mmdb")]
@@ -246,7 +245,7 @@ impl<'a> GeoDataBuilder<'a> {
 		hash.finalize().into()
 	}
 
-	fn encode(self, fingerprint: &Fingerprint) -> Result<AlignedVec, GeoDataError> {
+	fn encode(self, fingerprint: &Fingerprint) -> Result<Vec<u8>, GeoDataError> {
 		#[cfg_attr(not(feature = "dat"), allow(unused_mut))]
 		let mut sites = SiteGroups::new();
 		#[cfg_attr(not(any(feature = "dat", feature = "mmdb")), allow(unused_mut))]
@@ -284,10 +283,10 @@ impl<'a> GeoDataBuilder<'a> {
 		blocks::encode(data, sets, buckets, programs, fingerprint)
 	}
 
-	/// Build a memory-only v4 snapshot.
+	/// Build a memory-only v5 snapshot.
 	pub fn build(self) -> Result<GeoData, GeoDataError> {
 		let fingerprint = self.fingerprint();
-		GeoData::memory(self.encode(&fingerprint)?)
+		GeoData::from_snapshot_vec(self.encode(&fingerprint)?)
 	}
 
 	pub fn open_or_build(self, path: &Path) -> Result<GeoData, GeoDataError> {

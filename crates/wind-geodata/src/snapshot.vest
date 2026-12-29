@@ -1,0 +1,31 @@
+// WINDGEO v5. Fixed-width rows stay in the input mapping. A section
+// records its byte length, never a count of dynamically parsed objects.
+!LITTLE_ENDIAN
+snapshot_prefix = { magic: [u8; 8], version: u32, marker: [u8; 4], }
+snapshot_header = {
+    prefix: snapshot_prefix,
+    source: [u8; 32], directory_len: u64, body_len: u64, digest: [u8; 32],
+}
+record_header = {
+    magic: [u8; 8], length: u64, key: [u8; 32],
+    offset: u64, kind: [u8; 8], digest: [u8; 32],
+}
+section = { @size: u32, data: [u8; @size], }
+directory = { sites: section, ips: section, programs: section, pool: section, }
+// Attributes and each domain list are little-endian u32 offsets into pool.
+// The terminal offset is present even for a list of zero elements.
+site_block = {
+    categories: section, attributes: section,
+    exact: section, suffix: section, keywords: section, regexes: section,
+    pool: section,
+}
+// IPv4 and IPv6 rows are pairs of little-endian inclusive endpoints.
+ip_block = { countries: section, v4: section, v6: section, pool: section, }
+program_block = {
+    steps: section, selectors: section, pool: section,
+    sites: section, ips: section,
+}
+name_map = { min_len: u32, max_len: u32, buckets: section, entries: section, }
+site_map = { exact: name_map, suffix: name_map, patterns: section, ranks: section, }
+spans = { starts: section, ranks: section, }
+ip_map = { v4: spans, v6: spans, }

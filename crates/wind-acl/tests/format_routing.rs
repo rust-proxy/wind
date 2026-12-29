@@ -9,7 +9,7 @@ use wind_rule::NetworkType;
 
 fn engines(name: &str, format: Format, bytes: &[u8]) -> [AclEngine; 2] {
 	let dir = tempfile::tempdir().unwrap();
-	let path = dir.path().join("geo.rkyv");
+	let path = dir.path().join("geo.cache");
 	drop(
 		GeoData::builder()
 			.rule_set_bytes(name, format, bytes)
@@ -301,7 +301,7 @@ async fn classical_program_binds_referenced_blocks_and_propagates_damage() {
 		}],
 	});
 	let dir = tempfile::tempdir().unwrap();
-	let path = dir.path().join("geo.rkyv");
+	let path = dir.path().join("geo.cache");
 	let format = Format::ClashText(wind_geodata::ClashBehavior::Classical);
 	let raw = b"AND,((GEOSITE,test),(DOMAIN-WILDCARD,*.example.org),(DST-PORT,443))";
 	let build = || {

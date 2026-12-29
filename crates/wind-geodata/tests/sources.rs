@@ -25,7 +25,7 @@ fn port_index_preserves_priority_gaps_and_mapped_cache_identity() {
 	assert!(PortMap::new(None, [(0, 2, 1)]).is_err());
 	assert!(PortMap::new(None, [(u32::MAX as usize, 0, 1)]).is_err());
 	let dir = tempfile::tempdir().unwrap();
-	let path = dir.path().join("geo.rkyv");
+	let path = dir.path().join("geo.cache");
 	let db = GeoData::builder().build_and_open(&path).unwrap();
 	let size = || std::fs::metadata(&path).unwrap().len();
 	let empty = size();
@@ -113,9 +113,9 @@ fn mixed_sources_are_unioned_without_aliasing_set_names() {
 }
 
 #[test]
-fn v4_rebuilds_on_source_role_set_name_and_matcher_changes() {
+fn v5_rebuilds_on_source_role_set_name_and_matcher_changes() {
 	let dir = tempfile::tempdir().unwrap();
-	let path = dir.path().join("geo.rkyv");
+	let path = dir.path().join("geo.cache");
 	let build = |name: &str, set| GeoData::builder().rule_set(name, set).open_or_build(&path);
 	let original = build("web", RuleSet::new().domain("example.org")).unwrap();
 	let db = build("web", RuleSet::new().domain_suffix("example.org")).unwrap();
@@ -124,7 +124,7 @@ fn v4_rebuilds_on_source_role_set_name_and_matcher_changes() {
 	let db = build("alt", RuleSet::new().domain_suffix("example.org")).unwrap();
 	assert!(!db.rule_set_lookup()("web", Some("a.example.org"), None));
 	let bytes = std::fs::read(&path).unwrap();
-	assert_eq!(&bytes[8..12], &4u32.to_le_bytes());
+	assert_eq!(&bytes[8..12], &5u32.to_le_bytes());
 	assert!(GeoData::from_snapshot_bytes(&bytes).unwrap().rule_set_lookup()(
 		"ALT",
 		Some("example.org"),
@@ -132,16 +132,21 @@ fn v4_rebuilds_on_source_role_set_name_and_matcher_changes() {
 	));
 	assert!(build("alt", RuleSet::new().domain_regex("(")).is_err());
 	assert_eq!(std::fs::read(&path).unwrap(), bytes);
-	let mut v3 = bytes;
-	v3[8..12].copy_from_slice(&3u32.to_le_bytes());
-	assert!(matches!(
-		GeoData::from_snapshot_bytes(&v3),
-		Err(GeoDataError::UnsupportedVersion(3))
-	));
+	let old_path = dir.path().join("old.cache");
+	for version in 1..=4u32 {
+		let mut legacy = bytes.clone();
+		legacy[8..12].copy_from_slice(&version.to_le_bytes());
+		std::fs::write(&old_path, &legacy).unwrap();
+		assert!(matches!(GeoData::from_snapshot_bytes(&legacy),Err(GeoDataError::UnsupportedVersion(v)) if v==version));
+		assert!(matches!(GeoData::open(&old_path),Err(GeoDataError::UnsupportedVersion(v)) if v==version));
+		GeoData::builder()
+			.rule_set("alt", RuleSet::new().domain_suffix("example.org"))
+			.open_or_build(&old_path)
+			.unwrap();
+		assert_eq!(std::fs::read(&old_path).unwrap(), bytes);
+	}
 	#[cfg(feature = "dat")]
 	{
-		let old_path = dir.path().join("old.rkyv");
-		std::fs::write(&old_path, v3).unwrap();
 		GeoData::builder().geosite_dat(&[]).open_or_build(&old_path).unwrap();
 		let previous = std::fs::read(&old_path).unwrap();
 		GeoData::builder().geoip_dat(&[]).open_or_build(&old_path).unwrap();

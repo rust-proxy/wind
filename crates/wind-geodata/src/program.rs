@@ -5,19 +5,24 @@
 
 use std::{ops::Range, sync::Arc};
 
-use rkyv::{Archive, Serialize};
 use wind_rule::{InboundType, MatchContext, NetworkType, policy_domain};
 
-use crate::{GeoData, GeoDataError, GeoIp, GeoSite, GeoSiteDomain, automata::SiteView, cache, snapshot::GeoDataSnapshot};
+use crate::{
+	GeoData, GeoDataError, GeoIp, GeoSite, GeoSiteDomain,
+	automata::SiteView,
+	cache,
+	snapshot::{GeoDataSnapshot, IpIndex, SiteIndex},
+	wire,
+};
 
-#[derive(Archive, Serialize)]
+mod codec;
+
 pub(crate) struct Program {
 	pub steps: Vec<Step>,
 	pub data: GeoDataSnapshot,
 	pub selectors: Vec<Selector>,
 }
 
-#[derive(Archive, Serialize)]
 pub(crate) struct Step {
 	pub test: Test,
 	pub hit: u32,
@@ -25,8 +30,7 @@ pub(crate) struct Step {
 	pub resolve: bool,
 }
 
-#[derive(Archive, Serialize)]
-pub(crate) enum Test {
+pub(crate) enum Test<S = String> {
 	Domain { row: u32, original: bool },
 	Address { row: u32, source: bool, classical: bool },
 	Port { source: bool, start: u16, end: u16 },
@@ -34,16 +38,16 @@ pub(crate) enum Test {
 	External(u32),
 	InPort(u16),
 	InType { socks: bool, http: bool },
-	InName(String),
-	InUser(String),
+	InName(S),
+	InUser(S),
 	Dscp(u8),
 	Always,
 }
 
-#[derive(Archive, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Selector {
-	Site(String),
-	Country(String, bool),
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Selector<S = String> {
+	Site(S),
+	Country(S, bool),
 	Asn(u32, bool),
 }
 
@@ -53,8 +57,15 @@ impl Program {
 	}
 }
 
+struct Code<'a> {
+	steps: &'a [codec::Instruction],
+	selectors: &'a [codec::Operand],
+	pool: &'a str,
+}
+
 struct View<'a> {
-	code: &'a ArchivedProgram,
+	code: Code<'a>,
+	ips: IpIndex<'a>,
 	sites: SiteView<'a>,
 }
 
@@ -75,11 +86,17 @@ impl ProgramBlock {
 		resolve: bool,
 	) -> Result<Self, GeoDataError> {
 		Self::try_new(owner, |archive| {
-			let code = rkyv::access::<ArchivedProgram, rkyv::rancor::Error>(&archive.payload()[range])
-				.map_err(|e| GeoDataError::Validate(e.to_string()))?;
-			code.validate(resolve)?;
-			let sites = SiteView::load(&code.data.geosite, cache, slot)?;
-			Ok(View { code, sites })
+			let b = wire::ProgramBlock::parse(&archive.payload()[range])?;
+			let code = Code {
+				steps: b.steps.rows()?,
+				selectors: b.selectors.rows()?,
+				pool: b.pool.text()?,
+			};
+			let sites = SiteIndex::parse(b.sites.data)?;
+			let ips = IpIndex::parse(b.ips.data)?;
+			code.validate(resolve, sites.categories.len(), ips.countries.len())?;
+			let sites = SiteView::load(sites, cache, slot)?;
+			Ok(View { code, sites, ips })
 		})
 	}
 }
@@ -93,10 +110,10 @@ pub(crate) const FIRST_STEP: usize = 2;
 enum State<'a> {
 	Miss,
 	Hit,
-	Evaluate(&'a ArchivedStep),
+	Evaluate(&'a codec::Instruction),
 }
 
-impl ArchivedProgram {
+impl Code<'_> {
 	fn target(&self, pc: u32) -> State<'_> {
 		match pc {
 			MISS => State::Miss,
@@ -105,7 +122,7 @@ impl ArchivedProgram {
 		}
 	}
 
-	fn execute(&self, mut test: impl FnMut(&ArchivedTest) -> bool) -> bool {
+	fn execute(&self, mut test: impl FnMut(&Test<&str>) -> bool) -> bool {
 		let Some(entry) = self.steps.last() else { return false };
 		let mut state = State::Evaluate(entry);
 		loop {
@@ -116,39 +133,43 @@ impl ArchivedProgram {
 					// Branch directly to the selected target. Indexing the two
 					// edges by the predicate result serializes loads down a
 					// port tree.
-					state = if test(&step.test) {
-						self.target(step.hit.to_native())
+					let Ok(predicate) = step.predicate.test(self.pool) else {
+						return false;
+					};
+					state = if test(&predicate) {
+						self.target(step.hit.get())
 					} else {
-						self.target(step.miss.to_native())
+						self.target(step.miss.get())
 					};
 				}
 			}
 		}
 	}
 
-	fn validate(&self, resolve: bool) -> Result<(), GeoDataError> {
-		self.data.validate_offsets().map_err(GeoDataError::Validate)?;
-		if self.steps.is_empty() || self.steps.iter().any(|s| s.resolve) != resolve {
-			return Err(GeoDataError::Validate("invalid program entry or DNS boundary".into()));
+	fn validate(&self, resolve: bool, categories: usize, countries: usize) -> Result<(), GeoDataError> {
+		if self.steps.is_empty() || self.steps.iter().any(|s| s.resolve == 1) != resolve {
+			return Err(wire::invalid("invalid program entry or DNS boundary"));
+		}
+		for s in self.selectors {
+			s.selector(self.pool)?;
 		}
 		for (i, step) in self.steps.iter().enumerate() {
-			use ArchivedTest::*;
-			let valid = match &step.test {
-				Domain { row, .. } => !step.resolve && (row.to_native() as usize) < self.data.geosite.categories.len(),
-				Address { row, source, .. } => {
-					!(*source && step.resolve) && (row.to_native() as usize) < self.data.geoip.countries.len()
-				}
-				Port { start, end, .. } => !step.resolve && start.to_native() <= end.to_native(),
-				External(id) => self.selectors.get(id.to_native() as usize).is_some_and(|selector| {
-					!step.resolve
-						|| matches!(
-							selector,
-							ArchivedSelector::Country(_, false) | ArchivedSelector::Asn(_, false)
+			use Test::*;
+			let dns = step.resolve == 1;
+			let valid = step.resolve <= 1
+				&& match step.predicate.test(self.pool)? {
+					Domain { row, .. } => !dns && (row as usize) < categories,
+					Address { row, source, .. } => !(source && dns) && (row as usize) < countries,
+					Port { start, end, .. } => !dns && start <= end,
+					External(id) => self.selectors.get(id as usize).is_some_and(|s| {
+						!dns || matches!(
+							s.selector(self.pool),
+							Ok(Selector::Country(_, false) | Selector::Asn(_, false))
 						)
-				}),
-				_ => !step.resolve,
-			};
-			if !valid || step.hit.to_native() as usize >= i + FIRST_STEP || step.miss.to_native() as usize >= i + FIRST_STEP {
+					}),
+					_ => !dns,
+				};
+			if !valid || step.hit.get() as usize >= i + FIRST_STEP || step.miss.get() as usize >= i + FIRST_STEP {
 				return Err(GeoDataError::Validate(format!("invalid program instruction {i}")));
 			}
 		}
@@ -188,14 +209,15 @@ impl GeoData {
 	/// database.
 	pub fn try_bind_rule_program_with(&self, name: &str, db: Option<&Arc<Self>>) -> Result<Option<BoundProgram>, GeoDataError> {
 		let Some(block) = self.program(name)? else { return Ok(None) };
-		let selectors = &block.borrow_dependent().code.selectors;
+		let code = &block.borrow_dependent().code;
+		let selectors = code.selectors;
 		let mut bindings = Vec::with_capacity(selectors.len());
 		for selector in selectors.iter() {
 			let db = db.ok_or_else(|| GeoDataError::Decode(format!("RULE-SET {name} requires a geodata database")))?;
-			bindings.push(match selector {
-				ArchivedSelector::Site(tag) => Binding::Site(db.try_bind_geosite(tag.as_str())?),
-				ArchivedSelector::Country(tag, source) => Binding::Ip(db.try_bind_geoip(tag.as_str())?, *source),
-				ArchivedSelector::Asn(number, source) => Binding::Ip(db.try_bind_asn(number.to_native())?, *source),
+			bindings.push(match selector.selector(code.pool)? {
+				Selector::Site(tag) => Binding::Site(db.try_bind_geosite(tag)?),
+				Selector::Country(tag, source) => Binding::Ip(db.try_bind_geoip(tag)?, source),
+				Selector::Asn(number, source) => Binding::Ip(db.try_bind_asn(number)?, source),
 			});
 		}
 		Ok(Some(BoundProgram {
@@ -222,12 +244,12 @@ impl BoundProgram {
 impl View<'_> {
 	fn matches_test(
 		&self,
-		test: &ArchivedTest,
+		test: &Test<&str>,
 		bindings: &[Binding],
 		ctx: &MatchContext<'_>,
 		domain: Option<&GeoSiteDomain<'_>>,
 	) -> bool {
-		use ArchivedTest::*;
+		use Test::*;
 		let ip = |source| if source { ctx.src_ip } else { ctx.dst_ip };
 		match test {
 			Domain { row, original } => {
@@ -236,16 +258,16 @@ impl View<'_> {
 				} else {
 					domain.and_then(GeoSiteDomain::normalized)
 				};
-				host.is_some_and(|h| self.sites.group_matches(row.to_native() as usize, h))
+				host.is_some_and(|h| self.sites.group_matches(*row as usize, h))
 			}
 			Address { row, source, classical } => ip(*source).is_some_and(|addr| {
-				let ips = &self.code.data.geoip;
-				let i = row.to_native() as usize;
+				let ips = &self.ips;
+				let i = *row as usize;
 				// Classical CIDRs also accept a literal mapped IPv6 prefix.
 				ips.contains_at(i, addr) || (*classical && addr != addr.to_canonical() && ips.contains_literal(i, addr))
 			}),
 			Port { source, start, end } => {
-				let in_range = |p| start.to_native() <= p && p <= end.to_native();
+				let in_range = |p| *start <= p && p <= *end;
 				if *source {
 					ctx.src_port.is_some_and(in_range)
 				} else {
@@ -253,18 +275,18 @@ impl View<'_> {
 				}
 			}
 			Network { tcp } => ctx.network == Some(if *tcp { NetworkType::Tcp } else { NetworkType::Udp }),
-			External(id) => match &bindings[id.to_native() as usize] {
+			External(id) => match &bindings[*id as usize] {
 				Binding::Site(site) => site.as_ref().zip(domain).is_some_and(|(s, d)| s.contains(d)),
 				Binding::Ip(net, source) => net.as_ref().zip(ip(*source)).is_some_and(|(n, a)| n.contains(a)),
 			},
-			InPort(port) => ctx.inbound_port == Some(port.to_native()),
+			InPort(port) => ctx.inbound_port == Some(*port),
 			InType { socks, http } => match ctx.inbound_type {
 				Some(InboundType::Socks) => *socks,
 				Some(InboundType::Http) => *http,
 				Some(InboundType::SocksOrHttp) | None => false,
 			},
-			InName(name) => ctx.inbound_name == Some(name.as_str()),
-			InUser(user) => ctx.inbound_user == Some(user.as_str()),
+			InName(name) => ctx.inbound_name == Some(*name),
+			InUser(user) => ctx.inbound_user == Some(*user),
 			Dscp(value) => ctx.dscp == Some(*value),
 			Always => true,
 		}
@@ -286,14 +308,14 @@ mod tests {
 			)
 			.build()
 			.unwrap();
-		let code = db.program("web").unwrap().unwrap().borrow_dependent().code;
+		let code = &db.program("web").unwrap().unwrap().borrow_dependent().code;
 		for (port, tcp, result, visits) in [(true, false, true, 1), (false, true, true, 2), (false, false, false, 2)] {
 			let mut count = 0;
 			let hit = code.execute(|test| {
 				count += 1;
 				match (count, test) {
-					(1, ArchivedTest::Port { .. }) => port,
-					(2, ArchivedTest::Network { .. }) => tcp,
+					(1, Test::Port { .. }) => port,
+					(2, Test::Network { .. }) => tcp,
 					_ => panic!("unexpected instruction"),
 				}
 			});
