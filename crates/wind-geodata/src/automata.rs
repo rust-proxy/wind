@@ -10,6 +10,7 @@ use vest_lib::prelude::Parser;
 
 use crate::{
 	GeoDataError,
+	blocks::BlockId,
 	cache::{self, Archive, IndexCache},
 	compile_regex,
 	snapshot::{SiteIndex, Strings},
@@ -38,6 +39,16 @@ self_cell::self_cell! {
 	}
 }
 
+impl cache::IndexIdentity for Regexes {
+	type Entry = BlockId;
+
+	const KIND: &'static [u8; 8] = b"REGEX001";
+
+	fn words(block: BlockId) -> [usize; 3] {
+		[block.0, 0, 0]
+	}
+}
+
 // Both a standalone category and the local domains of a rule program
 // borrow a validated index and own the matching DFA tables.
 pub(crate) struct SiteView<'a> {
@@ -46,11 +57,11 @@ pub(crate) struct SiteView<'a> {
 }
 
 impl<'a> SiteView<'a> {
-	pub(crate) fn load(index: SiteIndex<'a>, cache: Option<&IndexCache>, block: usize) -> Result<Self, GeoDataError> {
+	pub(crate) fn load(index: SiteIndex<'a>, cache: Option<&IndexCache>, block: BlockId) -> Result<Self, GeoDataError> {
 		let regexes = if index.regex_domains.len() == 0 {
 			None
 		} else {
-			let key = cache.map(|c| c.key(b"REGEX001", std::iter::once((0, block, 0))));
+			let key = cache.map(|c| c.key::<Regexes>(std::iter::once(block)));
 			Some(cache::index(
 				key,
 				|| encode(&index),
@@ -101,9 +112,10 @@ fn boundaries(index: &SiteIndex<'_>) -> Vec<bool> {
 	cuts[0] = true;
 	cuts[index.regex_domains.len()] = true;
 	for cat in index.categories.iter() {
-		let start = cat.regex_start as usize;
-		cuts[start] = true;
-		cuts[start + cat.regex_len as usize] = true;
+		let folded = cat.normalized_regexes();
+		cuts[folded.start] = true;
+		cuts[folded.end] = true;
+		cuts[cat.original_regexes().end] = true;
 	}
 	cuts
 }

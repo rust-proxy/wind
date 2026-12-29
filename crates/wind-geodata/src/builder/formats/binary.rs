@@ -2,19 +2,40 @@
 //! Bitmap words are big endian, with bit zero at the least significant end.
 use std::net::IpAddr;
 
-use super::{MAX_BYTES, RuleSet, invalid};
-use crate::GeoDataError;
+#[cfg(feature = "mrs")]
+use super::RuleSet;
+use super::{MAX_BYTES, invalid};
+use crate::{GeoDataError, builder::IpRanges};
 type Result<T> = std::result::Result<T, GeoDataError>;
 
-pub(super) struct Reader<'a>(pub &'a [u8]);
+// A subreader keeps the length, trie and address conventions of its input.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Encoding {
+	Mrs,
+	Srs,
+}
+
+pub(super) struct Reader<'a> {
+	data: &'a [u8],
+	encoding: Encoding,
+}
 
 impl<'a> Reader<'a> {
+	pub fn new(data: &'a [u8], encoding: Encoding) -> Self {
+		Self { data, encoding }
+	}
+
+	#[cfg(feature = "srs")]
+	pub fn remaining(&self) -> &'a [u8] {
+		self.data
+	}
+
 	pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
 		let (value, rest) = self
-			.0
+			.data
 			.split_at_checked(n)
 			.ok_or_else(|| invalid("truncated binary rule set"))?;
-		self.0 = rest;
+		self.data = rest;
 		Ok(value)
 	}
 
@@ -28,7 +49,7 @@ impl<'a> Reader<'a> {
 	}
 
 	pub fn finish(self) -> Result<()> {
-		if self.0.is_empty() {
+		if self.data.is_empty() {
 			Ok(())
 		} else {
 			Err(invalid("trailing bytes in binary rule set"))
@@ -50,23 +71,27 @@ impl<'a> Reader<'a> {
 		Err(invalid("overflowing variable-length integer"))
 	}
 
-	fn length(&mut self, mrs: bool) -> Result<usize> {
-		if mrs { self.count() } else { self.varint() }
+	fn length(&mut self) -> Result<usize> {
+		if self.encoding == Encoding::Mrs {
+			self.count()
+		} else {
+			self.varint()
+		}
 	}
 
-	fn words(&mut self, mrs: bool) -> Result<Bits<'a>> {
-		let n = self.length(mrs)?;
+	fn words(&mut self) -> Result<Bits<'a>> {
+		let n = self.length()?;
 		let bytes = self.take(n.checked_mul(8).ok_or_else(|| invalid("invalid bitmap length"))?)?;
 		Ok(Bits(bytes))
 	}
 
-	pub fn domains(&mut self, mrs: bool) -> Result<Vec<String>> {
-		if self.byte()? != u8::from(mrs) {
+	pub fn domains(&mut self) -> Result<Vec<String>> {
+		if self.byte()? != u8::from(self.encoding == Encoding::Mrs) {
 			return Err(invalid("unsupported domain trie version"));
 		}
-		let leaves = self.words(mrs)?;
-		let bitmap = self.words(mrs)?;
-		let n = self.length(mrs)?;
+		let leaves = self.words()?;
+		let bitmap = self.words()?;
+		let n = self.length()?;
 		let labels = self.take(n)?;
 		if n == 0 || n > 16 * 1024 * 1024 || !bitmap.valid(2 * n + 1) || !leaves.valid(n + 1) || leaves.get(0) {
 			return Err(invalid("invalid domain trie size or padding"));
@@ -121,30 +146,35 @@ impl<'a> Reader<'a> {
 		Ok(keys)
 	}
 
-	fn address(&mut self, mrs: bool) -> Result<IpAddr> {
-		let len = if mrs { 16 } else { self.varint()? };
+	fn address(&mut self) -> Result<IpAddr> {
+		let len = if self.encoding == Encoding::Mrs { 16 } else { self.varint()? };
 		match len {
 			4 => Ok(IpAddr::from(<[u8; 4]>::try_from(self.take(4)?).unwrap())),
 			16 => {
 				let addr = IpAddr::from(<[u8; 16]>::try_from(self.take(16)?).unwrap());
-				Ok(if mrs { addr.to_canonical() } else { addr })
+				Ok(if self.encoding == Encoding::Mrs {
+					addr.to_canonical()
+				} else {
+					addr
+				})
 			}
 			_ => Err(invalid("invalid address width")),
 		}
 	}
 
-	pub fn ranges(&mut self, set: &mut RuleSet, mrs: bool) -> Result<()> {
+	pub fn ranges(&mut self, ranges: &mut IpRanges) -> Result<()> {
 		if self.byte()? != 1 {
 			return Err(invalid("unsupported IP set version"));
 		}
 		let n = self.count()?;
-		if n == 0 || n > self.0.len() / if mrs { 32 } else { 10 } {
+		let min_bytes = if self.encoding == Encoding::Srs { 10 } else { 32 };
+		if n == 0 || n > self.data.len() / min_bytes {
 			return Err(invalid("invalid IP range count"));
 		}
 		for _ in 0..n {
-			match (self.address(mrs)?, self.address(mrs)?) {
-				(IpAddr::V4(a), IpAddr::V4(b)) if a <= b => set.networks.v4.push((a.into(), b.into())),
-				(IpAddr::V6(a), IpAddr::V6(b)) if a <= b => set.networks.v6.push((a.into(), b.into())),
+			match (self.address()?, self.address()?) {
+				(IpAddr::V4(a), IpAddr::V4(b)) if a <= b => ranges.v4.push((a.into(), b.into())),
+				(IpAddr::V6(a), IpAddr::V6(b)) if a <= b => ranges.v6.push((a.into(), b.into())),
 				_ => return Err(invalid("reversed or mixed-family IP range")),
 			}
 		}
@@ -173,7 +203,7 @@ impl Bits<'_> {
 }
 
 #[cfg(feature = "mrs")]
-pub(super) fn mrs(bytes: &[u8]) -> Result<super::RuleSetExpr> {
+pub(super) fn mrs(bytes: &[u8]) -> Result<super::Expr> {
 	use std::io::Read;
 	let mut decoder = zstd::stream::read::Decoder::with_buffer(bytes).map_err(invalid)?;
 	decoder.window_log_max(27).map_err(invalid)?;
@@ -185,7 +215,7 @@ pub(super) fn mrs(bytes: &[u8]) -> Result<super::RuleSetExpr> {
 	if decoded.len() > MAX_BYTES {
 		return Err(invalid("MRS exceeds decompression limit"));
 	}
-	let mut input = Reader(&decoded);
+	let mut input = Reader::new(&decoded, Encoding::Mrs);
 	if input.take(4)? != b"MRS\x01" {
 		return Err(invalid("invalid MRS header or version"));
 	}
@@ -200,7 +230,7 @@ pub(super) fn mrs(bytes: &[u8]) -> Result<super::RuleSetExpr> {
 	let mut set = RuleSet::new();
 	match behavior {
 		0 => {
-			let keys = input.domains(true)?;
+			let keys = input.domains()?;
 			let pairs = suffix_pairs(&keys, "+.");
 			for key in &keys {
 				if let Some(name) = key.strip_prefix("+.") {
@@ -214,9 +244,9 @@ pub(super) fn mrs(bytes: &[u8]) -> Result<super::RuleSetExpr> {
 				}
 			}
 		}
-		1 => input.ranges(&mut set, true)?,
+		1 => input.ranges(&mut set.networks)?,
 		_ => return Err(invalid("unsupported MRS behavior")),
 	}
 	input.finish()?;
-	Ok(super::RuleSetExpr::Destination(set))
+	Ok(super::Expr::destination(set))
 }

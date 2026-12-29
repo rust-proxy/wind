@@ -366,20 +366,28 @@ impl<R: Resolver> AclEngineBuilder<R> {
 		let mut split = None;
 		for rule in self.apernet.into_iter().chain(self.raw).chain(self.clash) {
 			let resolve = split.is_none() && needs_destination_ip(&rule, db, &bindings.sets);
-			let set = matches!(rule.rule_type, RuleType::RuleSet(_));
-			let mut ir = try_rule_to_ir(rule, |r| bindings.lower(r, db))?;
-			// A top-level mixed set is a union. Its domain half can decide
-			// before DNS. Keep nested sets intact under AND/OR/NOT.
-			if set
-				&& let Match::Any(parts) = &ir.matches
-				&& let [site @ Match::GeoSite(_), ip @ Match::GeoIp { side: Side::Dst, .. }] = parts.as_slice()
-			{
+			// Only a top-level destination union can decide on its domain
+			// component before DNS. Keep nested sets intact under AND/OR/NOT.
+			let mut early = None;
+			let ir = try_rule_to_ir(rule, |r| {
+				let RuleType::RuleSet(name) = r.rule_type else {
+					return bindings.lower(r, db);
+				};
+				let set = bindings.set(name, db)?;
+				Ok(match set {
+					BoundRuleSet::Mixed { domains, networks } => {
+						early = Some(Match::GeoSite(domains));
+						destination_ip(networks)
+					}
+					other => lower_set(other),
+				})
+			})?;
+			if let Some(matches) = early {
 				all.push(crate::IrRule {
-					matches: site.clone(),
+					matches,
 					stmts: Vec::new(),
 					verdict: ir.verdict.clone(),
 				});
-				ir.matches = ip.clone();
 			}
 			if resolve {
 				split = Some(all.len());
@@ -404,7 +412,7 @@ impl<R: Resolver> AclEngineBuilder<R> {
 // handles survive in the compiled rules, never the string lookup tables.
 #[derive(Default)]
 struct GeoBindings {
-	sets: HashMap<String, (Match, bool)>,
+	sets: HashMap<String, BoundRuleSet>,
 	sites: HashMap<String, Option<Arc<GeoSite>>>,
 	ips: HashMap<String, Option<Arc<GeoIp>>>,
 	asns: HashMap<u32, Option<Arc<GeoIp>>>,
@@ -442,7 +450,7 @@ impl GeoBindings {
 			RuleType::SrcGeoIp(tag) => self.ip(tag, Side::Src, db)?,
 			RuleType::IpAsn(number) => self.asn(number, Side::Dst, db)?,
 			RuleType::SrcIpAsn(number) => self.asn(number, Side::Src, db)?,
-			RuleType::RuleSet(name) => self.set(name, db)?,
+			RuleType::RuleSet(name) => lower_set(self.set(name, db)?),
 			// Preserve wind-rule's short-circuit order and SUB-RULE's AND
 			// semantics.
 			RuleType::And(children) | RuleType::SubRule(children, _) => {
@@ -466,7 +474,7 @@ impl GeoBindings {
 		Ok(bound.map_or(Match::Never, |country| Match::GeoIp { side, country }))
 	}
 
-	fn set(&mut self, name: String, db: Option<&Arc<GeoData>>) -> eyre::Result<Match> {
+	fn set(&mut self, name: String, db: Option<&Arc<GeoData>>) -> eyre::Result<BoundRuleSet> {
 		use std::collections::hash_map::Entry;
 		let bound = match self.sets.entry(name.to_ascii_uppercase()) {
 			Entry::Occupied(entry) => entry.into_mut(),
@@ -475,32 +483,12 @@ impl GeoBindings {
 				entry.insert(Self::bind_set(&name, db, Some(db))?)
 			}
 		};
-		Ok(bound.0.clone())
+		Ok(bound.clone())
 	}
 
-	fn bind_set(name: &str, data: &Arc<GeoData>, selectors: Option<&Arc<GeoData>>) -> eyre::Result<(Match, bool)> {
-		let predicate = if let Some(program) = data.try_bind_rule_program_with(name, selectors)? {
-			Match::Program(Arc::new(program))
-		} else {
-			let set = data
-				.try_bind_rule_set(name)?
-				.ok_or_else(|| eyre::eyre!("unknown RULE-SET {name:?}; register it with GeoDataBuilder::rule_set"))?;
-			Self::bound_set(&set)?
-		};
-		Ok((predicate, data.rule_set_has_ip(name)))
-	}
-
-	fn bound_set(set: &BoundRuleSet) -> eyre::Result<Match> {
-		let domains = set.domains.clone().map(Match::GeoSite);
-		let networks = set.networks.clone().map(|country| Match::GeoIp {
-			side: Side::Dst,
-			country,
-		});
-		Ok(match (domains, networks) {
-			(Some(site), Some(ip)) => Match::Any(vec![site, ip]),
-			(Some(one), None) | (None, Some(one)) => one,
-			(None, None) => eyre::bail!("empty RULE-SET"),
-		})
+	fn bind_set(name: &str, data: &Arc<GeoData>, selectors: Option<&Arc<GeoData>>) -> eyre::Result<BoundRuleSet> {
+		data.try_bind_rule_set_with(name, selectors)?
+			.ok_or_else(|| eyre::eyre!("unknown RULE-SET {name:?}; register it with GeoDataBuilder::rule_set"))
 	}
 
 	fn warn_missing(&self) {
@@ -516,7 +504,23 @@ impl GeoBindings {
 	}
 }
 
-fn needs_destination_ip(rule: &Rule, db: Option<&Arc<GeoData>>, sets: &HashMap<String, (Match, bool)>) -> bool {
+fn destination_ip(country: Arc<GeoIp>) -> Match {
+	Match::GeoIp {
+		side: Side::Dst,
+		country,
+	}
+}
+
+fn lower_set(set: BoundRuleSet) -> Match {
+	match set {
+		BoundRuleSet::Domains(site) => Match::GeoSite(site),
+		BoundRuleSet::Networks(ip) => destination_ip(ip),
+		BoundRuleSet::Mixed { domains, networks } => Match::Any(vec![Match::GeoSite(domains), destination_ip(networks)]),
+		BoundRuleSet::Program(program) => Match::Program(program),
+	}
+}
+
+fn needs_destination_ip(rule: &Rule, db: Option<&Arc<GeoData>>, sets: &HashMap<String, BoundRuleSet>) -> bool {
 	if rule.no_resolve() {
 		return false;
 	}
@@ -524,10 +528,10 @@ fn needs_destination_ip(rule: &Rule, db: Option<&Arc<GeoData>>, sets: &HashMap<S
 		RuleType::IpCidr(_) | RuleType::IpCidr6(_) | RuleType::IpSuffix(_) | RuleType::GeoIp(_) | RuleType::IpAsn(_) => true,
 		RuleType::And(rs) | RuleType::Or(rs) | RuleType::SubRule(rs, _) => rs.iter().any(|r| needs_destination_ip(r, db, sets)),
 		RuleType::Not(r) => needs_destination_ip(r, db, sets),
-		RuleType::RuleSet(name) => {
-			sets.get(&name.to_ascii_uppercase()).is_some_and(|(_, resolve)| *resolve)
-				|| db.is_some_and(|db| db.rule_set_has_ip(name))
-		}
+		RuleType::RuleSet(name) => sets.get(&name.to_ascii_uppercase()).map_or_else(
+			|| db.is_some_and(|db| db.rule_set_needs_destination_ip(name)),
+			BoundRuleSet::needs_destination_ip,
+		),
 		_ => false,
 	}
 }

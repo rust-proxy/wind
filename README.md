@@ -196,7 +196,7 @@ fn router(sites: &[u8], country: &[u8], asn: &[u8], path: &Path) -> eyre::Result
 
 Sets have a separate, ASCII case-insensitive namespace. Use unique names without commas, `@` or surrounding whitespace. Empty sets and unknown ACL references are errors. A set matches any listed destination domain or CIDR. Use `domain`, `domain_suffix` (including the apex), `domain_keyword` or `domain_regex` for domain entries. A top-level mixed set checks its domains before requesting DNS. With `no-resolve`, IP entries use only an already known address.
 
-Use `build()` for memory-only storage, `open_or_build(path)` for cache reuse or `build_and_open(path)` for a forced rebuild. The builder fingerprints source types, bytes, set names and entries. The two-DAT shortcuts below use the same builder.
+Use `build()` for memory-only storage, [`open_or_build(path)`](crates/wind-geodata/src/builder/sources.rs) for cache reuse or `build_and_open(path)` for a forced rebuild. The builder fingerprints source types, bytes, set names and entries. The two-DAT shortcuts below use the same builder.
 
 ### Importing external rule sets
 
@@ -212,9 +212,9 @@ Enable the input formats you need on `wind-geodata`. Its default features are `d
 | `clash-text` | Clash text, one rule per line | `ClashText(behavior)` |
 | `sing-box-json` | sing-box JSON rule sets, versions 1–5 | `SingBoxJson` |
 
-Choose `ClashBehavior::Domain`, `IpCidr` or `Classical` for the two Clash formats. Domain lists distinguish `+.example.org` (apex and descendants), `.example.org` (descendants only) and `*.example.org` (one extra label). The `all-formats` feature enables every decoder on `wind-geodata`. For direct ACL imports, `wind-acl` forwards the five rule-set features individually or together through its own `all-formats` feature.
+Choose `ClashBehavior::Domain`, `IpCidr` or [`Classical`](crates/wind-geodata/src/builder/formats.rs) for the two Clash formats. Domain lists distinguish `+.example.org` (apex and descendants), `.example.org` (descendants only) and `*.example.org` (one extra label). The `all-formats` feature enables every decoder on `wind-geodata`. For direct ACL imports, `wind-acl` forwards the five rule-set features individually or together through its own `all-formats` feature.
 
-`GeoData::builder().rule_set_bytes` borrows the input and decodes it on a cache miss. Destination unions use domain and IP indexes. Logical groups, inversion, TCP/UDP, source networks and port ranges compile to independent rule programs in the same file. The following example uses `mrs` and `sing-box-json`.
+`GeoData::builder().rule_set_bytes` borrows the input and decodes it on a cache miss. Destination unions use domain and IP indexes. [Contextual groups](crates/wind-geodata/src/builder/plan.rs), inversion, TCP/UDP, source networks and port ranges compile to independent rule programs in the same file. The following example uses `mrs` and `sing-box-json`.
 
 ```rust
 use std::{path::Path, sync::Arc};
@@ -242,13 +242,13 @@ On subsequent runs, `GeoData::open(path)` needs no original files or decoders. T
 | `GeoData::open_or_build(geosite, geoip, path)` | Reuse a cache across restarts. Supply both original `.dat` byte slices on every call. |
 | `GeoData::build_and_open(geosite, geoip, path)` | Force a rebuild and map the result. |
 | `GeoData::from_bytes(geosite, geoip)` | Compile the two `.dat` byte slices entirely in memory without creating a file. |
-| `GeoData::open(path)` | Memory-map an existing v5 snapshot without the original inputs. |
+| `GeoData::open(path)` | Memory-map an existing [v5 snapshot](crates/wind-geodata/src/lib.rs) without the original inputs. |
 | `GeoData::from_snapshot_bytes(bytes)` | Copy the v5 directory and data blocks into owned memory. Build derived indexes on demand. |
 | `GeoData::from_snapshot_vec(bytes)` | Transfer an owned v5 buffer without copying it. Appended indexes are ignored but their bytes stay allocated. |
 
 Wind maps one v5 file. `open` validates only the header and directory. GeoSite tags, GeoIP countries, ASN buckets, rule programs and the domain and IP parts of named sets have independent offsets, lengths and SHA-256 checksums. Each ASN bucket covers up to 256 consecutive numbers. On first use, Wind checks the block checksum, validates the [Vest sections](crates/wind-geodata/src/snapshot.vest) and checks its names, offsets and ordering. For programs it also checks jump targets, row IDs and DNS requirements. Subsequent bindings share the validated block.
 
-The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite`, `try_bind_geoip`, `try_bind_asn`, `try_bind_rule_program` and `try_bind_rule_set` report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup`, `try_geoip_lookup`, `try_asn_lookup` and `try_rule_set_lookup` for fallible direct queries. For contextual sets use `try_bind_rule_program` with a full flow context. `try_bind_rule_set` and `try_rule_set_lookup` accept only destination unions. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
+The ACL compiler and TLS sniffer bind only referenced selectors. `try_bind_geosite`, `try_bind_geoip`, `try_bind_asn` and [`try_bind_rule_set`](crates/wind-geodata/src/query/binding.rs) report damaged blocks as errors and return `Ok(None)` for unknown selectors. Use `try_geosite_lookup`, `try_geoip_lookup`, `try_asn_lookup` and `try_rule_set_lookup` for fallible direct queries. For contextual sets use [`BoundRuleSet::matches`](crates/wind-geodata/src/query/binding.rs) with a full flow context. `try_rule_set_lookup` accepts only destination unions. The convenience `bind_*` and Boolean lookup adapters treat both cases as misses.
 
 Wind appends per-category DFA tables and ordered ACL indexes on demand. Each appended block has its own directory record and checksum. Wind rebuilds damaged indexes and uses memory for missing tables when the file is read-only or the 128 MiB append budget is full. Never overwrite or truncate mapped bytes.
 

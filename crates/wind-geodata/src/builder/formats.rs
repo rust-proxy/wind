@@ -1,12 +1,14 @@
 //! Import adapters normalize destination unions for the snapshot. Keep
 //! richer predicates explicit so ACL consumers can preserve their semantics.
-use super::RuleSet;
+use super::{RuleSet, plan::Expr};
 use crate::GeoDataError;
 
 #[cfg(any(feature = "mrs", feature = "srs"))]
 mod binary;
 #[cfg(any(feature = "mrs", feature = "clash-yaml", feature = "clash-text"))]
 mod clash;
+#[cfg(any(feature = "clash-text", feature = "clash-yaml", test))]
+mod classical;
 #[cfg(any(feature = "srs", feature = "sing-box-json"))]
 mod sing;
 
@@ -14,6 +16,10 @@ mod sing;
 pub enum ClashBehavior {
 	Domain,
 	IpCidr,
+	/// Match `DOMAIN-REGEX` against the original case after stripping one
+	/// trailing root dot. CIDRs also match an IPv4-mapped IPv6 address in
+	/// its literal spelling. Flat entries and logical groups use these
+	/// same semantics in both text and YAML.
 	Classical,
 }
 
@@ -27,53 +33,95 @@ pub enum RuleSetFormat {
 	#[cfg(feature = "clash-yaml")]
 	ClashYaml(ClashBehavior),
 	#[cfg(feature = "clash-text")]
+	/// Import one rule per line. With [ClashBehavior::Classical], a flat
+	/// list preserves the case of domain regexes and mapped IPv6 prefixes.
+	///
+	/// ```
+	/// use wind_geodata::{ClashBehavior, GeoData, RuleSetFormat};
+	///
+	/// let format = RuleSetFormat::ClashText(ClashBehavior::Classical);
+	/// let rules = b"DOMAIN-REGEX,^API[.]test$\nIP-CIDR6,::ffff:192.0.2.0/120";
+	/// let builder = GeoData::builder();
+	/// let db = builder.rule_set_bytes("edge", format, rules).build()?;
+	/// assert!(db.try_rule_set_lookup("edge", Some("API.test."), None)?);
+	/// assert!(!db.try_rule_set_lookup("edge", Some("api.test"), None)?);
+	/// assert!(db.try_rule_set_lookup("edge", None, Some("::ffff:192.0.2.1".parse()?))?);
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// ```
 	ClashText(ClashBehavior),
 	#[cfg(feature = "sing-box-json")]
 	SingBoxJson,
 }
 
+// Keep the parser and the version of its interpretation together.
+// Use a new id when the same source could produce different matches.
+struct Decoder {
+	id: &'static [u8],
+	read: fn(&[u8]) -> Result<Expr, GeoDataError>,
+}
+
 impl RuleSetFormat {
-	// Stable across feature combinations. Bump a decoder's key if its
-	// interpretation changes without changing the snapshot layout.
-	pub(super) fn id(self) -> &'static [u8] {
+	fn decoder(self) -> Decoder {
 		match self {
 			#[cfg(feature = "mrs")]
-			Self::Mrs => b"mrs:1",
+			Self::Mrs => Decoder {
+				id: b"mrs:1",
+				read: binary::mrs,
+			},
 			#[cfg(feature = "srs")]
-			Self::Srs => b"srs:2",
+			Self::Srs => Decoder {
+				id: b"srs:2",
+				read: sing::srs,
+			},
 			#[cfg(feature = "clash-yaml")]
-			Self::ClashYaml(kind) => match kind {
-				ClashBehavior::Domain => b"yaml:domain:1",
-				ClashBehavior::IpCidr => b"yaml:ip:1",
-				ClashBehavior::Classical => b"yaml:classical:3",
+			Self::ClashYaml(ClashBehavior::Domain) => Decoder {
+				id: b"yaml:domain:1",
+				read: |bytes| clash::yaml(bytes, ClashBehavior::Domain),
+			},
+			#[cfg(feature = "clash-yaml")]
+			Self::ClashYaml(ClashBehavior::IpCidr) => Decoder {
+				id: b"yaml:ip:1",
+				read: |bytes| clash::yaml(bytes, ClashBehavior::IpCidr),
+			},
+			#[cfg(feature = "clash-yaml")]
+			Self::ClashYaml(ClashBehavior::Classical) => Decoder {
+				id: b"yaml:classical:4",
+				read: |bytes| clash::yaml(bytes, ClashBehavior::Classical),
 			},
 			#[cfg(feature = "clash-text")]
-			Self::ClashText(kind) => match kind {
-				ClashBehavior::Domain => b"text:domain:1",
-				ClashBehavior::IpCidr => b"text:ip:1",
-				ClashBehavior::Classical => b"text:classical:3",
+			Self::ClashText(ClashBehavior::Domain) => Decoder {
+				id: b"text:domain:1",
+				read: |bytes| clash::text(bytes, ClashBehavior::Domain),
+			},
+			#[cfg(feature = "clash-text")]
+			Self::ClashText(ClashBehavior::IpCidr) => Decoder {
+				id: b"text:ip:1",
+				read: |bytes| clash::text(bytes, ClashBehavior::IpCidr),
+			},
+			#[cfg(feature = "clash-text")]
+			Self::ClashText(ClashBehavior::Classical) => Decoder {
+				id: b"text:classical:4",
+				read: |bytes| clash::text(bytes, ClashBehavior::Classical),
 			},
 			#[cfg(feature = "sing-box-json")]
-			Self::SingBoxJson => b"sing-json:2",
+			Self::SingBoxJson => Decoder {
+				id: b"sing-json:2",
+				read: sing::json,
+			},
 		}
 	}
 
-	pub fn decode(self, bytes: &[u8]) -> Result<RuleSetExpr, GeoDataError> {
+	pub(super) fn id(self) -> &'static [u8] {
+		self.decoder().id
+	}
+
+	/// Parse once, including nested predicates. Use [DecodedRuleSet::into_set]
+	/// to extend a destination union with additional native entries.
+	pub fn decode(self, bytes: &[u8]) -> Result<DecodedRuleSet, GeoDataError> {
 		if bytes.is_empty() || bytes.len() > MAX_BYTES {
 			return Err(invalid("empty or oversized rule set"));
 		}
-		match self {
-			#[cfg(feature = "mrs")]
-			Self::Mrs => binary::mrs(bytes),
-			#[cfg(feature = "srs")]
-			Self::Srs => sing::srs(bytes),
-			#[cfg(feature = "clash-yaml")]
-			Self::ClashYaml(kind) => clash::yaml(bytes, kind),
-			#[cfg(feature = "clash-text")]
-			Self::ClashText(kind) => clash::text(bytes, kind),
-			#[cfg(feature = "sing-box-json")]
-			Self::SingBoxJson => sing::json(bytes),
-		}
+		(self.decoder().read)(bytes).map(DecodedRuleSet)
 	}
 }
 
@@ -82,67 +130,28 @@ fn invalid(e: impl std::fmt::Display) -> GeoDataError {
 	GeoDataError::Decode(e.to_string())
 }
 
-/// Routing predicates are kept out of the destination-only GeoData API.
-pub enum RuleSetExpr {
-	Destination(RuleSet),
-	Source(RuleSet),
-	Port { source: bool, start: u16, end: u16 },
-	Network(String),
-	Classical(String),
-	All(Vec<Self>),
-	Any(Vec<Self>),
-	Not(Box<Self>),
-}
+/// A parsed rule set. Use [super::GeoDataBuilder::rule_set_bytes] to
+/// compile a file that can contain arbitrary flow predicates.
+pub struct DecodedRuleSet(pub(super) Expr);
 
-impl RuleSetExpr {
+impl DecodedRuleSet {
+	/// Return the positive destination union, rejecting any rule requiring
+	/// a flow context or carrying its own DNS policy.
 	pub fn into_set(self) -> Result<RuleSet, GeoDataError> {
-		match self {
-			Self::Destination(set) => Ok(set),
+		match self.0 {
+			Expr::Destination(set) => Ok(*set),
 			_ => Err(invalid("contextual rule set cannot be reduced to a destination union")),
-		}
-	}
-
-	#[cfg(any(feature = "clash-text", feature = "clash-yaml", feature = "srs", feature = "sing-box-json"))]
-	fn combine(mut rules: Vec<Self>, all: bool) -> Result<Self, GeoDataError> {
-		if !all && rules.len() > 1 {
-			// Collapse only ORs of destination matchers. Never discard
-			// source, port, logical or negated predicates.
-			let mut merged = RuleSet::new();
-			let mut rest = Vec::new();
-			for item in rules {
-				match item {
-					Self::Destination(mut set) => {
-						merged.domains.exact.append(&mut set.domains.exact);
-						merged.domains.suffix.append(&mut set.domains.suffix);
-						merged.domains.keyword.append(&mut set.domains.keyword);
-						merged.domains.regex.append(&mut set.domains.regex);
-						merged.networks.v4.append(&mut set.networks.v4);
-						merged.networks.v6.append(&mut set.networks.v6);
-					}
-					other => rest.push(other),
-				}
-			}
-			if merged.has_domains() || merged.has_networks() {
-				rest.push(Self::Destination(merged));
-			}
-			rules = rest;
-		}
-		match rules.len() {
-			0 => Err(invalid("empty rule or rule group")),
-			1 => Ok(rules.pop().unwrap()),
-			_ if all => Ok(Self::All(rules)),
-			_ => Ok(Self::Any(rules)),
 		}
 	}
 }
 
 #[cfg(any(feature = "clash-text", feature = "clash-yaml", feature = "sing-box-json"))]
-fn network(set: &mut RuleSet, raw: &str) -> Result<(), GeoDataError> {
-	let net = raw
+fn network(ranges: &mut super::IpRanges, raw: &str) -> Result<(), GeoDataError> {
+	let network = raw
 		.parse::<ipnet::IpNet>()
 		.or_else(|_| raw.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
 		.map_err(|_| invalid(format!("invalid CIDR {raw:?}")))?;
-	set.networks.add_network(net);
+	ranges.add_network(network);
 	Ok(())
 }
 

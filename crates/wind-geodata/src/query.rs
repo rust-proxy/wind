@@ -1,3 +1,5 @@
+//! Scalar queries over validated blocks. Selector binding lives in
+//! `binding`, and priority across multiple selectors lives in `ordered`.
 use std::{
 	cell::{Cell, OnceCell},
 	net::IpAddr,
@@ -6,167 +8,21 @@ use std::{
 };
 
 use arrayvec::ArrayString;
-#[cfg(verus_only)]
-use vstd::prelude::*;
 
-use crate::{GeoData, GeoDataError, automata::SiteView, blocks::SiteBlock, ranges, snapshot::*};
+use crate::{
+	GeoData,
+	automata::SiteView,
+	blocks::{BlockId, CountryRow, GroupId, SiteBlock},
+	ranges,
+	snapshot::*,
+};
 
-#[cfg(verus_only)]
-mod lookup_order;
+mod binding;
 pub(crate) mod ordered;
 mod search;
+mod validate;
 
-impl SiteIndex<'_> {
-	pub(crate) fn validate_offsets(&self) -> Result<(), String> {
-		let gs = self;
-		let (ex, sf, kw) = (gs.exact_domains.len(), gs.suffix_domains.len(), gs.keyword_domains.len());
-		let mut prev: Option<&str> = None;
-		for c in gs.categories.iter() {
-			check_slice(c.attr_start, c.attr_len, gs.attributes.len(), "geosite attributes")?;
-			let exact = check_slice(c.exact_start, c.exact_len, ex, "geosite exact")?;
-			#[rustfmt::skip]
-			/* The archive adapter supplies the string comparator and formats the exact-domain error.
-			 * Origin Rust: check_ascending(&gs.exact_domains, exact, "geosite exact domains")?;
-			 */
-			check_domain_order(&gs.exact_domains, exact, "geosite exact domains")?;
-			let suffix = check_slice(c.suffix_start, c.suffix_len, sf, "geosite suffix")?;
-			#[rustfmt::skip]
-			/* The archive adapter supplies the string comparator and formats the suffix-domain error.
-			 * Origin Rust: check_ascending(&gs.suffix_domains, suffix, "geosite suffix domains")?;
-			 */
-			check_domain_order(&gs.suffix_domains, suffix, "geosite suffix domains")?;
-			let keyword = check_slice(c.keyword_start, c.keyword_len, kw, "geosite keyword")?;
-			#[rustfmt::skip]
-			/* The archive adapter supplies the string comparator and formats the keyword-domain error.
-			 * Origin Rust: check_ascending(&gs.keyword_domains, keyword, "geosite keyword domains")?;
-			 */
-			check_domain_order(&gs.keyword_domains, keyword, "geosite keyword domains")?;
-			let regex = check_slice(c.regex_start, c.regex_len, gs.regex_domains.len(), "geosite regex")?;
-			check_domain_order(&gs.regex_domains, regex, "geosite regex domains")?;
-			let name = gs.name(&c);
-			if let Some(p) = prev
-				&& p > name
-			{
-				return Err(format!("geosite categories not sorted: {p:?} before {name:?}"));
-			}
-			prev = Some(name);
-		}
-
-		Ok(())
-	}
-}
-
-impl IpIndex<'_> {
-	pub(crate) fn validate_offsets(&self) -> Result<(), String> {
-		let gi = self;
-		let (v4, v6) = (gi.v4_ranges.len(), gi.v6_ranges.len());
-		let mut prev: Option<&str> = None;
-		for c in gi.countries.iter() {
-			let v4_slice = check_slice(c.v4_start, c.v4_len, v4, "geoip v4")?;
-			ranges::v4::validate(v4_slice.start, v4_slice.end, |i| {
-				let [lo, hi] = gi.v4_ranges.at(i);
-				(lo, hi)
-			})
-			.map_err(|e| e.message("geoip v4"))?;
-			let v6_slice = check_slice(c.v6_start, c.v6_len, v6, "geoip v6")?;
-			ranges::v6::validate(v6_slice.start, v6_slice.end, |i| {
-				let [lo, hi] = gi.v6_ranges.at(i);
-				(lo, hi)
-			})
-			.map_err(|e| e.message("geoip v6"))?;
-			let name = c.name.get(gi.pool);
-			if let Some(p) = prev
-				&& p > name
-			{
-				return Err(format!("geoip countries not sorted: {p:?} before {name:?}"));
-			}
-			prev = Some(name);
-		}
-		Ok(())
-	}
-}
-
-/// Validate a `[start, start + len)` slice against a backing vector length and
-/// return it as a `usize` range for the caller's ordering check.
-fn check_slice(start: u32, len: u32, total: usize, what: &str) -> Result<Range<usize>, String> {
-	search::checked_slice(start, len, total).map_err(|error| match error {
-		search::SliceError::Overflow => format!("{what} slice offset overflow"),
-		search::SliceError::OutOfBounds(end) => format!("{what} slice [{start}, {end}) out of bounds (backing len {total})"),
-	})
-}
-
-/// Verify one category's slice of domain names is strictly ascending. The
-/// builder sorts and dedups every list and the queries binary-search it, so an
-/// out-of-order slice would silently miss entries instead of failing.
-#[rustfmt::skip]
-fn check_domain_order(v: &Strings<'_>, slice: Range<usize>, what: &str) -> Result<(), String> {
-	/* vstd has no model for pool access or diagnostic formatting. Supply Rust's strict comparison
-	 * to the checked scan and format the same first offending pair at the archive boundary.
-	 * Origin Rust:
-	 * let mut prev: Option<&str> = None;
-	 * for i in slice {
-	 *     let cur = v.get(i);
-	 *     if let Some(p) = prev && p >= cur {
-	 *         return Err(format!("{what} not sorted: {p:?} before {cur:?}"));
-	 *     }
-	 *     prev = Some(cur);
-	 * }
-	 * Ok(())
-	 */
-	check_ascending(v.len(), slice, |i| v.get(i - 1) < v.get(i)).map_err(|i| {
-		let p = v.get(i - 1);
-		let cur = v.get(i);
-		format!("{what} not sorted: {p:?} before {cur:?}")
-	})
-}
-
-#[cfg(verus_only)]
-verus! {
-
-spec fn ascending_at<F: Fn(usize) -> bool>(less: F, i: int) -> bool {
-	call_ensures(less, (i as usize,), true)
-}
-
-spec fn comparable<F: Fn(usize) -> bool>(less: F, start: usize, end: usize) -> bool {
-	&&& forall|i: usize| start < i < end ==> #[trigger] call_requires(less, (i,))
-	&&& forall|i: usize| start < i < end && #[trigger] call_ensures(less, (i,), false) ==> !call_ensures(less, (i,), true)
-}
-
-spec fn strictly_ascending<F: Fn(usize) -> bool>(less: F, start: usize, end: usize) -> bool {
-	forall|i: int| start < i < end ==> #[trigger] ascending_at(less, i)
-}
-
-}
-
-// The comparator reads keys i-1 and i from the same borrowed offset table.
-#[cfg_attr(verus_only, verus_spec(result =>
-	requires
-		slice.start <= slice.end <= _len,
-		comparable(less, slice.start, slice.end),
-	ensures
-		result.is_ok() == strictly_ascending(less, slice.start, slice.end),
-		result matches Err(i) ==> {
-			&&& slice.start < i < slice.end
-			&&& strictly_ascending(less, slice.start, i)
-			&&& !ascending_at(less, i as int)
-		},
-))]
-fn check_ascending<F: Fn(usize) -> bool>(_len: usize, slice: Range<usize>, less: F) -> Result<(), usize> {
-	#[cfg_attr(verus_only, verus_spec(
-		invariant
-			slice.start <= i <= slice.end <= _len,
-			comparable(less, slice.start, slice.end),
-			strictly_ascending(less, slice.start, i),
-	))]
-	for i in slice.start..slice.end {
-		if i > slice.start && !less(i) {
-			#[cfg(verus_only)]
-			proof! { assert(!ascending_at(less, i as int)); }
-			return Err(i);
-		}
-	}
-	Ok(())
-}
+pub use binding::BoundRuleSet;
 
 /// One host shared across GeoSite rules. Normalization is lazy so other
 /// matchers and DNS resolution can still use the original spelling.
@@ -266,30 +122,16 @@ impl Folded {
 pub struct GeoSite {
 	db: Arc<GeoData>,
 	block: Arc<SiteBlock>,
-	index: usize,
-	groups: Box<[usize]>,
-}
-
-/// Both sides of a named set use the same indexes as DAT selectors.
-#[derive(Clone, Debug)]
-pub struct BoundRuleSet {
-	pub domains: Option<Arc<GeoSite>>,
-	pub networks: Option<Arc<GeoIp>>,
-}
-
-impl BoundRuleSet {
-	pub fn contains(&self, domain: Option<&GeoSiteDomain<'_>>, ip: Option<IpAddr>) -> bool {
-		self.domains.as_ref().zip(domain).is_some_and(|(site, d)| site.contains(d))
-			|| self.networks.as_ref().zip(ip).is_some_and(|(net, ip)| net.contains(ip))
-	}
+	index: BlockId,
+	groups: Box<[GroupId]>,
 }
 
 /// A country or ASN index kept together with the snapshot that owns it.
 pub struct GeoIp {
-	row: usize,
+	row: CountryRow,
 	block: Arc<crate::blocks::IpBlock>,
 	db: Arc<GeoData>,
-	index: usize,
+	index: BlockId,
 }
 
 // Compiled ACLs can print their bindings without dumping the backing database.
@@ -311,91 +153,6 @@ impl std::fmt::Debug for GeoIp {
 	}
 }
 
-impl GeoData {
-	/// A missing tag is distinct from an invalid block. Policies must
-	/// propagate errors before compiling rules (especially negations).
-	pub fn try_bind_geosite(self: &Arc<Self>, selector: &str) -> Result<Option<GeoSite>, GeoDataError> {
-		let Some((index, block)) = self.site(selector)? else {
-			return Ok(None);
-		};
-		let Some(groups) = block.index().groups(selector) else {
-			return Ok(None);
-		};
-		let groups: Box<[_]> = groups.collect();
-		Ok((!groups.is_empty()).then(|| GeoSite {
-			db: Arc::clone(self),
-			index,
-			block: Arc::clone(block),
-			groups,
-		}))
-	}
-
-	pub fn try_bind_geoip(self: &Arc<Self>, tag: &str) -> Result<Option<GeoIp>, GeoDataError> {
-		Ok(self.country(tag)?.map(|selected| GeoIp::bind(self, selected)))
-	}
-
-	pub fn try_bind_asn(self: &Arc<Self>, number: u32) -> Result<Option<GeoIp>, GeoDataError> {
-		Ok(self.asn(number)?.map(|selected| GeoIp::bind(self, selected)))
-	}
-
-	pub fn try_asn_lookup(&self, number: u32, ip: IpAddr) -> Result<bool, GeoDataError> {
-		Ok(self.asn(number)?.is_some_and(|selection| selection.contains(ip)))
-	}
-
-	pub fn asn_lookup(&self) -> impl Fn(u32, IpAddr) -> bool + '_ {
-		|number, ip| self.try_asn_lookup(number, ip).unwrap_or(false)
-	}
-
-	// The destination-only API cannot represent inversion or missing flow
-	// fields. In particular, a missing port must not turn NOT(port) into a hit.
-	fn require_union(&self, name: &str) -> Result<(), GeoDataError> {
-		if self.program(name)?.is_some() {
-			return Err(GeoDataError::Validate(format!(
-				"RULE-SET {name} requires a flow context, use try_bind_rule_program"
-			)));
-		}
-		Ok(())
-	}
-
-	pub fn try_bind_rule_set(self: &Arc<Self>, name: &str) -> Result<Option<BoundRuleSet>, GeoDataError> {
-		self.require_union(name)?;
-		let domains = self.set_site(name)?.map(|(index, block)| {
-			Arc::new(GeoSite {
-				db: Arc::clone(self),
-				block: Arc::clone(block),
-				index,
-				groups: (0..block.index().categories.len()).collect(),
-			})
-		});
-		let networks = self.set_ip(name)?.map(|selected| Arc::new(GeoIp::bind(self, selected)));
-		Ok((domains.is_some() || networks.is_some()).then_some(BoundRuleSet { domains, networks }))
-	}
-
-	pub fn try_rule_set_lookup(&self, name: &str, domain: Option<&str>, ip: Option<IpAddr>) -> Result<bool, GeoDataError> {
-		self.require_union(name)?;
-		let site = self.set_site(name)?;
-		let net = self.set_ip(name)?;
-		Ok(site.zip(domain).is_some_and(|((_, block), host)| block.contains(name, host))
-			|| net.zip(ip).is_some_and(|(selection, ip)| selection.contains(ip)))
-	}
-
-	pub fn rule_set_lookup(&self) -> impl Fn(&str, Option<&str>, Option<IpAddr>) -> bool + '_ {
-		|name, domain, ip| self.try_rule_set_lookup(name, domain, ip).unwrap_or(false)
-	}
-
-	/// Returns None for missing or invalid data. Policy compilers should use
-	/// try_bind_geosite.
-	pub fn bind_geosite(self: &Arc<Self>, selector: &str) -> Option<GeoSite> {
-		self.try_bind_geosite(selector).ok().flatten()
-	}
-
-	/// Returns None for missing or invalid data. Policy compilers should use
-	/// try_bind_geoip.
-	pub fn bind_geoip(self: &Arc<Self>, country: &str) -> Option<GeoIp> {
-		self.try_bind_geoip(country).ok().flatten()
-	}
-}
-
 impl SiteBlock {
 	pub(crate) fn contains(&self, selector: &str, domain: &str) -> bool {
 		let view = self.borrow_dependent();
@@ -405,12 +162,12 @@ impl SiteBlock {
 }
 
 impl SiteView<'_> {
-	pub(crate) fn group_matches(&self, row: usize, host: &str) -> bool {
+	pub(crate) fn group_matches(&self, row: usize, host: &GeoSiteDomain<'_>) -> bool {
 		self.index
 			.group_matches(&self.index.categories.at(row), host, &|range, h| self.regex_matches(range, h))
 	}
 
-	fn pattern_matches(&self, row: usize, host: &str) -> bool {
+	fn pattern_matches(&self, row: usize, host: &GeoSiteDomain<'_>) -> bool {
 		self.index
 			.pattern_matches(&self.index.categories.at(row), host, &|range, h| self.regex_matches(range, h))
 	}
@@ -418,9 +175,8 @@ impl SiteView<'_> {
 
 impl GeoSite {
 	pub fn contains(&self, domain: &GeoSiteDomain<'_>) -> bool {
-		let Some(host) = domain.normalized() else { return false };
 		let view = self.block.borrow_dependent();
-		self.groups.iter().any(|&i| view.group_matches(i, host))
+		self.groups.iter().any(|&i| view.group_matches(i.0, domain))
 	}
 }
 
@@ -435,7 +191,7 @@ impl GeoIp {
 	}
 
 	pub fn contains(&self, ip: IpAddr) -> bool {
-		self.block.index().contains_at(self.row, ip)
+		self.block.index().contains_at(self.row.0, ip)
 	}
 }
 
@@ -457,8 +213,7 @@ impl SiteIndex<'_> {
 			return false;
 		};
 		let domain = GeoSiteDomain::new(domain);
-		let Some(host) = domain.normalized() else { return false };
-		groups.any(|i| self.group_matches(&self.categories.at(i), host, &regex_match))
+		groups.any(|i| self.group_matches(&self.categories.at(i), &domain, &regex_match))
 	}
 
 	// Shared with one-off lookups so attribute filtering has a single
@@ -485,34 +240,37 @@ impl SiteIndex<'_> {
 		)
 	}
 
-	pub(crate) fn group_matches(
+	fn group_matches(
 		&self,
 		cat: &Category,
-		domain: &str,
+		domain: &GeoSiteDomain<'_>,
 		regex_match: &impl Fn(Range<usize>, &str) -> bool,
 	) -> bool {
-		let exact_start = cat.exact_start as usize;
-		let exact_len = cat.exact_len as usize;
-		if binary_search_str(&self.exact_domains, exact_start, exact_len, domain).is_some() {
-			return true;
-		}
-
-		let suffix_start = cat.suffix_start as usize;
-		let suffix_len = cat.suffix_len as usize;
-		if suffix_match(&self.suffix_domains, suffix_start, suffix_len, domain) {
-			return true;
-		}
-
-		self.pattern_matches(cat, domain, regex_match)
+		let literal = (cat.exact_len != 0 || cat.suffix_len != 0)
+			&& domain.normalized().is_some_and(|host| {
+				binary_search_str(&self.exact_domains, cat.exact_start as usize, cat.exact_len as usize, host).is_some()
+					|| suffix_match(&self.suffix_domains, cat.suffix_start as usize, cat.suffix_len as usize, host)
+			});
+		literal || self.pattern_matches(cat, domain, regex_match)
 	}
 
-	fn pattern_matches(&self, cat: &Category, domain: &str, regex_match: &impl Fn(Range<usize>, &str) -> bool) -> bool {
-		let keyword_start = cat.keyword_start as usize;
-		let keyword_len = cat.keyword_len as usize;
-		let start = cat.regex_start as usize;
-		let len = cat.regex_len as usize;
-		keyword_match(&self.keyword_domains, keyword_start, keyword_len, domain)
-			|| (len != 0 && regex_match(start..start + len, domain))
+	fn pattern_matches(
+		&self,
+		cat: &Category,
+		domain: &GeoSiteDomain<'_>,
+		regex_match: &impl Fn(Range<usize>, &str) -> bool,
+	) -> bool {
+		let folded = (cat.keyword_len != 0 || cat.regex_len != 0)
+			&& domain.normalized().is_some_and(|host| {
+				keyword_match(
+					&self.keyword_domains,
+					cat.keyword_start as usize,
+					cat.keyword_len as usize,
+					host,
+				) || (cat.regex_len != 0 && regex_match(cat.normalized_regexes(), host))
+			});
+		folded
+			|| (cat.original_regex_len != 0 && regex_match(cat.original_regexes(), wind_rule::policy_domain(domain.original())))
 	}
 }
 
@@ -555,26 +313,14 @@ fn keyword_match(v: &Strings<'_>, start: usize, len: usize, domain: &str) -> boo
 
 impl IpIndex<'_> {
 	pub(crate) fn contains_at(&self, idx: usize, ip: IpAddr) -> bool {
-		// Dispatch by endpoint identity so an IPv4-mapped IPv6 spelling cannot
-		// bypass the IPv4 ranges used by GeoIP policy.
-		self.contains_literal(idx, ip.to_canonical())
-	}
-
-	pub(crate) fn contains_literal(&self, idx: usize, ip: IpAddr) -> bool {
-		let c = &self.countries.at(idx);
+		let c = self.countries.at(idx);
+		let check_v4 = |slice: Range<usize>, addr| range_contains_v4(self.v4_ranges, slice.start, slice.len(), addr);
 		match ip {
-			std::net::IpAddr::V4(v4) => {
-				let addr = u32::from(v4);
-				let start = c.v4_start as usize;
-				let len = c.v4_len as usize;
-				range_contains_v4(self.v4_ranges, start, len, addr)
-			}
-			std::net::IpAddr::V6(v6) => {
-				let addr = u128::from(v6);
-				let start = c.v6_start as usize;
-				let len = c.v6_len as usize;
-				range_contains_v6(self.v6_ranges, start, len, addr)
-			}
+			IpAddr::V4(v4) => check_v4(c.ipv4(), v4.to_bits()),
+			IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+				Some(v4) => check_v4(c.ipv4(), v4.to_bits()) || check_v4(c.mapped(), v4.to_bits()),
+				None => range_contains_v6(self.v6_ranges, c.v6_start as usize, c.v6_len as usize, v6.to_bits()),
+			},
 		}
 	}
 }
@@ -605,9 +351,7 @@ fn range_contains_v6(ranges: crate::wire::Table<'_, V6>, start: usize, len: usiz
 
 #[cfg(test)]
 mod tests {
-
-
-	use super::*;
+	use super::{validate::check_domain_order, *};
 
 	#[test]
 	fn host_normalization_is_lazy_and_reused() {
@@ -802,24 +546,6 @@ mod tests {
 		assert!(!suffix_match(v, 2, 0, "b.example"));
 	}
 
-	#[test]
-	fn snapshot_slice_checks_preserve_native_width_diagnostics() {
-		assert_eq!(check_slice(3, 0, 3, "test"), Ok(3..3));
-		assert_eq!(check_slice(1, 2, 3, "test"), Ok(1..3));
-		assert_eq!(
-			check_slice(4, 0, 3, "test").unwrap_err(),
-			"test slice [4, 4) out of bounds (backing len 3)"
-		);
-		let end = u64::from(u32::MAX) + 1;
-		if let Ok(end) = usize::try_from(end) {
-			assert_eq!(check_slice(u32::MAX, 1, end, "test"), Ok(u32::MAX as usize..end));
-		} else {
-			assert_eq!(
-				check_slice(u32::MAX, 1, usize::MAX, "test").unwrap_err(),
-				"test slice offset overflow"
-			);
-		}
-	}
 
 	#[test]
 	fn duplicate_country_names_keep_the_existing_midpoint_selection() {
@@ -829,6 +555,7 @@ mod tests {
 				name: name.into(),
 				v4_start: 0,
 				v4_len: 0,
+				mapped_len: 0,
 				v6_start: 0,
 				v6_len: 0,
 			})

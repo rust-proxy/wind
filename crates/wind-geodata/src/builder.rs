@@ -6,11 +6,15 @@ use geosite_rs::{decode_geoip, decode_geosite, domain::Type};
 mod formats;
 #[cfg(feature = "mmdb")]
 mod mmdb;
+mod plan;
 mod program;
-pub use formats::*;
+mod set;
 mod sources;
+
+pub use formats::*;
+pub use set::RuleSet;
+pub use sources::GeoDataBuilder;
 pub(crate) use sources::valid_set_name;
-pub use sources::{GeoDataBuilder, RuleSet};
 
 use crate::{error::GeoDataError, snapshot::*};
 
@@ -61,6 +65,7 @@ struct SiteDomains {
 	suffix: Vec<String>,
 	keyword: Vec<String>,
 	regex: Vec<String>,
+	original_regex: Vec<String>,
 }
 
 fn append_domains(mut domains: Vec<String>, dst: &mut Vec<String>, what: &str) -> Result<(u32, u32), GeoDataError> {
@@ -135,6 +140,8 @@ fn finish_sites(by_name: SiteGroups) -> Result<GeoSiteIndex, GeoDataError> {
 			let (keyword_start, keyword_len) =
 				append_domains(domains.keyword, &mut index.keyword_domains, "geosite keyword domains")?;
 			let (regex_start, regex_len) = append_domains(domains.regex, &mut index.regex_domains, "geosite regex domains")?;
+			let (_, original_regex_len) =
+				append_domains(domains.original_regex, &mut index.regex_domains, "original-case regexes")?;
 			index.categories.push(CategoryInfo {
 				name: name.clone(),
 				attributes,
@@ -146,6 +153,7 @@ fn finish_sites(by_name: SiteGroups) -> Result<GeoSiteIndex, GeoDataError> {
 				keyword_len,
 				regex_start,
 				regex_len,
+				original_regex_len,
 			});
 		}
 	}
@@ -155,6 +163,7 @@ fn finish_sites(by_name: SiteGroups) -> Result<GeoSiteIndex, GeoDataError> {
 #[derive(Default)]
 struct IpRanges {
 	v4: Vec<(u32, u32)>,
+	mapped: Vec<(u32, u32)>,
 	v6: Vec<(u128, u128)>,
 }
 
@@ -223,22 +232,25 @@ fn finish_ips(by_country: BTreeMap<String, IpRanges>) -> Result<GeoIpIndex, GeoD
 
 	// BTreeMap iteration is sorted by key, so `countries` ends up sorted by
 	// name.
-	for (name, IpRanges { v4, v6 }) in by_country {
+	for (name, IpRanges { v4, mapped, v6 }) in by_country {
 		let v4 = crate::ranges::v4::merge(v4);
+		let mapped = crate::ranges::v4::merge(mapped);
 		let v6 = crate::ranges::v6::merge(v6);
 
 		let v4_start = checked_index(v4_ranges.len(), "geoip v4 ranges")?;
 		let v4_len = checked_index(v4.len(), "geoip v4 ranges")?;
+		let mapped_len = checked_index(mapped.len(), "geoip mapped ranges")?;
 		let v6_start = checked_index(v6_ranges.len(), "geoip v6 ranges")?;
 		let v6_len = checked_index(v6.len(), "geoip v6 ranges")?;
 
-		v4_ranges.extend(v4.into_iter().map(|(start, end)| RangeV4 { start, end }));
+		v4_ranges.extend(v4.into_iter().chain(mapped).map(|(start, end)| RangeV4 { start, end }));
 		v6_ranges.extend(v6.into_iter().map(|(start, end)| RangeV6 { start, end }));
 
 		countries.push(CountryInfo {
 			name,
 			v4_start,
 			v4_len,
+			mapped_len,
 			v6_start,
 			v6_len,
 		});

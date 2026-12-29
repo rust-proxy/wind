@@ -127,8 +127,8 @@ fn indexed_ports_match_every_value_and_missing_fields() {
 	let ports = [65535u16, 0, 80, 443, 80, 1234, 8080, 53, 9000, 123, 2222];
 	let check = |format, bytes: &[u8]| {
 		let db = Arc::new(import(format, bytes));
-		let program = db.try_bind_rule_program("list").unwrap().unwrap();
-		assert!(!db.rule_set_has_ip("list"));
+		let program = db.try_bind_rule_set("list").unwrap().unwrap();
+		assert!(!db.rule_set_needs_destination_ip("list"));
 		for port in (0..=u16::MAX).map(Some).chain([None]) {
 			let ctx = MatchContext {
 				dst_port: port,
@@ -199,7 +199,7 @@ fn classical_port_runs_keep_the_two_endpoints_independent() {
 	];
 	for (format, input) in classical_inputs(&lines) {
 		let db = Arc::new(import(format, input.as_bytes()));
-		let program = db.try_bind_rule_program("list").unwrap().unwrap();
+		let program = db.try_bind_rule_set("list").unwrap().unwrap();
 		let ports = [None, Some(0), Some(15), Some(35), Some(50), Some(60), Some(70), Some(65535)];
 		for src_port in ports {
 			for dst_port in ports {
@@ -251,8 +251,8 @@ fn mapped_classical_cidr_runs_match_individual_rules() {
 				.unwrap(),
 		);
 		let db = Arc::new(GeoData::open(&path).unwrap());
-		assert!(!db.rule_set_has_ip("net"));
-		let program = db.try_bind_rule_program("net").unwrap().unwrap();
+		assert!(!db.rule_set_needs_destination_ip("net"));
+		let program = db.try_bind_rule_set("net").unwrap().unwrap();
 		for src in ["", "10.1.2.3", "::ffff:172.31.255.255", "192.0.2.1"] {
 			for dst in [
 				"",
@@ -440,10 +440,10 @@ fn program_dfas_and_bindings_survive_reopen_and_atomic_replacement() {
 	};
 	let query = |db: &Arc<GeoData>| {
 		assert!(db.try_rule_set_lookup("plain", Some("plain"), None).unwrap());
-		assert!(!db.rule_set_has_ip("web"));
-		db.try_bind_rule_program("WEB").unwrap().unwrap()
+		assert!(!db.rule_set_needs_destination_ip("web"));
+		db.try_bind_rule_set("WEB").unwrap().unwrap()
 	};
-	let check = |program: &wind_geodata::BoundProgram, name, port| {
+	let check = |program: &wind_geodata::BoundRuleSet, name, port| {
 		let ctx = MatchContext {
 			domain: Some(name),
 			dst_port: Some(port),
@@ -457,7 +457,7 @@ fn program_dfas_and_bindings_survive_reopen_and_atomic_replacement() {
 	let first = query(&db);
 	assert!(check(&first, "NODE3.", 443));
 	assert!(!check(&first, "plain", 443));
-	let inverted = db.try_bind_rule_program("allow").unwrap().unwrap();
+	let inverted = db.try_bind_rule_set("allow").unwrap().unwrap();
 	assert!(!check(&inverted, "allow", 25));
 	assert!(check(&inverted, "other", 25));
 	drop(db);
@@ -479,4 +479,343 @@ fn program_dfas_and_bindings_survive_reopen_and_atomic_replacement() {
 	assert!(!check(&changed, "node2", 443));
 	assert!(check(&changed, "node2", 80));
 	assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn classical_flat_and_nested_rules_use_the_same_keys_as_wind_rule() {
+	use std::sync::Arc;
+
+	use wind_rule::{MatchContext, Rule};
+
+	for (line, domains, addresses) in [
+		(
+			r"DOMAIN-REGEX,^API\.test$",
+			&["API.test", "api.test", "API.test.", "Api.test"][..],
+			&[][..],
+		),
+		(
+			"IP-CIDR6,::ffff:192.0.2.0/120",
+			&[][..],
+			&["::ffff:192.0.2.1", "192.0.2.1", "::ffff:192.0.3.1"][..],
+		),
+		("IP-CIDR,::/0", &[][..], &["::ffff:192.0.2.1", "192.0.2.1", "2001:db8::1"][..]),
+		(
+			"IP-CIDR,192.0.2.0/24",
+			&[][..],
+			&["::ffff:192.0.2.1", "192.0.2.1", "2001:db8::1"][..],
+		),
+	] {
+		let rule = Rule::parse(&format!("{line},hit")).unwrap();
+		let nested = format!("OR,(({line}),(DST-PORT,80))");
+		for lines in [&[line, "DST-PORT,80"][..], &[nested.as_str()][..]] {
+			for (format, input) in classical_inputs(lines) {
+				let db = Arc::new(import(format, input.as_bytes()));
+				let program = db.try_bind_rule_set("list").unwrap().unwrap();
+				let inputs = domains
+					.iter()
+					.map(|s| (Some(*s), None))
+					.chain(addresses.iter().map(|s| (None, Some(s.parse().unwrap()))))
+					.chain([(None, None)]);
+				for (domain, dst_ip) in inputs {
+					let ctx = MatchContext {
+						domain,
+						dst_ip,
+						dst_port: Some(443),
+						..Default::default()
+					};
+					assert_eq!(program.matches(&ctx), rule.matches(&ctx), "{format:?} {input} {ctx:?}");
+				}
+			}
+		}
+	}
+}
+
+#[cfg(feature = "clash-text")]
+#[test]
+fn classical_ipv6_prefixes_match_wind_rule_at_both_mapped_boundaries() {
+	use std::{net::IpAddr, sync::Arc};
+
+	use wind_geodata::GeoIpMap;
+	use wind_rule::{MatchContext, Rule};
+
+	let addresses: [IpAddr; 9] = [
+		"::",
+		"::1",
+		"::ffff:0.0.0.0",
+		"::ffff:192.0.2.1",
+		"::ffff:255.255.255.255",
+		"0.0.0.0",
+		"192.0.2.1",
+		"255.255.255.255",
+		"2001:db8::1",
+	]
+	.map(|s| s.parse().unwrap());
+	let format = Format::ClashText(Behavior::Classical);
+	for (kind, addr) in [
+		("IP-CIDR", "::ffff:192.0.2.1"),
+		("IP-CIDR6", "::ffff:0.0.0.0"),
+		("IP-CIDR6", "::ffff:255.255.255.255"),
+		("IP-CIDR6", "2001:db8::1"),
+	] {
+		for len in 0..=128 {
+			let line = format!("{kind},{addr}/{len}");
+			let rule = Rule::parse(&format!("{line},hit")).unwrap();
+			let nested = format!("OR,(({line}),(DST-PORT,80))");
+			let db = Arc::new(
+				GeoData::builder()
+					.rule_set_bytes("flat", format, line.as_bytes())
+					.rule_set_bytes("nested", format, nested.as_bytes())
+					.build()
+					.unwrap(),
+			);
+			let program = db.try_bind_rule_set("nested").unwrap().unwrap();
+			let set = db.try_bind_rule_set("flat").unwrap().unwrap();
+			let map = GeoIpMap::new([(5, set.networks().unwrap())]).unwrap();
+			for ip in addresses {
+				let ctx = MatchContext {
+					dst_ip: Some(ip),
+					dst_port: Some(443),
+					..Default::default()
+				};
+				let hit = rule.matches(&ctx);
+				assert_eq!(db.try_rule_set_lookup("flat", None, Some(ip)).unwrap(), hit, "{line} {ip}");
+				assert_eq!(program.matches(&ctx), hit, "{nested} {ip}");
+				assert_eq!(map.first(ip), hit.then_some(5), "{line} {ip}");
+			}
+		}
+	}
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn classical_destination_unions_keep_direct_bound_and_ordered_queries() {
+	use std::sync::Arc;
+
+	use wind_geodata::{GeoIpMap, GeoSiteDomain, GeoSiteMap};
+
+	let lines = [
+		r"DOMAIN-REGEX,^API[0-9]{1,3}\.test$",
+		"DOMAIN-SUFFIX,Example.org",
+		"IP-CIDR6,::ffff:192.0.2.0/120",
+		"IP-CIDR,198.51.100.0/24",
+	];
+	let nested = [
+		"OR,((IP-CIDR,198.51.100.0/24),(DOMAIN-SUFFIX,Example.org),(OR,((IP-CIDR6,::ffff:192.0.2.0/120),(DOMAIN-REGEX,\
+		 ^API[0-9][0-9]?[0-9]?[.]test$))))",
+	];
+	for (format, input) in classical_inputs(&lines).into_iter().chain(classical_inputs(&nested)) {
+		let set = format.decode(input.as_bytes()).unwrap().into_set().unwrap();
+		let native = GeoData::builder().rule_set("list", set).build().unwrap();
+		for db in [native, import(format, input.as_bytes())] {
+			let db = Arc::new(db);
+			assert!(db.rule_set_needs_destination_ip("list"));
+			let set = db.try_bind_rule_set("list").unwrap().unwrap();
+			assert!(matches!(set, wind_geodata::BoundRuleSet::Mixed { .. }));
+			assert!(set.needs_destination_ip());
+			let sites = GeoSiteMap::new([(7, set.domains().unwrap())]).unwrap();
+			let ips = GeoIpMap::new([(5, set.networks().unwrap())]).unwrap();
+			for (domain, hit) in [
+				("API7.test.", true),
+				("api7.test", false),
+				("API1234.test", false),
+				("www.EXAMPLE.ORG", true),
+			] {
+				let key = GeoSiteDomain::new(domain);
+				assert_eq!(db.try_rule_set_lookup("list", Some(domain), None).unwrap(), hit, "{domain}");
+				assert_eq!(
+					set.matches(&wind_rule::MatchContext {
+						domain: Some(domain),
+						..Default::default()
+					}),
+					hit,
+					"{domain}"
+				);
+				assert_eq!(sites.first_before(&key, 8), hit.then_some(7), "{domain}");
+				assert_eq!(sites.first_before(&key, 7), None);
+			}
+			for (ip, hit) in [
+				("::ffff:192.0.2.1", true),
+				("192.0.2.1", false),
+				("198.51.100.1", true),
+				("::ffff:198.51.100.1", true),
+			] {
+				let ip = ip.parse().unwrap();
+				assert_eq!(db.try_rule_set_lookup("list", None, Some(ip)).unwrap(), hit, "{ip}");
+				assert_eq!(
+					set.matches(&wind_rule::MatchContext {
+						dst_ip: Some(ip),
+						..Default::default()
+					}),
+					hit,
+					"{ip}"
+				);
+				assert_eq!(ips.first(ip), hit.then_some(5), "{ip}");
+			}
+		}
+	}
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn only_independent_positive_destination_tests_can_be_split() {
+	use std::sync::Arc;
+
+	use wind_geodata::{BoundRuleSet, GeoDataError};
+
+	for (line, resolve) in [
+		("NOT,((DOMAIN,skip.test))", false),
+		("AND,((DOMAIN,api.test),(IP-CIDR,192.0.2.0/24))", true),
+		("OR,((SRC-IP-CIDR,192.0.2.0/24),(DOMAIN,api.test))", false),
+		("IP-CIDR,192.0.2.0/24,no-resolve", false),
+		("OR,((DOMAIN,api.test),(IP-CIDR,192.0.2.0/24)),no-resolve", false),
+		("OR,((DOMAIN,api.test),(DST-PORT,80))", false),
+		("GEOSITE,media", false),
+		("GEOIP,media", true),
+		("SRC-IP-ASN,64500", false),
+	] {
+		for (format, input) in classical_inputs(&[line]) {
+			let db = Arc::new(import(format, input.as_bytes()));
+			assert!(format.decode(input.as_bytes()).unwrap().into_set().is_err());
+			assert!(
+				matches!(db.try_rule_set_lookup("list", None, None), Err(GeoDataError::FlowContextRequired(name)) if name == "list"),
+				"{input}"
+			);
+			assert!(!db.rule_set_lookup()("list", None, None), "{input}");
+			assert_eq!(db.rule_set_needs_destination_ip("LIST"), resolve, "{input}");
+			let set = db.try_bind_rule_set("list").unwrap().unwrap();
+			assert!(matches!(set, BoundRuleSet::Program(_)), "{input}");
+			assert_eq!(set.needs_destination_ip(), resolve, "{input}");
+		}
+	}
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn original_and_normalized_rows_keep_separate_fingerprints_and_priorities() {
+	use std::sync::Arc;
+
+	use wind_geodata::{GeoIpMap, GeoSiteDomain, GeoSiteMap, RuleSet};
+
+	let lines = [r"DOMAIN-REGEX,^API[.]test$", "IP-CIDR6,::ffff:192.0.2.0/120"];
+	for (format, input) in classical_inputs(&lines) {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("geo.cache");
+		let canonical = || {
+			RuleSet::new()
+				.domain_regex(r"^API[.]test$")
+				.ip_cidr("::ffff:192.0.2.0/120".parse().unwrap())
+		};
+		let build = |rules| {
+			Arc::new(
+				GeoData::builder()
+					.rule_set("list", rules)
+					.rule_set(
+						"ordinary",
+						RuleSet::new().domain("api.test").ip_cidr("192.0.2.0/24".parse().unwrap()),
+					)
+					.open_or_build(&path)
+					.unwrap(),
+			)
+		};
+		let old = build(canonical());
+		let special = || format.decode(input.as_bytes()).unwrap().into_set().unwrap();
+		let mapped = "::ffff:192.0.2.1".parse().unwrap();
+		for db in [build(special()), build(special())] {
+			let list = db.try_bind_rule_set("list").unwrap().unwrap();
+			let ordinary = db.try_bind_rule_set("ordinary").unwrap().unwrap();
+			for (a, b) in [(1, 5), (5, 1)] {
+				let sites = GeoSiteMap::new([(a, list.domains().unwrap()), (b, ordinary.domains().unwrap())]).unwrap();
+				let ips = GeoIpMap::new([(a, list.networks().unwrap()), (b, ordinary.networks().unwrap())]).unwrap();
+				for host in ["API.test.", "api.test", "other.test"] {
+					let key = GeoSiteDomain::new(host);
+					for end in [1, 2, 6] {
+						let expected = [(a, &list), (b, &ordinary)]
+							.into_iter()
+							.filter(|(rank, set)| *rank < end && set.domains().unwrap().contains(&key))
+							.map(|(rank, _)| rank)
+							.min();
+						assert_eq!(sites.first_before(&key, end), expected, "{host} {end}");
+					}
+				}
+				assert_eq!(ips.first(mapped), Some(a.min(b)));
+				assert_eq!(ips.first("192.0.2.1".parse().unwrap()), Some(b));
+			}
+			assert!(list.domains().unwrap().contains(&GeoSiteDomain::new("API.test")));
+			assert!(list.networks().unwrap().contains(mapped));
+		}
+		// Rebuilding a different interpretation must leave the old mapping
+		// alone.
+		assert!(!old.try_rule_set_lookup("list", Some("API.test"), Some(mapped)).unwrap());
+		let mixed = build(
+			special()
+				.domain_regex("^lower$")
+				.ip_cidr("::ffff:198.51.100.0/120".parse().unwrap()),
+		);
+		assert!(mixed.try_rule_set_lookup("list", Some("LOWER"), None).unwrap());
+		assert!(!mixed.try_rule_set_lookup("list", Some("api.test"), None).unwrap());
+		assert!(
+			!mixed
+				.try_rule_set_lookup("list", None, Some("::ffff:198.51.100.1".parse().unwrap()))
+				.unwrap()
+		);
+		assert!(mixed.try_rule_set_lookup("list", None, Some(mapped)).unwrap());
+	}
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn classical_flow_predicates_share_the_nested_parser() {
+	use std::sync::Arc;
+
+	use wind_rule::{InboundType, MatchContext, Rule};
+	for line in ["IN-PORT,8000", "IN-TYPE,SOCKS/HTTP", "IN-USER,u", "IN-NAME,gate", "DSCP,16"] {
+		let rule = Rule::parse(&format!("{line},hit")).unwrap();
+		let nested = format!("OR,(({line}),(DST-PORT,80))");
+		for lines in [&[line][..], &[nested.as_str()][..]] {
+			for (format, input) in classical_inputs(lines) {
+				let db = Arc::new(import(format, input.as_bytes()));
+				let bound = db.try_bind_rule_set("list").unwrap().unwrap();
+				assert!(!bound.needs_destination_ip());
+				for ctx in [
+					MatchContext::default(),
+					MatchContext {
+						inbound_port: Some(8000),
+						inbound_type: Some(InboundType::Http),
+						inbound_user: Some("u"),
+						inbound_name: Some("gate"),
+						dscp: Some(16),
+						..Default::default()
+					},
+				] {
+					assert_eq!(bound.matches(&ctx), rule.matches(&ctx), "{format:?} {input}");
+				}
+			}
+		}
+	}
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[test]
+fn invalid_classical_entries_are_rejected_during_decode_with_source_and_position() {
+	for line in [
+		"DST-PORT,90-80",
+		"IP-CIDR6,192.0.2.0/24",
+		"IP-CIDR,192.0.2.1",
+		"NETWORK,sctp",
+		"DST-PORT,80,action",
+		"RULE-SET,other",
+	] {
+		for entry in [line.to_string(), format!("OR,(({line}),(DST-PORT,443))")] {
+			for (format, input) in classical_inputs(&["DOMAIN,ok.test", &entry]) {
+				assert!(format.decode(input.as_bytes()).is_err(), "{input}");
+				let Err(e) = GeoData::builder().rule_set_bytes("demo", format, input.as_bytes()).build() else {
+					panic!("accepted {input}")
+				};
+				let msg = e.to_string();
+				assert!(msg.contains("RULE-SET DEMO") && msg.contains("entry 2"), "{msg}");
+				assert_eq!(msg.matches("failed to decode geodata").count(), 1, "{msg}");
+			}
+		}
+	}
 }

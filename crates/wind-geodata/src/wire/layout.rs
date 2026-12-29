@@ -2,9 +2,9 @@
 //! sections stay opaque. Only unconditional fields can be used by width!
 //! and the specialized readers. Unsupported layouts fail at compile time.
 //!
-//! For example, layout!(category, reader(...)) expands to
-//! reader! { category (...) { <fields from snapshot.vest> } }.
-//! The same lookup drives width!(category), including nested records.
+//! For example, `layout!(category, reader(...))` expands to
+//! `reader! { category (...) { <fields from snapshot.vest> } }`.
+//! The same lookup drives `width!(category)`, including nested records.
 #[cfg(verus_only)]
 use vest_lib::prelude::*;
 

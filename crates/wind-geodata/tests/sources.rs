@@ -94,18 +94,18 @@ fn mixed_sources_are_unioned_without_aliasing_set_names() {
 		("node13.test", true),
 		("nodea.test", false),
 	] {
-		assert_eq!(bound.contains(Some(&GeoSiteDomain::new(domain)), None), yes);
+		assert_eq!(bound.domains().unwrap().contains(&GeoSiteDomain::new(domain)), yes);
 		assert_eq!(db.rule_set_lookup()("Us", Some(domain), None), yes);
 		assert!(!db.geosite_lookup()("US", domain));
 	}
 	for addr in ["10.1.2.3", "11.1.2.3"] {
 		let ip = addr.parse().unwrap();
 		assert!(db.geoip_lookup()("US", ip));
-		assert!(!bound.contains(None, Some(ip)));
+		assert!(!bound.networks().unwrap().contains(ip));
 	}
 	for addr in ["192.0.2.0", "::ffff:192.0.2.255", "2001:db8::1"] {
 		let ip = addr.parse().unwrap();
-		assert!(bound.contains(None, Some(ip)));
+		assert!(bound.networks().unwrap().contains(ip));
 		assert!(db.rule_set_lookup()("US", None, Some(ip)));
 		assert!(!db.geoip_lookup()("US", ip));
 	}

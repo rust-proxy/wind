@@ -35,13 +35,15 @@ pub struct CategoryInfo {
 	pub keyword_len: u32,
 	pub regex_start: u32,
 	pub regex_len: u32,
+	/// Additional regexes immediately after the normalized ones.
+	pub original_regex_len: u32,
 }
 
 pub struct GeoIpIndex {
 	/// Sorted by `name` (uppercase) for binary search.
 	pub countries: Vec<CountryInfo>,
-	/// Per-country ranges, grouped contiguously, sorted by `start` within each
-	/// group and merged so they are disjoint and non-overlapping.
+	/// Each country owns two consecutive lists. The canonical and
+	/// mapped-only intervals are sorted and merged independently.
 	pub v4_ranges: Vec<RangeV4>,
 	pub v6_ranges: Vec<RangeV6>,
 }
@@ -51,6 +53,8 @@ pub struct CountryInfo {
 	pub name: String,
 	pub v4_start: u32,
 	pub v4_len: u32,
+	/// Additional ranges for mapped IPv6 input, after the IPv4 ranges.
+	pub mapped_len: u32,
 	pub v6_start: u32,
 	pub v6_len: u32,
 }
@@ -131,7 +135,23 @@ impl<'a> Strings<'a> {
 	}
 }
 
-pub(crate) struct SiteIndex<'a> {
+// The fields stay readable through the validated view. Keeping the
+// constructor private and omitting DerefMut prevents an unchecked table
+// or a later field replacement from reaching a query.
+pub(crate) struct Validated<T>(T);
+
+impl<T> std::ops::Deref for Validated<T> {
+	type Target = T;
+
+	fn deref(&self) -> &T {
+		&self.0
+	}
+}
+
+pub(crate) type SiteIndex<'a> = Validated<ParsedSiteIndex<'a>>;
+pub(crate) type IpIndex<'a> = Validated<ParsedIpIndex<'a>>;
+
+pub(crate) struct ParsedSiteIndex<'a> {
 	pub categories: Table<'a, Category>,
 	pub attributes: Strings<'a>,
 	pub exact_domains: Strings<'a>,
@@ -159,6 +179,7 @@ impl GeoSiteIndex {
 					keyword_len: c.keyword_len,
 					regex_start: c.regex_start,
 					regex_len: c.regex_len,
+					original_regex_len: c.original_regex_len,
 				}
 				.pack(),
 			);
@@ -208,7 +229,7 @@ impl<'a> SiteIndex<'a> {
 		 *     regex_domains: Strings::parse(b.regexes, pool)?,
 		 * };
 		 */
-		let index = Self {
+		let index = ParsedSiteIndex {
 			categories,
 			attributes: Strings::parse(b.attributes, pool)?,
 			exact_domains: Strings::parse(b.domains.exact, pool)?,
@@ -217,18 +238,46 @@ impl<'a> SiteIndex<'a> {
 			regex_domains: Strings::parse(b.domains.regexes, pool)?,
 		};
 		index.validate_offsets().map_err(GeoDataError::Validate)?;
-		Ok(index)
+		Ok(Self(index))
 	}
+}
 
+impl<'a> ParsedSiteIndex<'a> {
 	pub fn name(&self, c: &Category) -> &'a str {
 		c.name.get(self.attributes.pool)
+	}
+}
+
+// Offsets and both lengths are checked together before a query can
+// observe a row. DFA construction and queries use the same boundaries.
+impl Category {
+	pub fn normalized_regexes(&self) -> std::ops::Range<usize> {
+		let start = self.regex_start as usize;
+		start..start + self.regex_len as usize
+	}
+
+	pub fn original_regexes(&self) -> std::ops::Range<usize> {
+		let start = self.normalized_regexes().end;
+		start..start + self.original_regex_len as usize
+	}
+}
+
+impl Country {
+	pub fn ipv4(&self) -> std::ops::Range<usize> {
+		let start = self.v4_start as usize;
+		start..start + self.v4_len as usize
+	}
+
+	pub fn mapped(&self) -> std::ops::Range<usize> {
+		let start = self.ipv4().end;
+		start..start + self.mapped_len as usize
 	}
 }
 
 pub(crate) type V4 = [u32; 2];
 pub(crate) type V6 = [u128; 2];
 
-pub(crate) struct IpIndex<'a> {
+pub(crate) struct ParsedIpIndex<'a> {
 	pub countries: Table<'a, Country>,
 	pub pool: &'a str,
 	pub v4_ranges: Table<'a, V4>,
@@ -245,6 +294,7 @@ impl GeoIpIndex {
 					name: Text::push(&mut pool, &c.name)?,
 					v4_start: c.v4_start,
 					v4_len: c.v4_len,
+					mapped_len: c.mapped_len,
 					v6_start: c.v6_start,
 					v6_len: c.v6_len,
 				}
@@ -266,7 +316,7 @@ impl GeoIpIndex {
 impl<'a> IpIndex<'a> {
 	pub fn parse(bytes: &'a [u8]) -> Result<Self, GeoDataError> {
 		let b = wire::IpBlock::parse(bytes)?;
-		let index = Self {
+		let index = ParsedIpIndex {
 			countries: b.countries.rows()?,
 			pool: b.pool.text()?,
 			v4_ranges: b.v4.rows()?,
@@ -276,6 +326,6 @@ impl<'a> IpIndex<'a> {
 			c.name.checked(index.pool)?;
 		}
 		index.validate_offsets().map_err(GeoDataError::Validate)?;
-		Ok(index)
+		Ok(Self(index))
 	}
 }

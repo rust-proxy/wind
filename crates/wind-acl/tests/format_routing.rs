@@ -18,7 +18,10 @@ fn engines(name: &str, format: Format, bytes: &[u8]) -> [AclEngine; 2] {
 	);
 	let data = Arc::new(GeoData::open(&path).unwrap());
 	assert!(data.has_rule_set(name));
-	assert!(data.try_bind_rule_set(name).is_err());
+	assert!(matches!(
+		data.try_bind_rule_set(name).unwrap(),
+		Some(wind_geodata::BoundRuleSet::Program(_))
+	));
 	assert!(data.try_rule_set_lookup(name, None, None).is_err());
 	[
 		AclEngine::builder("direct").rule_set_bytes(name, format, bytes).unwrap(),
@@ -320,24 +323,39 @@ async fn classical_program_binds_referenced_blocks_and_propagates_damage() {
 			.unwrap()
 			.build()
 	};
-	let engine = compile(GeoData::open(&path).unwrap()).unwrap();
-	assert!(matches!(
-		engine
-			.route(RouteRequest::Flow(&request("WWW.Example.ORG.", 443)))
-			.await
+	// Memory-only imports must bind their external selectors against the
+	// supplied database. Without it, a negated rule would accept a missing
+	// GeoSite as a definite miss.
+	let imported = || {
+		AclEngine::builder("direct")
+			.rule_set_bytes("group", format, raw)
 			.unwrap()
-			.action,
-		RouteAction::Forward(_)
-	));
-	assert!(matches!(
-		engine
-			.route(RouteRequest::Flow(&request("example.org", 443)))
-			.await
+			.clash_rules(["NOT,((RULE-SET,group)),REJECT"])
 			.unwrap()
-			.action,
-		RouteAction::Reject(_)
-	));
-	drop(engine);
+	};
+	assert!(imported().build().is_err());
+	let selectors = GeoData::builder().geosite_dat(&sites).build().unwrap();
+	for engine in [
+		compile(GeoData::open(&path).unwrap()).unwrap(),
+		imported().geodata(Arc::new(selectors)).build().unwrap(),
+	] {
+		assert!(matches!(
+			engine
+				.route(RouteRequest::Flow(&request("WWW.Example.ORG.", 443)))
+				.await
+				.unwrap()
+				.action,
+			RouteAction::Forward(_)
+		));
+		assert!(matches!(
+			engine
+				.route(RouteRequest::Flow(&request("example.org", 443)))
+				.await
+				.unwrap()
+				.action,
+			RouteAction::Reject(_)
+		));
+	}
 	let start = (96 + u64::from_le_bytes(bytes[48..56].try_into().unwrap()) as usize).next_multiple_of(16);
 	// The only blocks are the referenced site and the program. The last
 	// aligned chunk starts inside the program, before any trailing padding.
@@ -350,4 +368,121 @@ async fn classical_program_binds_referenced_blocks_and_propagates_damage() {
 		assert!(compile(db).is_err());
 	}
 	assert!(compile(build()).is_ok());
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[tokio::test]
+async fn classical_flat_and_explicit_or_have_identical_verdicts() {
+	use wind_geodata::ClashBehavior::Classical;
+	for (line, target, miss) in [
+		(
+			r"DOMAIN-REGEX,^API\.test$",
+			TargetAddr::Domain("API.test.".into(), 443),
+			TargetAddr::Domain("api.test".into(), 443),
+		),
+		(
+			"IP-CIDR6,::ffff:192.0.2.0/120",
+			TargetAddr::IPv6("::ffff:192.0.2.1".parse().unwrap(), 443),
+			TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443),
+		),
+	] {
+		let mut flow = request("api.test", 443);
+		flow.target = target;
+		let mut other = request("other.test", 443);
+		other.target = miss;
+		let nested = format!("OR,(({line}),(DST-PORT,80))");
+		for lines in [&[line, "DST-PORT,80"][..], &[nested.as_str()][..]] {
+			for (format, input) in [
+				#[cfg(feature = "clash-text")]
+				(Format::ClashText(Classical), lines.join("\n")),
+				#[cfg(feature = "clash-yaml")]
+				(
+					Format::ClashYaml(Classical),
+					format!("payload:\n  - '{}'\n", lines.join("'\n  - '")),
+				),
+			] {
+				for engine in engines("deny", format, input.as_bytes()) {
+					assert!(
+						matches!(
+							engine.route(RouteRequest::Flow(&flow)).await.unwrap().action,
+							RouteAction::Reject(_)
+						),
+						"{format:?} {input}"
+					);
+					assert_eq!(
+						engine.route(RouteRequest::Flow(&other)).await.unwrap().action,
+						RouteAction::Forward("direct".into()),
+						"{format:?} {input}"
+					);
+				}
+			}
+		}
+	}
+}
+
+#[cfg(any(feature = "clash-text", feature = "clash-yaml"))]
+#[tokio::test]
+async fn mixed_classical_destination_union_matches_before_dns() {
+	use wind_geodata::ClashBehavior::Classical;
+	for (format, input) in [
+		#[cfg(feature = "clash-text")]
+		(
+			Format::ClashText(Classical),
+			"DOMAIN-REGEX,^API[.]test$\nIP-CIDR,192.0.2.0/24",
+		),
+		#[cfg(feature = "clash-text")]
+		(
+			Format::ClashText(Classical),
+			"OR,((DOMAIN-REGEX,^API[.]test$),(IP-CIDR,192.0.2.0/24))",
+		),
+		#[cfg(feature = "clash-yaml")]
+		(
+			Format::ClashYaml(Classical),
+			"payload: ['DOMAIN-REGEX,^API[.]test$', 'IP-CIDR,192.0.2.0/24']",
+		),
+		#[cfg(feature = "clash-yaml")]
+		(
+			Format::ClashYaml(Classical),
+			"payload: ['OR,((DOMAIN-REGEX,^API[.]test$),(IP-CIDR,192.0.2.0/24))']",
+		),
+	] {
+		let build = |rule| {
+			AclEngine::builder("direct")
+				.rule_set_bytes("deny", format, input.as_bytes())
+				.unwrap()
+				.clash_rules([rule])
+				.unwrap()
+				.build()
+				.unwrap()
+		};
+		let engine = build("RULE-SET,deny,REJECT");
+		assert!(matches!(
+			engine
+				.route(RouteRequest::Flow(&request("API.test", 443)))
+				.await
+				.unwrap()
+				.action,
+			RouteAction::Reject(_)
+		));
+		let other = request("api.test", 443);
+		assert!(
+			engine
+				.route(RouteRequest::Flow(&other))
+				.await
+				.unwrap_err()
+				.to_string()
+				.contains("resolver")
+		);
+		let local = build("RULE-SET,deny,REJECT,no-resolve");
+		assert_eq!(
+			local.route(RouteRequest::Flow(&other)).await.unwrap().action,
+			RouteAction::Forward("direct".into())
+		);
+		let mut known = other;
+		known.target = TargetAddr::IPv4("192.0.2.1".parse().unwrap(), 443);
+		assert!(matches!(
+			local.route(RouteRequest::Flow(&known)).await.unwrap().action,
+			RouteAction::Reject(_)
+		));
+	}
 }

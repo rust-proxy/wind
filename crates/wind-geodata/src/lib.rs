@@ -1,6 +1,6 @@
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
-use std::{net::IpAddr, path::Path};
+use std::path::Path;
 
 use crate::cache::Archive;
 
@@ -12,10 +12,11 @@ mod error;
 mod program;
 mod query;
 mod ranges;
+mod semantic;
 pub mod snapshot;
 mod wire;
 
-pub use builder::{ClashBehavior, GeoDataBuilder, RuleSet, RuleSetExpr, RuleSetFormat};
+pub use builder::{ClashBehavior, DecodedRuleSet, GeoDataBuilder, RuleSet, RuleSetFormat};
 pub use error::GeoDataError;
 pub use program::BoundProgram;
 pub use query::{
@@ -40,6 +41,10 @@ impl GeoData {
 
 	/// Map a v5 snapshot and validate its header and directory. Binding
 	/// validates the selected data blocks and may append DFA and ACL records.
+	/// Versions 1–4 return [GeoDataError::UnsupportedVersion]. Development
+	/// snapshots with the earlier v5 layout fail header validation. Supply
+	/// all original sources to [GeoDataBuilder::open_or_build] to rebuild
+	/// with the current [ClashBehavior::Classical] semantics.
 	/// Replace by rename, never modify or truncate existing mapped bytes.
 	pub fn open(cache_path: &Path) -> Result<Self, GeoDataError> {
 		Archive::open(cache_path, None)
@@ -90,28 +95,6 @@ impl GeoData {
 			.geosite_dat(geosite_bytes)
 			.geoip_dat(geoip_bytes)
 			.build_and_open(cache_path)
-	}
-
-	pub fn try_geoip_lookup(&self, country: &str, ip: IpAddr) -> Result<bool, GeoDataError> {
-		Ok(self.country(country)?.is_some_and(|selection| selection.contains(ip)))
-	}
-
-	pub fn try_geosite_lookup(&self, selector: &str, domain: &str) -> Result<bool, GeoDataError> {
-		Ok(self
-			.site(selector)?
-			.is_some_and(|(_, block)| block.contains(selector, domain)))
-	}
-
-	/// Boolean adapter. Use try_geoip_lookup to distinguish a bad block from a
-	/// miss.
-	pub fn geoip_lookup(&self) -> impl Fn(&str, IpAddr) -> bool + '_ {
-		|country, ip| self.try_geoip_lookup(country, ip).unwrap_or(false)
-	}
-
-	/// A selector like `media@cn@ads` requires both keys on the same rule.
-	/// Use try_geosite_lookup to distinguish a bad block from a miss.
-	pub fn geosite_lookup(&self) -> impl Fn(&str, &str) -> bool + '_ {
-		|category, domain| self.try_geosite_lookup(category, domain).unwrap_or(false)
 	}
 }
 
@@ -674,7 +657,7 @@ mod tests {
 		assert!(rebuilt.geosite_lookup()("google", "mail.google.com"));
 		let bytes = std::fs::read(&path).unwrap();
 		assert_eq!(&bytes[8..12], &5u32.to_le_bytes());
-		assert_eq!(&bytes[12..16], b"SHA2");
+		assert_eq!(&bytes[12..16], b"S256");
 		assert!(GeoData::from_snapshot_bytes(&bytes).unwrap().geosite_lookup()(
 			"google",
 			"google.com"
@@ -689,6 +672,8 @@ mod tests {
 		let valid = std::fs::read(&path).unwrap();
 		let mut missing_marker = valid.clone();
 		missing_marker[12..16].fill(0);
+		let mut previous_layout = valid.clone();
+		previous_layout[12..16].copy_from_slice(b"SHA2");
 		let mut unknown_version = valid.clone();
 		unknown_version[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
 		let mut damaged = valid.clone();
@@ -698,6 +683,7 @@ mod tests {
 			&[][..],
 			&valid[..16],
 			&missing_marker,
+			&previous_layout,
 			&unknown_version,
 			&damaged,
 			b"invalid cache file",
@@ -837,6 +823,7 @@ mod tests {
 					name: "EVIL".to_string(),
 					v4_start: 0,
 					v4_len: v4_ranges.len() as u32,
+					mapped_len: 0,
 					v6_start: 0,
 					v6_len: 0,
 				}],
@@ -972,6 +959,7 @@ mod tests {
 					name: "US".to_string(),
 					v4_start: 0,
 					v4_len: 2,
+					mapped_len: 0,
 					v6_start: 0,
 					v6_len: 0,
 				}],

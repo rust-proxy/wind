@@ -1,5 +1,9 @@
-use super::{RuleSet, RuleSetExpr as Expr, domain_name, invalid};
-use crate::GeoDataError;
+use super::{Expr, RuleSet, domain_name, invalid};
+use crate::{
+	GeoDataError,
+	builder::IpRanges,
+	semantic::{AddressTarget, BySide, FlowTest, Junction, Side},
+};
 type Result<T> = std::result::Result<T, GeoDataError>;
 
 fn version(v: u8) -> Result<()> {
@@ -17,9 +21,9 @@ fn invert(expr: Expr, negate: bool) -> Expr {
 #[derive(Default)]
 struct DefaultRule {
 	dst: RuleSet,
-	src: RuleSet,
+	src: IpRanges,
 	network: Vec<String>,
-	ports: [Vec<Expr>; 2],
+	ports: BySide<Vec<Expr>>,
 }
 
 impl DefaultRule {
@@ -36,21 +40,18 @@ impl DefaultRule {
 		Ok(())
 	}
 
-	fn port(&mut self, source: bool, start: u16, end: u16) -> Result<()> {
-		if start > end {
-			return Err(invalid("reversed port range"));
-		}
-		self.ports[source as usize].push(Expr::Port { source, start, end });
+	fn port(&mut self, side: Side, start: u16, end: u16) -> Result<()> {
+		self.ports.get_mut(side).push(Expr::port(side, start, end)?);
 		Ok(())
 	}
 
-	fn range(&mut self, source: bool, raw: &str) -> Result<()> {
+	fn range(&mut self, side: Side, raw: &str) -> Result<()> {
 		let (a, b) = raw.split_once(':').ok_or_else(|| invalid("expected start:end port range"))?;
 		if a.is_empty() && b.is_empty() {
 			return Err(invalid("empty port range"));
 		}
 		self.port(
-			source,
+			side,
 			if a.is_empty() { 0 } else { a.parse().map_err(invalid)? },
 			if b.is_empty() { u16::MAX } else { b.parse().map_err(invalid)? },
 		)
@@ -61,27 +62,29 @@ impl DefaultRule {
 	fn finish(self) -> Result<Expr> {
 		let mut groups = Vec::new();
 		if self.dst.has_domains() || self.dst.has_networks() {
-			groups.push(Expr::Destination(self.dst))
+			groups.push(Expr::destination(self.dst))
 		}
-		if self.src.has_networks() {
-			groups.push(Expr::Source(self.src))
+		if !self.src.is_empty() {
+			groups.push(Expr::Address(self.src, AddressTarget::Source))
 		}
-		for ports in self.ports {
+		for (_, ports) in self.ports.into_pairs() {
 			if !ports.is_empty() {
-				groups.push(Expr::combine(ports, false)?)
+				groups.push(Expr::combine(ports, Junction::Any)?)
 			}
 		}
 		if !self.network.is_empty() {
 			let mut nets = Vec::new();
 			for net in self.network {
-				if !matches!(net.as_str(), "tcp" | "udp") {
-					return Err(invalid(format!("unsupported network {net:?}")));
-				}
-				nets.push(Expr::Network(net));
+				let network = match net.as_str() {
+					"tcp" => wind_rule::NetworkType::Tcp,
+					"udp" => wind_rule::NetworkType::Udp,
+					_ => return Err(invalid(format!("unsupported network {net:?}"))),
+				};
+				nets.push(Expr::Flow(FlowTest::Network(network)));
 			}
-			groups.push(Expr::combine(nets, false)?);
+			groups.push(Expr::combine(nets, Junction::Any)?);
 		}
-		Expr::combine(groups, true)
+		Expr::combine(groups, Junction::All)
 	}
 }
 
@@ -118,9 +121,9 @@ pub(super) fn json(bytes: &[u8]) -> Result<Expr> {
 		let kind = fields.remove("type");
 		let expr = match kind.as_ref().map(|v| v.as_str().unwrap_or("")) {
 			Some("logical") => {
-				let all = match fields.remove("mode").as_ref().and_then(|v| v.as_str()) {
-					Some("and") => true,
-					Some("or") => false,
+				let junction = match fields.remove("mode").as_ref().and_then(|v| v.as_str()) {
+					Some("and") => Junction::All,
+					Some("or") => Junction::Any,
 					_ => return Err(invalid("expected logical mode and/or")),
 				};
 				let children: Vec<Object> =
@@ -129,7 +132,7 @@ pub(super) fn json(bytes: &[u8]) -> Result<Expr> {
 				if !fields.is_empty() {
 					return Err(invalid("unexpected logical rule fields"));
 				}
-				Expr::combine(children.into_iter().map(rule).collect::<Result<_>>()?, all)?
+				Expr::combine(children.into_iter().map(rule).collect::<Result<_>>()?, junction)?
 			}
 			None | Some("default") => {
 				let mut r = DefaultRule::default();
@@ -149,18 +152,18 @@ pub(super) fn json(bytes: &[u8]) -> Result<Expr> {
 						"domain_regex" => r.dst.domains.regex = values(v)?,
 						"ip_cidr" | "source_ip_cidr" => {
 							for s in values::<String>(v)? {
-								super::network(if name == "ip_cidr" { &mut r.dst } else { &mut r.src }, &s)?
+								super::network(if name == "ip_cidr" { &mut r.dst.networks } else { &mut r.src }, &s)?
 							}
 						}
 						"network" => r.network = values(v)?,
 						"port" | "source_port" => {
 							for p in values::<u16>(v)? {
-								r.port(name == "source_port", p, p)?
+								r.port(Side::from_source(name == "source_port"), p, p)?
 							}
 						}
 						"port_range" | "source_port_range" => {
 							for s in values::<String>(v)? {
-								r.range(name == "source_port_range", &s)?
+								r.range(Side::from_source(name == "source_port_range"), &s)?
 							}
 						}
 						_ => return Err(invalid(format!("unsupported sing-box field {name:?}"))),
@@ -175,7 +178,7 @@ pub(super) fn json(bytes: &[u8]) -> Result<Expr> {
 
 	let file: File = serde_json::from_slice(bytes).map_err(invalid)?;
 	version(file.version)?;
-	Expr::combine(file.rules.into_iter().map(rule).collect::<Result<_>>()?, false)
+	Expr::combine(file.rules.into_iter().map(rule).collect::<Result<_>>()?, Junction::Any)
 }
 
 #[cfg(feature = "srs")]
@@ -183,7 +186,7 @@ pub(super) fn srs(bytes: &[u8]) -> Result<Expr> {
 	use flate2::{Decompress, FlushDecompress, Status};
 
 	use super::MAX_BYTES;
-	let mut header = Reader(bytes);
+	let mut header = Reader::new(bytes, Encoding::Srs);
 	if header.take(3)? != b"SRS" {
 		return Err(invalid("invalid SRS magic"));
 	}
@@ -197,7 +200,7 @@ pub(super) fn srs(bytes: &[u8]) -> Result<Expr> {
 		data.reserve(8192);
 		let used = data.len();
 		let status = decoder
-			.decompress_vec(&header.0[start..], &mut data, FlushDecompress::None)
+			.decompress_vec(&header.remaining()[start..], &mut data, FlushDecompress::None)
 			.map_err(invalid)?;
 		if data.len() > MAX_BYTES {
 			return Err(invalid("SRS exceeds decompression limit"));
@@ -209,25 +212,25 @@ pub(super) fn srs(bytes: &[u8]) -> Result<Expr> {
 			return Err(invalid("truncated SRS stream"));
 		}
 	}
-	if decoder.total_in() as usize != header.0.len() {
+	if decoder.total_in() as usize != header.remaining().len() {
 		return Err(invalid("trailing compressed SRS data"));
 	}
-	let mut input = Reader(&data);
-	let result = read_group(&mut input, false, 0)?;
+	let mut input = Reader::new(&data, Encoding::Srs);
+	let result = read_group(&mut input, Junction::Any, 0)?;
 	input.finish()?;
 	Ok(result)
 }
 
 #[cfg(feature = "srs")]
-use super::binary::Reader;
+use super::binary::{Encoding, Reader};
 
 #[cfg(feature = "srs")]
-fn read_group(input: &mut Reader<'_>, all: bool, depth: usize) -> Result<Expr> {
+fn read_group(input: &mut Reader<'_>, junction: Junction, depth: usize) -> Result<Expr> {
 	if depth > 64 {
 		return Err(invalid("SRS rule nesting exceeds 64"));
 	}
 	let count = input.varint()?;
-	if count == 0 || count > input.0.len() / 3 || count > 1_000_000 {
+	if count == 0 || count > input.remaining().len() / 3 || count > 1_000_000 {
 		return Err(invalid("invalid SRS rule count"));
 	}
 	let mut children = Vec::new();
@@ -235,11 +238,12 @@ fn read_group(input: &mut Reader<'_>, all: bool, depth: usize) -> Result<Expr> {
 		let expr = match input.byte()? {
 			0 => read_default(input)?,
 			1 => {
-				let mode = input.byte()?;
-				if mode > 1 {
-					return Err(invalid("invalid SRS logical mode"));
-				}
-				read_group(input, mode == 0, depth + 1)?
+				let junction = match input.byte()? {
+					0 => Junction::All,
+					1 => Junction::Any,
+					_ => return Err(invalid("invalid SRS logical mode")),
+				};
+				read_group(input, junction, depth + 1)?
 			}
 			t => return Err(invalid(format!("unsupported SRS rule type {t}"))),
 		};
@@ -249,7 +253,7 @@ fn read_group(input: &mut Reader<'_>, all: bool, depth: usize) -> Result<Expr> {
 		}
 		children.push(invert(expr, flag == 1));
 	}
-	Expr::combine(children, all)
+	Expr::combine(children, junction)
 }
 
 #[cfg(feature = "srs")]
@@ -267,7 +271,7 @@ fn read_default(input: &mut Reader<'_>) -> Result<Expr> {
 		seen |= 1 << tag;
 		match tag {
 			2 => {
-				let keys = input.domains(false)?;
+				let keys = input.domains()?;
 				let pairs = super::binary::suffix_pairs(&keys, "\r.");
 				for key in &keys {
 					if let Some(body) = key.strip_prefix('\n') {
@@ -280,17 +284,17 @@ fn read_default(input: &mut Reader<'_>) -> Result<Expr> {
 					}
 				}
 			}
-			5 => input.ranges(&mut r.src, false)?,
-			6 => input.ranges(&mut r.dst, false)?,
+			5 => input.ranges(&mut r.src)?,
+			6 => input.ranges(&mut r.dst.networks)?,
 			1 | 3 | 4 | 7..=10 => {
 				let n = input.varint()?;
-				if n == 0 || n > input.0.len() / 2 || n > 2_000_000 {
+				if n == 0 || n > input.remaining().len() / 2 || n > 2_000_000 {
 					return Err(invalid("invalid SRS item count"));
 				}
 				for _ in 0..n {
 					if tag == 7 || tag == 9 {
 						let port = u16::from_be_bytes(input.take(2)?.try_into().unwrap());
-						r.port(tag == 7, port, port)?;
+						r.port(Side::from_source(tag == 7), port, port)?;
 						continue;
 					}
 					let len = input.varint()?;
@@ -302,7 +306,7 @@ fn read_default(input: &mut Reader<'_>) -> Result<Expr> {
 						1 => r.network.push(s.into()),
 						3 => r.dst.domains.keyword.push(s.into()),
 						4 => r.dst.domains.regex.push(s.into()),
-						_ => r.range(tag == 8, s)?,
+						_ => r.range(Side::from_source(tag == 8), s)?,
 					}
 				}
 			}

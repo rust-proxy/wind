@@ -27,7 +27,7 @@ program_block = {
 name_map = { min_len: u32, max_len: u32, buckets: section, entries: section, }
 site_map = { exact: name_map, suffix: name_map, patterns: section, ranks: section, }
 spans = { starts: section, ranks: section, }
-ip_map = { v4: spans, v6: spans, }
+ip_map = { v4: spans, mapped: spans, v6: spans, }
 
 // Fixed rows contain no padding. All bit patterns decode, with semantic
 // checks (pool offsets, instruction tags, etc.) at block validation time.
@@ -36,11 +36,15 @@ directory_row = { kind: u8, name: text, offset: u64, length: u64, checksum: [u8;
 category = {
     name: text, attr_start: u32, attr_len: u32,
     exact_start: u32, exact_len: u32, suffix_start: u32, suffix_len: u32,
-    keyword_start: u32, keyword_len: u32, regex_start: u32, regex_len: u32,
+    keyword_start: u32, keyword_len: u32,
+    // Folded-domain regexes followed by original-case regexes.
+    regex_start: u32, regex_len: u32, original_regex_len: u32,
 }
-country = { name: text, v4_start: u32, v4_len: u32, v6_start: u32, v6_len: u32, }
+// The v4 column holds canonical intervals followed by the extra
+// intervals which match only the literal IPv4-mapped IPv6 spelling.
+country = { name: text, v4_start: u32, v4_len: u32, mapped_len: u32, v6_start: u32, v6_len: u32, }
 operand = { tag: u8, flags: u8, a: u32, b: u32, }
-instruction = { hit: u32, miss: u32, resolve: u8, predicate: operand, }
+instruction = { hit: u32, miss: u32, predicate: operand, }
 // Both IPv4 endpoints and (string index, rank) pairs occupy two words.
 word_pair = { first: u32, second: u32, }
 wide = { low: u64, high: u64, }

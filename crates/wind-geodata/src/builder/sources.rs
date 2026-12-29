@@ -1,102 +1,16 @@
 use std::{collections::BTreeMap, io::ErrorKind, path::Path};
 
-use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "mmdb")]
 use super::mmdb;
-use super::{IpRanges, RuleSetExpr, RuleSetFormat, SiteDomains, SiteGroups, build_indexes};
+use super::{IpRanges, RuleSet, RuleSetFormat, SiteGroups, build_indexes, plan::Expr, program};
 use crate::{
 	GeoData, GeoDataError, blocks,
 	cache::{self, Archive, Fingerprint},
 };
 
-/// A named union of destination domains and networks. Domain suffixes
-/// include the apex. Use separate sets and ACL logic for intersections.
-#[derive(Default)]
-pub struct RuleSet {
-	pub(super) domains: SiteDomains,
-	pub(super) networks: IpRanges,
-}
-
-impl SiteDomains {
-	pub(super) fn lists(&self) -> [&Vec<String>; 4] {
-		[&self.exact, &self.suffix, &self.keyword, &self.regex]
-	}
-}
-
-impl IpRanges {
-	pub(super) fn add_network(&mut self, net: IpNet) {
-		match net {
-			IpNet::V4(net) => self
-				.v4
-				.push(crate::ranges::v4::cidr_range(net.addr().into(), net.prefix_len().into())),
-			IpNet::V6(net) => self
-				.v6
-				.push(crate::ranges::v6::cidr_range(net.addr().into(), net.prefix_len().into())),
-		}
-	}
-}
-
-impl RuleSet {
-	pub fn new() -> Self {
-		Self::default()
-	}
-
-	pub fn domain(mut self, name: impl Into<String>) -> Self {
-		self.domains.exact.push(name.into());
-		self
-	}
-
-	pub fn domain_suffix(mut self, name: impl Into<String>) -> Self {
-		self.domains.suffix.push(name.into());
-		self
-	}
-
-	pub fn domain_keyword(mut self, word: impl Into<String>) -> Self {
-		self.domains.keyword.push(word.into());
-		self
-	}
-
-	pub fn domain_regex(mut self, pattern: impl Into<String>) -> Self {
-		self.domains.regex.push(pattern.into());
-		self
-	}
-
-	pub fn ip_cidr(mut self, net: IpNet) -> Self {
-		self.networks.add_network(net);
-		self
-	}
-
-	pub fn has_networks(&self) -> bool {
-		!self.networks.v4.is_empty() || !self.networks.v6.is_empty()
-	}
-
-	pub fn has_domains(&self) -> bool {
-		self.domains.lists().iter().any(|items| !items.is_empty())
-	}
-
-	pub(super) fn normalize(&mut self, name: &str) -> Result<(), GeoDataError> {
-		if !self.has_domains() && !self.has_networks() {
-			return Err(GeoDataError::Decode(format!("empty RULE-SET {name}")));
-		}
-		if self.has_domains() {
-			for value in self.domains.exact.iter_mut().chain(&mut self.domains.suffix) {
-				super::normalize_domain(value);
-			}
-			for word in &mut self.domains.keyword {
-				word.make_ascii_lowercase();
-			}
-			if self.domains.lists().into_iter().flatten().any(|s| s.is_empty()) {
-				return Err(GeoDataError::Decode(format!("empty domain matcher in RULE-SET {name}")));
-			}
-		}
-		Ok(())
-	}
-}
-
-// Every name belongs to either a destination union (one or both indexes)
-// or a contextual program. The output maps are also the name registry.
+// A name refers to a destination union or to a contextual program.
 #[derive(Default)]
 struct NamedSets {
 	sites: SiteGroups,
@@ -116,32 +30,33 @@ impl NamedSets {
 		Ok(())
 	}
 
-	fn insert(&mut self, name: String, mut set: RuleSet) -> Result<(), GeoDataError> {
+	fn insert(&mut self, name: String, expr: Expr) -> Result<(), GeoDataError> {
 		self.check_name(&name)?;
-		set.normalize(&name)?;
-		let has_domains = set.has_domains();
-		if set.has_networks() {
-			if !has_domains {
-				self.ips.insert(name, set.networks);
-				return Ok(());
+		match expr {
+			Expr::Destination(set) => {
+				let (domains, networks) = set.into_parts(&name)?;
+				if domains.is_empty() {
+					self.ips.insert(name, networks);
+				} else {
+					if !networks.is_empty() {
+						self.ips.insert(name.clone(), networks);
+					}
+					self.sites.entry(name).or_default().insert(Vec::new(), domains);
+				}
 			}
-			self.ips.insert(name.clone(), set.networks);
+			other => {
+				self.programs.insert(name, program::compile(other)?);
+			}
 		}
-		self.sites.entry(name).or_default().insert(Vec::new(), set.domains);
 		Ok(())
 	}
 
 	fn import(&mut self, name: String, format: RuleSetFormat, bytes: &[u8]) -> Result<(), GeoDataError> {
-		let context = |e| GeoDataError::Decode(format!("RULE-SET {name} ({format:?}): {e}"));
-		match format.decode(bytes).map_err(context)? {
-			RuleSetExpr::Destination(set) => self.insert(name, set),
-			expr => {
-				self.check_name(&name)?;
-				let program = super::program::compile(expr).map_err(context)?;
-				self.programs.insert(name, program);
-				Ok(())
-			}
-		}
+		let context = format!("RULE-SET {name} ({format:?})");
+		format
+			.decode(bytes)
+			.and_then(|expr| self.insert(name, expr.0))
+			.map_err(|e| e.decode_context(context))
 	}
 }
 
@@ -193,8 +108,8 @@ impl<'a> GeoDataBuilder<'a> {
 		self
 	}
 
-	/// Decode only on a cache miss. Compound predicates compile to a mapped
-	/// rule program.
+	/// Decode only on a cache miss. Destination unions use the ordinary
+	/// indexes. Only predicates that need a flow context require a program.
 	pub fn rule_set_bytes(mut self, name: impl Into<String>, format: RuleSetFormat, bytes: &'a [u8]) -> Self {
 		self.sources.push(Source::File(set_name(name), format, bytes));
 		self
@@ -226,19 +141,23 @@ impl<'a> GeoDataBuilder<'a> {
 							field(10 + kind as u8, item.as_bytes());
 						}
 					}
+					for (start, end) in &set.networks.mapped {
+						field(15, &start.to_be_bytes());
+						field(16, &end.to_be_bytes());
+					}
 					for (start, end) in &set.networks.v4 {
-						field(14, &start.to_be_bytes());
-						field(15, &end.to_be_bytes());
+						field(17, &start.to_be_bytes());
+						field(18, &end.to_be_bytes());
 					}
 					for (start, end) in &set.networks.v6 {
-						field(16, &start.to_be_bytes());
-						field(17, &end.to_be_bytes());
+						field(19, &start.to_be_bytes());
+						field(20, &end.to_be_bytes());
 					}
 				}
 				Source::File(name, format, bytes) => {
-					field(18, name.as_bytes());
-					field(19, format.id());
-					field(20, bytes);
+					field(21, name.as_bytes());
+					field(22, format.id());
+					field(23, bytes);
 				}
 			}
 		}
@@ -263,7 +182,7 @@ impl<'a> GeoDataBuilder<'a> {
 				Source::CountryMmdb(bytes) => mmdb::countries(bytes, &mut countries)?,
 				#[cfg(feature = "mmdb")]
 				Source::AsnMmdb(bytes) => mmdb::asns(bytes, &mut asns)?,
-				Source::Set(name, set) => sets.insert(name, set)?,
+				Source::Set(name, set) => sets.insert(name, Expr::destination(set))?,
 				Source::File(name, format, bytes) => sets.import(name, format, bytes)?,
 			}
 		}
@@ -289,6 +208,9 @@ impl<'a> GeoDataBuilder<'a> {
 		GeoData::from_snapshot_vec(self.encode(&fingerprint)?)
 	}
 
+	/// Reuse a matching snapshot or rebuild from the supplied sources.
+	/// Supplying all original inputs here also replaces older snapshot
+	/// versions. [GeoData::open] requires a v5 snapshot.
 	pub fn open_or_build(self, path: &Path) -> Result<GeoData, GeoDataError> {
 		let source = self.fingerprint();
 		match Archive::open(path, Some(&source)) {

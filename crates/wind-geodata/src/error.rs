@@ -16,6 +16,17 @@ pub enum GeoDataError {
 	BadMagic,
 	#[error("unsupported cache format version {0}; rebuild the cache from the original sources")]
 	UnsupportedVersion(u32),
+	#[error("RULE-SET {0} requires a flow context, use try_bind_rule_set and BoundRuleSet::matches")]
+	FlowContextRequired(String),
 	#[error("failed to validate v5 snapshot: {0}")]
 	Validate(String),
+}
+
+impl GeoDataError {
+	pub(crate) fn decode_context(self, context: impl std::fmt::Display) -> Self {
+		match self {
+			Self::Decode(message) => Self::Decode(format!("{context}: {message}")),
+			other => Self::Decode(format!("{context}: {other}")),
+		}
+	}
 }
