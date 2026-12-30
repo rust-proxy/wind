@@ -15,6 +15,7 @@ readme = "README.md"
 license = "MPL-2.0"
 
 [workspace.dependencies]
+wind-acl = { path = "crates/wind-acl", version = "=0.5.0" }
 wind-base = { path = "crates/wind-base", version = "=0.5.0" }
 wind-core = { path = "crates/wind-core", version = "=0.5.0" }
 wind-geodata = { path = "crates/wind-geodata", version = "=0.5.0", default-features = false }
