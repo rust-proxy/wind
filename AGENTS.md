@@ -77,6 +77,17 @@ application wiring in `crates/wind`.
   provider code, and avoid making optional dependencies unconditional.
 - Keep `wind-rule` a leaf crate. Routing vocabulary belongs there; ACL lowering,
   chain semantics, and verdict evaluation belong in `wind-acl`.
+- Apply dependency inversion at `wind-core`. Define minimal traits and shared
+  data types in `wind-core`, and have higher-level policy or inspection crates
+  (such as `wind-sniff`, `wind-acl`, or `wind-geodata`) depend on `wind-core`
+  to implement them rather than `wind-core` pulling in concrete
+  implementations. Application/assembly crates (`crates/wind`, `tuic`,
+  `breeze`, etc.) wire and inject concrete implementations into `wind-core`,
+  so protocol-only consumers (like `clash-rs`) do not inherit unused transitive
+  dependencies. Keep the workspace dependency graph strictly acyclic—avoid
+  adding implementation crates back into `wind-core`'s `[dev-dependencies]`
+  (place cross-crate integration tests in the implementation crate or
+  `wind-test`, and test `wind-core` with lightweight mocks).
 - Configuration has a persistent form and a resolved runtime form under
   `crates/wind/src/conf/`. When adding or changing a field, update parsing,
   defaults, resolution, validation, examples, and round-trip/regression tests as
