@@ -230,26 +230,19 @@ impl TcpSniffer for MockSniffer {
 		true
 	}
 
-	fn inspect<'a>(
-		&'a self,
-		reader: &'a mut (dyn AsyncRead + Unpin + Send),
-	) -> std::pin::Pin<Box<dyn std::future::Future<Output = SniffResult> + Send + 'a>> {
-		let domain = self.domain;
-		let override_destination = self.override_destination;
-		Box::pin(async move {
-			let mut prefix = Vec::new();
-			let read_error = reader.read_to_end(&mut prefix).await.err();
-			let outcome = if override_destination {
-				SniffOutcome::OverrideDestination(domain.into())
-			} else {
-				SniffOutcome::RouteByDomain(domain.into())
-			};
-			SniffResult {
-				outcome,
-				prefix: prefix.into(),
-				read_error,
-			}
-		})
+	async fn inspect<R: AsyncRead + Unpin + Send + ?Sized>(&self, reader: &mut R) -> SniffResult {
+		let mut prefix = Vec::new();
+		let read_error = reader.read_to_end(&mut prefix).await.err();
+		let outcome = if self.override_destination {
+			SniffOutcome::OverrideDestination(self.domain.into())
+		} else {
+			SniffOutcome::RouteByDomain(self.domain.into())
+		};
+		SniffResult {
+			outcome,
+			prefix: prefix.into(),
+			read_error,
+		}
 	}
 }
 
@@ -259,7 +252,7 @@ async fn sniffed_tcp_preserves_request_and_pins_only_the_routed_destination() ->
 		let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
 		let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
 		let sni = "rebind.example";
-		let sniffer: Arc<dyn TcpSniffer> = Arc::new(MockSniffer {
+		let sniffer = Arc::new(MockSniffer {
 			domain: sni,
 			override_destination,
 		});

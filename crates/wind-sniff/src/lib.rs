@@ -3,7 +3,7 @@
 mod config;
 #[cfg(test)]
 mod tests;
-use std::{future::Future, io, pin::Pin, time::Duration};
+use std::{io, time::Duration};
 
 use bytes::{Buf, Bytes};
 pub use config::{Destination, PortSpec, Ports, TlsSniffer, TlsSnifferConfig};
@@ -41,18 +41,13 @@ impl TcpSniffer for TlsSniffer {
 		TlsSniffer::should_inspect(self, &ctx.inbound_tag, ctx.source.map(|s| s.ip()), destination, port)
 	}
 
-	fn inspect<'a>(
-		&'a self,
-		reader: &'a mut (dyn AsyncRead + Unpin + Send),
-	) -> Pin<Box<dyn Future<Output = SniffResult> + Send + 'a>> {
-		Box::pin(async move {
-			let (hello, prefix, read_error) = sniff_reader(reader, self.timeout()).await;
-			SniffResult {
-				outcome: self.outcome(hello),
-				prefix,
-				read_error,
-			}
-		})
+	async fn inspect<R: AsyncRead + Unpin + Send + ?Sized>(&self, reader: &mut R) -> SniffResult {
+		let (hello, prefix, read_error) = sniff_reader(reader, self.timeout()).await;
+		SniffResult {
+			outcome: self.outcome(hello),
+			prefix,
+			read_error,
+		}
 	}
 }
 

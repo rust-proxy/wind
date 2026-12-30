@@ -24,7 +24,7 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::{
-	AbstractInbound, AppContext, AppHandle, Dispatcher, Outbound, Router, SendFuture, TcpAdmission,
+	AbstractInbound, AppContext, AppHandle, Dispatcher, NoopSniffer, Outbound, Router, SendFuture, TcpAdmission, TcpSniffer,
 	dispatcher::OutboundRegistry,
 	hooks::{ConnectionHooks, FanOutConnectionHooks, InboundHooks, StatsCollector, TrafficSink, UserTraffic},
 	inbound::RunningInbound,
@@ -46,14 +46,14 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A startup step registered with [`App::add_plugin`]. The application keeps
 /// ownership of resources while this future performs asynchronous setup.
-pub trait Plugin<R: Router, O: Outbound>: Send + 'static {
-	fn build(self, startup: &mut Startup<R, O>) -> impl SendFuture<eyre::Result<()>>;
+pub trait Plugin<R: Router, O: Outbound, Sn: TcpSniffer = NoopSniffer>: Send + 'static {
+	fn build(self, startup: &mut Startup<R, O, Sn>) -> impl SendFuture<eyre::Result<()>>;
 }
 
 type BuildFuture<'a> = Pin<Box<dyn SendFuture<eyre::Result<()>> + 'a>>;
-type Configure<R, O> = Box<dyn FnOnce(&mut Startup<R, O>) -> eyre::Result<()> + Send>;
+type Configure<R, O, Sn> = Box<dyn FnOnce(&mut Startup<R, O, Sn>) -> eyre::Result<()> + Send>;
 
-type Build<R, O> = Box<dyn for<'a> FnOnce(&'a mut Startup<R, O>) -> BuildFuture<'a> + Send>;
+type Build<R, O, Sn> = Box<dyn for<'a> FnOnce(&'a mut Startup<R, O, Sn>) -> BuildFuture<'a> + Send>;
 
 #[derive(Clone, Copy)]
 enum Interval {
@@ -74,24 +74,24 @@ impl Interval {
 	}
 }
 
-enum Step<R, O> {
-	Configure(Configure<R, O>),
+enum Step<R, O, Sn> {
+	Configure(Configure<R, O, Sn>),
 	Interval(Interval, Duration),
-	Plugin { name: &'static str, build: Build<R, O> },
+	Plugin { name: &'static str, build: Build<R, O, Sn> },
 }
 
 /// An ordered plan. Registration does not start listeners or poll plugins.
-pub struct App<R, O> {
+pub struct App<R, O, Sn = NoopSniffer> {
 	handle: AppHandle,
 	_cancel: tokio_util::sync::DropGuard,
-	steps: Vec<Step<R, O>>,
+	steps: Vec<Step<R, O, Sn>>,
 	startup_timeout: Duration,
 	tcp_admission: TcpAdmission,
 }
 
 /// Registration state borrowed by plugins while starting the application.
 /// The runtime retains the latest settings even if a plugin fails.
-pub struct Startup<R, O> {
+pub struct Startup<R, O, Sn = NoopSniffer> {
 	ctx: Arc<AppContext>,
 	tcp_admission: TcpAdmission,
 	router: Option<Arc<R>>,
@@ -105,19 +105,13 @@ pub struct Startup<R, O> {
 	sample_interval: Duration,
 	shutdown_timeout: Duration,
 	outbounds: Arc<OutboundRegistry<O>>,
-	sniffer: Option<Arc<dyn crate::sniff::TcpSniffer>>,
-	factories: Vec<PendingInbound<Dispatcher<R, O>>>,
+	sniffer: Option<Arc<Sn>>,
+	factories: Vec<PendingInbound<Dispatcher<R, O, Sn>>>,
 	early: mpsc::UnboundedSender<RunningInbound>,
 }
 
-impl<R: Router, O: Outbound> Default for App<R, O> {
+impl<R: Router, O: Outbound, Sn: TcpSniffer> Default for App<R, O, Sn> {
 	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl<R: Router, O: Outbound> App<R, O> {
-	pub fn new() -> Self {
 		let handle = AppHandle::new();
 		Self {
 			_cancel: handle.cancel_on_drop(),
@@ -127,7 +121,21 @@ impl<R: Router, O: Outbound> App<R, O> {
 			tcp_admission: TcpAdmission::default(),
 		}
 	}
+}
 
+impl<R: Router, O: Outbound> App<R, O, NoopSniffer> {
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Start an [`App`] configured with a concrete statically dispatched
+	/// [`TcpSniffer`].
+	pub fn with_sniffer<Sn: TcpSniffer>(sniffer: Option<Arc<Sn>>) -> App<R, O, Sn> {
+		App::<R, O, Sn>::default().set_sniffer(sniffer)
+	}
+}
+
+impl<R: Router, O: Outbound, Sn: TcpSniffer> App<R, O, Sn> {
 	/// Hold the host control handle before moving this plan into [`Self::run`].
 	pub fn handle(&self) -> AppHandle {
 		self.handle.clone()
@@ -135,7 +143,7 @@ impl<R: Router, O: Outbound> App<R, O> {
 
 	/// Register an asynchronous startup step. Its errors surface from
 	/// [`Self::run`].
-	pub fn add_plugin<P: Plugin<R, O>>(mut self, plugin: P) -> Self {
+	pub fn add_plugin<P: Plugin<R, O, Sn>>(mut self, plugin: P) -> Self {
 		self.steps.push(Step::Plugin {
 			name: std::any::type_name::<P>(),
 			build: Box::new(move |startup| Box::pin(plugin.build(startup))),
@@ -143,14 +151,14 @@ impl<R: Router, O: Outbound> App<R, O> {
 		self
 	}
 
-	fn configure(self, configure: impl FnOnce(&mut Startup<R, O>) + Send + 'static) -> Self {
+	fn configure(self, configure: impl FnOnce(&mut Startup<R, O, Sn>) + Send + 'static) -> Self {
 		self.try_configure(move |startup| {
 			configure(startup);
 			Ok(())
 		})
 	}
 
-	fn try_configure(mut self, configure: impl FnOnce(&mut Startup<R, O>) -> eyre::Result<()> + Send + 'static) -> Self {
+	fn try_configure(mut self, configure: impl FnOnce(&mut Startup<R, O, Sn>) -> eyre::Result<()> + Send + 'static) -> Self {
 		self.steps.push(Step::Configure(Box::new(configure)));
 		self
 	}
@@ -164,7 +172,7 @@ impl<R: Router, O: Outbound> App<R, O> {
 	}
 
 	/// Register [`Startup::set_sniffer`] in declaration order.
-	pub fn set_sniffer(self, sniffer: Option<Arc<dyn crate::sniff::TcpSniffer>>) -> Self {
+	pub fn set_sniffer(self, sniffer: Option<Arc<Sn>>) -> Self {
 		self.configure(move |startup| startup.set_sniffer(sniffer))
 	}
 
@@ -353,7 +361,7 @@ impl<R: Router, O: Outbound> App<R, O> {
 	}
 }
 
-impl<R: Router, O: Outbound> Startup<R, O> {
+impl<R: Router, O: Outbound, Sn: TcpSniffer> Startup<R, O, Sn> {
 	fn new(ctx: Arc<AppContext>, early: mpsc::UnboundedSender<RunningInbound>, tcp_admission: TcpAdmission) -> Self {
 		Self {
 			ctx,
@@ -389,7 +397,7 @@ impl<R: Router, O: Outbound> Startup<R, O> {
 		self.outbounds.get(name)
 	}
 
-	pub fn set_sniffer(&mut self, sniffer: Option<Arc<dyn crate::sniff::TcpSniffer>>) {
+	pub fn set_sniffer(&mut self, sniffer: Option<Arc<Sn>>) {
 		self.sniffer = sniffer;
 	}
 

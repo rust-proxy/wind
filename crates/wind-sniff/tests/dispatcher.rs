@@ -4,7 +4,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use wind_acl::AclEngine;
 use wind_core::{
-	Dispatcher, FlowContext, Outbound, Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, SessionDispatch, TcpSniffer,
+	Dispatcher, FlowContext, Outbound, Protocol, RouteDecision, RouteRequest, RoutedFlow, Router, SessionDispatch,
 	rule::NetworkType,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
@@ -85,8 +85,8 @@ async fn domain_rule_selects_outbound_and_only_explicit_override_changes_target(
 			.build()
 			.unwrap();
 		let p: TlsSnifferConfig = serde_json::from_value(json!({"enabled":true,"override_destination":override_dest})).unwrap();
-		let sniffer = p.build().unwrap().map(|s| s as Arc<dyn TcpSniffer>);
-		let mut dispatcher = Dispatcher::new(LoggingRouter(acl), wind_core::AppHandle::new().context()).with_sniffer(sniffer);
+		let mut dispatcher =
+			Dispatcher::new(LoggingRouter(acl), wind_core::AppHandle::new().context()).with_sniffer(p.build().unwrap());
 		let wire = client_hello("sni.example");
 		let target = if override_dest {
 			TargetAddr::Domain("sni.example".into(), 443)

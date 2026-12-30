@@ -2,9 +2,9 @@
 //!
 //! Concrete sniffers (such as `wind-sniff`'s TLS ClientHello inspector) live in
 //! separate crates that depend on `wind-core` and implement [`TcpSniffer`].
-//! Application crates inject an `Arc<dyn TcpSniffer>` into [`crate::App`] or
-//! [`crate::Dispatcher`], keeping `wind-core` free of policy and geodata
-//! dependencies.
+//! Application crates pass a concrete `Arc<Sn>` into [`crate::App`] or
+//! [`crate::Dispatcher`], keeping both the sniffer and the replayed outbound
+//! stream statically dispatched with zero dynamic dispatch or future boxing.
 
 use std::{
 	future::Future,
@@ -43,12 +43,12 @@ impl SniffResult {
 	}
 }
 
-/// Object-safe TCP stream sniffer plugged into [`crate::Dispatcher`].
+/// Statically dispatched TCP stream sniffer plugged into [`crate::Dispatcher`].
 ///
 /// Implementations borrow the reader while probing the initial bytes and return
 /// every consumed byte (plus any read error) in [`SniffResult`], allowing the
-/// dispatcher to wrap the concrete stream in [`Replay`] without erasing the
-/// outbound stream type.
+/// dispatcher to wrap the concrete stream in [`Replay`] with full
+/// monomorphization on both inspection and outbound forwarding.
 pub trait TcpSniffer: Send + Sync + 'static {
 	/// Whether a positive inspection overrides the routed destination address.
 	fn overrides_destination(&self) -> bool;
@@ -58,10 +58,28 @@ pub trait TcpSniffer: Send + Sync + 'static {
 
 	/// Inspect the initial bytes of `reader` and return the verdict along with
 	/// all consumed bytes for verbatim replay.
-	fn inspect<'a>(
-		&'a self,
-		reader: &'a mut (dyn AsyncRead + Unpin + Send),
-	) -> Pin<Box<dyn Future<Output = SniffResult> + Send + 'a>>;
+	fn inspect<R: AsyncRead + Unpin + Send + ?Sized>(&self, reader: &mut R) -> impl Future<Output = SniffResult> + Send;
+}
+
+/// Zero-sized default sniffer that passes every TCP stream through untouched.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopSniffer;
+
+impl TcpSniffer for NoopSniffer {
+	#[inline]
+	fn overrides_destination(&self) -> bool {
+		false
+	}
+
+	#[inline]
+	fn should_inspect(&self, _ctx: &FlowContext) -> bool {
+		false
+	}
+
+	#[inline]
+	async fn inspect<R: AsyncRead + Unpin + Send + ?Sized>(&self, _reader: &mut R) -> SniffResult {
+		SniffResult::pass_through(Bytes::new(), None)
+	}
 }
 
 /// Replays bytes and errors consumed during inspection, forwarding writes and

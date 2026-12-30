@@ -34,7 +34,7 @@ pub use interface::*;
 pub use outbound::*;
 pub use resolve::{Resolver, SystemResolver};
 pub use signal::shutdown_signal;
-pub use sniff::{Replay, SniffOutcome, SniffResult, TcpSniffer};
+pub use sniff::{NoopSniffer, Replay, SniffOutcome, SniffResult, TcpSniffer};
 pub mod tcp;
 pub mod udp;
 pub mod utils;

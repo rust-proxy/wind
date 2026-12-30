@@ -31,7 +31,7 @@ use crate::{
 	AppContext, SendFuture,
 	flow::{FlowContext, InspectedFlow, RoutedFlow},
 	outbound::Outbound,
-	sniff::{Replay, TcpSniffer},
+	sniff::{NoopSniffer, Replay, TcpSniffer},
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{self, UdpChannels, UdpPacket, UdpStream},
@@ -197,25 +197,27 @@ impl<O> OutboundRegistry<O> {
 /// inbound.listen(start).await
 /// # }
 /// ```
-pub struct Dispatcher<R, O> {
+pub struct Dispatcher<R, O, Sn = NoopSniffer> {
 	router: Arc<R>,
 	handlers: Arc<OutboundRegistry<O>>,
 	fixed_outbound: Option<Arc<str>>,
-	sniffer: Option<Arc<dyn TcpSniffer>>,
+	sniffer: Option<Arc<Sn>>,
 	context: Arc<AppContext>,
 }
 
-impl<R: Router, O: Outbound> Dispatcher<R, O> {
+impl<R: Router, O: Outbound> Dispatcher<R, O, NoopSniffer> {
 	/// Use the listener's task tracker and cancellation token for all flows.
 	/// An independent host supplies [`crate::AppHandle::context`].
 	pub fn new(router: R, context: Arc<AppContext>) -> Self {
 		Self::from_registry(Arc::new(router), Arc::default(), None, context)
 	}
+}
 
+impl<R: Router, O: Outbound, Sn: TcpSniffer> Dispatcher<R, O, Sn> {
 	pub(crate) fn from_registry(
 		router: Arc<R>,
 		handlers: Arc<OutboundRegistry<O>>,
-		sniffer: Option<Arc<dyn TcpSniffer>>,
+		sniffer: Option<Arc<Sn>>,
 		context: Arc<AppContext>,
 	) -> Self {
 		Self {
@@ -227,9 +229,14 @@ impl<R: Router, O: Outbound> Dispatcher<R, O> {
 		}
 	}
 
-	pub fn with_sniffer(mut self, sniffer: Option<Arc<dyn TcpSniffer>>) -> Self {
-		self.sniffer = sniffer;
-		self
+	pub fn with_sniffer<S2: TcpSniffer>(self, sniffer: Option<Arc<S2>>) -> Dispatcher<R, O, S2> {
+		Dispatcher {
+			router: self.router,
+			handlers: self.handlers,
+			fixed_outbound: self.fixed_outbound,
+			sniffer,
+			context: self.context,
+		}
 	}
 
 	/// Register an outbound before starting a listener. The first handler
@@ -285,7 +292,7 @@ impl<R: Router, O: Outbound> Dispatcher<R, O> {
 	}
 }
 
-impl<R: Router, O: Outbound> Clone for Dispatcher<R, O> {
+impl<R: Router, O: Outbound, Sn: TcpSniffer> Clone for Dispatcher<R, O, Sn> {
 	fn clone(&self) -> Self {
 		Self {
 			router: self.router.clone(),
@@ -313,7 +320,7 @@ pub trait SessionDispatch: Clone + Send + Sync + 'static {
 	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl SendFuture<eyre::Result<()>>;
 }
 
-impl<R: Router, O: Outbound> SessionDispatch for Dispatcher<R, O> {
+impl<R: Router, O: Outbound, Sn: TcpSniffer> SessionDispatch for Dispatcher<R, O, Sn> {
 	fn handle_tcpstream<S: AbstractTcpStream + 'static>(
 		&self,
 		ctx: FlowContext,
@@ -329,7 +336,7 @@ impl<R: Router, O: Outbound> SessionDispatch for Dispatcher<R, O> {
 	}
 }
 
-impl<R: Router, O: Outbound> Dispatcher<R, O> {
+impl<R: Router, O: Outbound, Sn: TcpSniffer> Dispatcher<R, O, Sn> {
 	async fn dispatch_tcp(&self, ctx: FlowContext, mut stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
 		let port = match &ctx.target {
 			TargetAddr::IPv4(_, port) | TargetAddr::IPv6(_, port) | TargetAddr::Domain(_, port) => *port,

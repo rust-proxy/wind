@@ -15,12 +15,13 @@ use wind_base::{
 };
 use wind_core::{
 	AbstractInbound, AppContext, ConnectRequest, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest,
-	RoutedFlow, Router, SessionDispatch, Startup, TcpSniffer,
+	RoutedFlow, Router, SessionDispatch, Startup,
 	tcp::AbstractTcpStream,
 	udp::{DatagramReceiver, UdpStream},
 };
 use wind_hysteria2::Hysteria2Outbound;
 use wind_naive::NaiveOutbound;
+use wind_sniff::TlsSniffer;
 use wind_socks::{action::SocksOutbound, inbound::SocksInbound};
 use wind_tuic::quinn::outbound::TuicOutbound;
 
@@ -101,10 +102,10 @@ impl WindPlugin {
 	}
 }
 
-impl Plugin<DefaultRouter, Node<WindOutbound>> for WindPlugin {
-	async fn build(self, app: &mut Startup<DefaultRouter, Node<WindOutbound>>) -> eyre::Result<()> {
+impl Plugin<DefaultRouter, Node<WindOutbound>, TlsSniffer> for WindPlugin {
+	async fn build(self, app: &mut Startup<DefaultRouter, Node<WindOutbound>, TlsSniffer>) -> eyre::Result<()> {
 		let ctx = app.context();
-		app.set_sniffer(self.cfg.sniffer.clone().map(|s| s as Arc<dyn TcpSniffer>));
+		app.set_sniffer(self.cfg.sniffer.clone());
 		app.set_router(DefaultRouter {
 			default: self.cfg.default_tag,
 		});
@@ -364,7 +365,7 @@ mod tests {
 			listeners.push((rx, custom));
 		}
 		let events = Arc::new(Disconnects::default());
-		let app = App::new()
+		let app = App::default()
 			.add_connection_hooks(events.clone())
 			.add_plugin(WindPlugin::new(cfg));
 		let ctx = app.handle();
@@ -419,7 +420,7 @@ mod tests {
     listen_addr: {addr}
     outbound: upstream"#
 		))?;
-		let app = App::new().add_plugin(WindPlugin::new(cfg));
+		let app = App::default().add_plugin(WindPlugin::new(cfg));
 		let ctx = app.handle();
 		let run = app.run_with_ready(|| panic!("partially started app reported readiness"));
 		let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
@@ -450,7 +451,7 @@ mod tests {
     {extra}"#,
 				occupied.local_addr()?
 			))?;
-			let app = App::new();
+			let app = App::default();
 			let ctx = app.handle();
 			let run = app.add_plugin(WindPlugin::new(cfg)).run();
 			let error = tokio::time::timeout(std::time::Duration::from_secs(2), run)
@@ -489,7 +490,7 @@ mod tests {
 			};
 			let (tx, rx) = watch::channel(None);
 			opts.bound_addr = Some(tx);
-			let app = App::new()
+			let app = App::default()
 				.add_plugin(WindPlugin::new(cfg))
 				.set_tcp_admission(wind_core::TcpAdmission::new(1, 1));
 			Ok((app, rx))
@@ -550,7 +551,7 @@ mod tests {
     outbound: upstream"#
 		))?;
 		drop(first);
-		let app = App::new().add_plugin(WindPlugin::new(cfg));
+		let app = App::default().add_plugin(WindPlugin::new(cfg));
 		let ctx = app.handle();
 		let run = app.run_with_ready(|| {
 			assert!(std::net::TcpListener::bind(socks).is_err());
@@ -602,7 +603,7 @@ outbounds:
 			socks.local_addr()?
 		);
 		let config = ResolvedConfig::try_from(serde_yaml::from_str::<crate::conf::persistent::PersistentConfig>(&config)?)?;
-		let app = App::new();
+		let app = App::default();
 		let ctx = app.handle();
 		drop(reservation);
 		{
@@ -693,7 +694,7 @@ outbounds:
 			second.local_addr()?,
 		);
 		let cfg = ResolvedConfig::try_from(serde_yaml::from_str::<crate::conf::persistent::PersistentConfig>(&yaml)?)?;
-		let app = App::new().add_plugin(WindPlugin::new(cfg));
+		let app = App::default().add_plugin(WindPlugin::new(cfg));
 		let handle = app.handle();
 		let (ready, started) = oneshot::channel();
 		let observe = async {
