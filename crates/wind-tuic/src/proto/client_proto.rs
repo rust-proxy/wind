@@ -4,7 +4,7 @@ use bytes::Bytes;
 use eyre::{Result, eyre};
 use tokio::io::AsyncWriteExt as _;
 use wind_core::{SendFuture, types::TargetAddr};
-use wind_quic::{QuicConnection, QuicSendStream as _};
+use wind_quic::{QuicConnection, QuicError, QuicSendStream as _};
 
 use crate::wire::{self, Address, AddressBody, AddressTag, FrameBody, Packet, PacketPrefix};
 
@@ -81,9 +81,20 @@ pub(crate) fn packet_datagram(packet: Packet, target: Option<&TargetAddr>, paylo
 async fn send_uni<C: QuicConnection>(conn: &C, prefix: &[u8], payload: &[u8]) -> Result<()> {
 	let mut send = conn.open_uni().await?;
 	send.write_all(prefix).await?;
-	send.write_all(payload).await?;
-	send.finish()?;
-	Ok(())
+	if !payload.is_empty() {
+		send.write_all(payload).await?;
+	}
+	match send.finish() {
+		Ok(()) => Ok(()),
+		// TUIC unidirectional commands are self-delimiting (`Auth`, `Packet`,
+		// `Dissociate`, `Heartbeat`). A fast peer can read the complete frame
+		// and drop its receive half before our `FIN` is submitted, causing the
+		// transport to emit `STOP_SENDING(0)` (`QuicError::Reset(0)`). Once
+		// every frame byte has been written, treat that benign race as success
+		// while still surfacing non-zero resets and connection errors.
+		Err(QuicError::Reset(0)) => Ok(()),
+		Err(err) => Err(err.into()),
+	}
 }
 
 pub(crate) fn encode_connect<'a>(addr: &TargetAddr, out: &'a mut [u8]) -> Result<&'a [u8]> {
@@ -414,5 +425,180 @@ mod tests {
 			"`size` must name the payload"
 		);
 		assert_eq!(&frame[17..], &payload[..]);
+	}
+
+	/// A unidirectional send stream whose `finish` outcome (and optional error
+	/// after the first write) is programmable, so tests can deterministically
+	/// exercise the `STOP_SENDING` race without timing luck.
+	struct ScriptedSend {
+		sink: Arc<Mutex<Vec<Vec<u8>>>>,
+		buf: Vec<u8>,
+		writes: usize,
+		second_write_err: Option<QuicError>,
+		finish_result: Option<Result<(), QuicError>>,
+	}
+
+	impl AsyncWrite for ScriptedSend {
+		fn poll_write(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+			self.writes += 1;
+			if self.writes >= 2
+				&& let Some(err) = self.second_write_err.take()
+			{
+				return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, err)));
+			}
+			self.buf.extend_from_slice(data);
+			Poll::Ready(Ok(data.len()))
+		}
+
+		fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+	}
+
+	impl QuicSendStream for ScriptedSend {
+		fn finish(&mut self) -> Result<(), QuicError> {
+			self.sink.lock().unwrap().push(std::mem::take(&mut self.buf));
+			self.finish_result.take().unwrap_or(Ok(()))
+		}
+
+		fn reset(&mut self, _code: u64) {}
+
+		fn id(&self) -> u64 {
+			0
+		}
+	}
+
+	#[derive(Clone)]
+	struct ScriptedUniConn {
+		uni_streams: Arc<Mutex<Vec<Vec<u8>>>>,
+		second_write_err: Option<QuicError>,
+		finish_result: Result<(), QuicError>,
+	}
+
+	impl QuicConnection for ScriptedUniConn {
+		type RecvStream = StubRecv;
+		type SendStream = ScriptedSend;
+
+		async fn open_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), QuicError> {
+			Err(QuicError::Other("unused".into()))
+		}
+
+		async fn accept_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), QuicError> {
+			Err(QuicError::Other("unused".into()))
+		}
+
+		async fn open_uni(&self) -> Result<Self::SendStream, QuicError> {
+			Ok(ScriptedSend {
+				sink: self.uni_streams.clone(),
+				buf: Vec::new(),
+				writes: 0,
+				second_write_err: self.second_write_err.clone(),
+				finish_result: Some(self.finish_result.clone()),
+			})
+		}
+
+		async fn accept_uni(&self) -> Result<Self::RecvStream, QuicError> {
+			Err(QuicError::Other("unused".into()))
+		}
+
+		fn send_datagram(&self, _data: Bytes) -> Result<(), QuicError> {
+			Err(QuicError::Other("unused".into()))
+		}
+
+		async fn read_datagram(&self) -> Result<Bytes, QuicError> {
+			Err(QuicError::Other("unused".into()))
+		}
+
+		fn max_datagram_size(&self) -> Option<usize> {
+			None
+		}
+
+		async fn export_keying_material(&self, out: &mut [u8], _label: &[u8], _context: &[u8]) -> Result<(), QuicError> {
+			out.fill(0x55);
+			Ok(())
+		}
+
+		fn close(&self, _code: u32, _reason: &[u8]) {}
+
+		async fn closed(&self) {
+			std::future::pending::<()>().await;
+		}
+	}
+
+	#[tokio::test]
+	async fn send_uni_ignores_zero_stop_sending_on_finish_after_complete_write() {
+		let conn = ScriptedUniConn {
+			uni_streams: Arc::new(Mutex::new(Vec::new())),
+			second_write_err: None,
+			finish_result: Err(QuicError::Reset(0)),
+		};
+		conn.send_auth(&uuid::Uuid::nil(), b"secret").await.unwrap();
+		conn.send_udp(
+			1,
+			2,
+			&TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 53),
+			Bytes::from_static(b"dns"),
+			false,
+		)
+		.await
+		.unwrap();
+		conn.drop_udp(1).await.unwrap();
+		conn.send_heartbeat().await.unwrap();
+
+		let frames = conn.uni_streams.lock().unwrap();
+		assert_eq!(frames.len(), 4);
+		assert_eq!(frames[0].len(), 50);
+		assert!(frames[1].ends_with(b"dns"));
+		assert_eq!(frames[2].len(), 4);
+		assert_eq!(frames[3], vec![5, 4]);
+	}
+
+	#[tokio::test]
+	async fn send_uni_propagates_nonzero_reset_connection_loss_and_mid_frame_reset() {
+		let nonzero = ScriptedUniConn {
+			uni_streams: Arc::new(Mutex::new(Vec::new())),
+			second_write_err: None,
+			finish_result: Err(QuicError::Reset(7)),
+		};
+		let got = nonzero
+			.send_auth(&uuid::Uuid::nil(), b"secret")
+			.await
+			.expect_err("non-zero reset on finish must fail");
+		assert!(matches!(got.downcast_ref::<QuicError>(), Some(QuicError::Reset(7))));
+
+		let lost = ScriptedUniConn {
+			uni_streams: Arc::new(Mutex::new(Vec::new())),
+			second_write_err: None,
+			finish_result: Err(QuicError::ConnectionLost("gone".into())),
+		};
+		let got = lost
+			.send_auth(&uuid::Uuid::nil(), b"secret")
+			.await
+			.expect_err("connection loss on finish must fail");
+		assert!(matches!(got.downcast_ref::<QuicError>(), Some(QuicError::ConnectionLost(_))));
+
+		// If STOP_SENDING(0) arrives before a non-empty payload is written,
+		// write_all must still fail instead of silently reporting success.
+		let mid_frame = ScriptedUniConn {
+			uni_streams: Arc::new(Mutex::new(Vec::new())),
+			second_write_err: Some(QuicError::Reset(0)),
+			finish_result: Ok(()),
+		};
+		assert!(
+			mid_frame
+				.send_udp(
+					1,
+					2,
+					&TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 53),
+					Bytes::from_static(b"dns"),
+					false,
+				)
+				.await
+				.is_err()
+		);
 	}
 }
