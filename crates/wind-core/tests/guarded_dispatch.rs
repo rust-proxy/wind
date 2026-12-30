@@ -10,17 +10,16 @@ use std::{
 use bytes::Bytes;
 use support::LoggingRouter;
 use tokio::{
-	io::AsyncWriteExt,
+	io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
 	sync::{Notify, mpsc},
 };
 use wind_acl::{AclEngine, GuardConfig};
 use wind_core::{
 	AppHandle, ConnectRequest, ConnectTarget, Dispatcher, FlowContext, Outbound, RouteAction, RouteDecision, RouteRequest,
-	RoutedFlow, Router, SessionDispatch,
+	RoutedFlow, Router, SessionDispatch, SniffOutcome, SniffResult, TcpSniffer,
 	hooks::{Protocol, UserId},
 	resolve::{Resolver, resolve_target_with_preference},
 	rule::{InboundType, NetworkType},
-	sniff::TlsSnifferConfig,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{DatagramReceiver, UdpChannels, UdpPacket, UdpStream},
@@ -217,26 +216,61 @@ async fn guarded_tcp_pins_checked_ip_and_matches_original_domain() {
 	}
 }
 
+struct MockSniffer {
+	domain: &'static str,
+	override_destination: bool,
+}
+
+impl TcpSniffer for MockSniffer {
+	fn overrides_destination(&self) -> bool {
+		self.override_destination
+	}
+
+	fn should_inspect(&self, _ctx: &FlowContext) -> bool {
+		true
+	}
+
+	fn inspect<'a>(
+		&'a self,
+		reader: &'a mut (dyn AsyncRead + Unpin + Send),
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = SniffResult> + Send + 'a>> {
+		let domain = self.domain;
+		let override_destination = self.override_destination;
+		Box::pin(async move {
+			let mut prefix = Vec::new();
+			let read_error = reader.read_to_end(&mut prefix).await.err();
+			let outcome = if override_destination {
+				SniffOutcome::OverrideDestination(domain.into())
+			} else {
+				SniffOutcome::RouteByDomain(domain.into())
+			};
+			SniffResult {
+				outcome,
+				prefix: prefix.into(),
+				read_error,
+			}
+		})
+	}
+}
+
 #[tokio::test]
 async fn sniffed_tcp_preserves_request_and_pins_only_the_routed_destination() -> eyre::Result<()> {
 	for override_destination in [false, true] {
 		let resolver = Arc::new(ChangingResolver::new("203.0.113.1"));
 		let handler = Arc::new(ResolvingOutbound::new(resolver.clone()));
-		let sniffer = TlsSnifferConfig {
-			enabled: true,
-			rewrite_domain: true,
+		let sni = "rebind.example";
+		let sniffer: Arc<dyn TcpSniffer> = Arc::new(MockSniffer {
+			domain: sni,
 			override_destination,
-			..Default::default()
-		};
+		});
 		let mut dispatcher = Dispatcher::new(
 			LoggingRouter(engine(resolver.clone(), true)),
 			wind_core::AppHandle::new().context(),
 		)
-		.with_tls_sniffer(sniffer.build()?);
+		.with_sniffer(Some(sniffer));
 		dispatcher.add_handler("guarded", handler.clone())?;
 
 		let original = TargetAddr::Domain("other.example".into(), 443);
-		let sni = "rebind.example";
 		let wire = support::client_hello(sni);
 		let (mut peer, stream) = tokio::io::duplex(wire.len());
 		peer.write_all(&wire).await?;

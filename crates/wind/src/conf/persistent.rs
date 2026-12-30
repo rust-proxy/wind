@@ -40,7 +40,7 @@ use wind_tuic::quinn::CongestionControl;
 #[serde(deny_unknown_fields)]
 pub struct PersistentConfig {
 	#[serde(default)]
-	pub sniffer: wind_core::sniff::TlsSnifferConfig,
+	pub sniffer: wind_sniff::TlsSnifferConfig,
 	#[serde(default)]
 	pub inbounds: Vec<InboundConfig>,
 

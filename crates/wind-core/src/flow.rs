@@ -19,11 +19,10 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
-use wind_sniff::SniffOutcome;
-
 use crate::{
 	hooks::{Protocol, UserId},
 	rule::{InboundType, MatchContext, NetworkType},
+	sniff::SniffOutcome,
 	types::TargetAddr,
 };
 

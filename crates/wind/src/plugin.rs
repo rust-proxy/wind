@@ -15,7 +15,7 @@ use wind_base::{
 };
 use wind_core::{
 	AbstractInbound, AppContext, ConnectRequest, InboundHooks, InboundStart, Outbound, Plugin, RouteDecision, RouteRequest,
-	RoutedFlow, Router, SessionDispatch, Startup,
+	RoutedFlow, Router, SessionDispatch, Startup, TcpSniffer,
 	tcp::AbstractTcpStream,
 	udp::{DatagramReceiver, UdpStream},
 };
@@ -104,7 +104,7 @@ impl WindPlugin {
 impl Plugin<DefaultRouter, Node<WindOutbound>> for WindPlugin {
 	async fn build(self, app: &mut Startup<DefaultRouter, Node<WindOutbound>>) -> eyre::Result<()> {
 		let ctx = app.context();
-		app.set_tls_sniffer(self.cfg.sniffer.clone());
+		app.set_sniffer(self.cfg.sniffer.clone().map(|s| s as Arc<dyn TcpSniffer>));
 		app.set_router(DefaultRouter {
 			default: self.cfg.default_tag,
 		});

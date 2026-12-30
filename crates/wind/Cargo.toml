@@ -8,6 +8,7 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 wind-core.workspace = true
+wind-sniff.workspace = true
 wind-quic.workspace = true
 wind-base.workspace = true
 wind-socks.workspace = true

@@ -3,34 +3,56 @@
 mod config;
 #[cfg(test)]
 mod tests;
-use std::{
-	io,
-	pin::Pin,
-	task::{Context, Poll},
-	time::Duration,
-};
+use std::{future::Future, io, pin::Pin, time::Duration};
 
 use bytes::{Buf, Bytes};
 pub use config::{Destination, PortSpec, Ports, TlsSniffer, TlsSnifferConfig};
 use rustls_pki_types::DnsName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-
-/// How the dispatcher should use the observed ClientHello.
-pub enum SniffOutcome {
-	PassThrough,
-	RouteByDomain(String),
-	OverrideDestination(String),
-}
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+pub use wind_core::sniff::{Replay, SniffOutcome, SniffResult, TcpSniffer};
+use wind_core::{FlowContext, types::TargetAddr};
 
 impl TlsSniffer {
-	pub async fn inspect<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S) -> (SniffOutcome, Replay<S>) {
-		let (hello, stream) = sniff(stream, self.timeout()).await;
-		let outcome = match hello.filter(|h| self.accepts(h)) {
+	fn outcome(&self, hello: Option<ClientHello>) -> SniffOutcome {
+		match hello.filter(|h| self.accepts(h)) {
 			None => SniffOutcome::PassThrough,
 			Some(h) if self.overrides_destination() => SniffOutcome::OverrideDestination(h.domain),
 			Some(h) => SniffOutcome::RouteByDomain(h.domain),
+		}
+	}
+
+	pub async fn inspect<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S) -> (SniffOutcome, Replay<S>) {
+		let (hello, prefix, read_error) = sniff_reader(&mut stream, self.timeout()).await;
+		(self.outcome(hello), Replay::from_parts(stream, prefix, read_error))
+	}
+}
+
+impl TcpSniffer for TlsSniffer {
+	fn overrides_destination(&self) -> bool {
+		TlsSniffer::overrides_destination(self)
+	}
+
+	fn should_inspect(&self, ctx: &FlowContext) -> bool {
+		let (destination, port) = match &ctx.target {
+			TargetAddr::IPv4(ip, port) => (Destination::Ip((*ip).into()), *port),
+			TargetAddr::IPv6(ip, port) => (Destination::Ip((*ip).into()), *port),
+			TargetAddr::Domain(name, port) => (Destination::Domain(name), *port),
 		};
-		(outcome, stream)
+		TlsSniffer::should_inspect(self, &ctx.inbound_tag, ctx.source.map(|s| s.ip()), destination, port)
+	}
+
+	fn inspect<'a>(
+		&'a self,
+		reader: &'a mut (dyn AsyncRead + Unpin + Send),
+	) -> Pin<Box<dyn Future<Output = SniffResult> + Send + 'a>> {
+		Box::pin(async move {
+			let (hello, prefix, read_error) = sniff_reader(reader, self.timeout()).await;
+			SniffResult {
+				outcome: self.outcome(hello),
+				prefix,
+				read_error,
+			}
+		})
 	}
 }
 
@@ -159,24 +181,20 @@ fn parse_hello(mut body: &[u8]) -> Option<ClientHello> {
 	})
 }
 
-async fn sniff<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, timeout: Duration) -> (Option<ClientHello>, Replay<S>) {
+async fn sniff_reader<R: AsyncRead + Unpin + ?Sized>(
+	reader: &mut R,
+	timeout: Duration,
+) -> (Option<ClientHello>, Bytes, Option<io::Error>) {
 	let mut prefix = Vec::new();
-	let (hello, read_error) = match tokio::time::timeout(timeout, read_hello(&mut stream, &mut prefix)).await {
+	let (hello, read_error) = match tokio::time::timeout(timeout, read_hello(reader, &mut prefix)).await {
 		Ok(Ok(hello)) => (hello, None),
 		Ok(Err(error)) => (None, Some(error)),
 		Err(_) => (None, None),
 	};
-	(
-		hello,
-		Replay {
-			prefix: prefix.into(),
-			read_error,
-			stream,
-		},
-	)
+	(hello, prefix.into(), read_error)
 }
 
-async fn read_hello(stream: &mut (impl AsyncRead + Unpin), prefix: &mut Vec<u8>) -> io::Result<Option<ClientHello>> {
+async fn read_hello<R: AsyncRead + Unpin + ?Sized>(stream: &mut R, prefix: &mut Vec<u8>) -> io::Result<Option<ClientHello>> {
 	let mut reader = HelloReader::default();
 	let mut buffer = [0; 2048];
 	while prefix.len() < MAX_PREFIX {
@@ -193,70 +211,4 @@ async fn read_hello(stream: &mut (impl AsyncRead + Unpin), prefix: &mut Vec<u8>)
 		}
 	}
 	Ok(None)
-}
-
-/// Replays bytes and errors consumed during inspection, forwarding writes and
-/// half-closes directly.
-pub struct Replay<S> {
-	prefix: Bytes,
-	read_error: Option<io::Error>,
-	stream: S,
-}
-
-impl<S> Replay<S> {
-	/// Use the same stream type without inspecting or buffering any bytes.
-	pub fn passthrough(stream: S) -> Self {
-		Self {
-			prefix: Bytes::new(),
-			read_error: None,
-			stream,
-		}
-	}
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
-	fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-		if buf.remaining() == 0 {
-			return Poll::Ready(Ok(()));
-		}
-		if self.prefix.is_empty() {
-			if let Some(error) = self.read_error.take() {
-				return Poll::Ready(Err(error));
-			}
-			return Pin::new(&mut self.stream).poll_read(cx, buf);
-		}
-		let n = self.prefix.len().min(buf.remaining());
-		buf.put_slice(&self.prefix[..n]);
-		self.prefix.advance(n);
-		if self.prefix.is_empty() {
-			self.prefix = Bytes::new();
-		}
-		Poll::Ready(Ok(()))
-	}
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Replay<S> {
-	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		Pin::new(&mut self.stream).poll_write(cx, buf)
-	}
-
-	fn is_write_vectored(&self) -> bool {
-		self.stream.is_write_vectored()
-	}
-
-	fn poll_write_vectored(
-		mut self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		bufs: &[io::IoSlice<'_>],
-	) -> Poll<io::Result<usize>> {
-		Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
-	}
-
-	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Pin::new(&mut self.stream).poll_flush(cx)
-	}
-
-	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Pin::new(&mut self.stream).poll_shutdown(cx)
-	}
 }

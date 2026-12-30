@@ -37,7 +37,7 @@ use crate::conf::persistent::{AuthConfig, InboundConfig, OutboundConfig, Persist
 
 /// A fully-resolved configuration ready to be assembled by the plugin.
 pub struct ResolvedConfig {
-	pub sniffer: Option<Arc<wind_core::sniff::TlsSniffer>>,
+	pub sniffer: Option<Arc<wind_sniff::TlsSniffer>>,
 	pub inbounds: Vec<ResolvedInbound>,
 
 	/// Outbounds in dependency order: every load-balance child appears before

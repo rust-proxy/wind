@@ -5802,6 +5802,7 @@ dependencies = [
  "wind-hysteria2",
  "wind-naive",
  "wind-quic",
+ "wind-sniff",
  "wind-socks",
  "wind-tuic",
 ]
@@ -5892,7 +5893,6 @@ dependencies = [
  "wind-acl",
  "wind-rule",
  "wind-rustls",
- "wind-sniff",
 ]
 
 [[package]]
@@ -6166,8 +6166,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "wind-acl",
+ "wind-core",
  "wind-geodata",
  "wind-rule",
+ "wind-rustls",
 ]
 
 [[package]]

@@ -1,9 +1,18 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+	sync::Arc,
+	task::{Context, Poll},
+	time::Duration,
+};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
 
 use super::*;
+
+async fn sniff<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, timeout: Duration) -> (Option<ClientHello>, Replay<S>) {
+	let (hello, prefix, read_error) = sniff_reader(&mut stream, timeout).await;
+	(hello, Replay::from_parts(stream, prefix, read_error))
+}
 // A TLS 1.2 hello without signature_algorithms is legal in legacy clients.
 fn client_hello(host: &str, ech: bool) -> Vec<u8> {
 	fn vector(bytes: &[u8]) -> Vec<u8> {

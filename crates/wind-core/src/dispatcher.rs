@@ -26,12 +26,12 @@ use futures_util::{
 };
 use tokio::sync::mpsc;
 use tracing::Instrument;
-use wind_sniff::{Destination, Replay};
 
 use crate::{
 	AppContext, SendFuture,
 	flow::{FlowContext, InspectedFlow, RoutedFlow},
 	outbound::Outbound,
+	sniff::{Replay, TcpSniffer},
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{self, UdpChannels, UdpPacket, UdpStream},
@@ -201,7 +201,7 @@ pub struct Dispatcher<R, O> {
 	router: Arc<R>,
 	handlers: Arc<OutboundRegistry<O>>,
 	fixed_outbound: Option<Arc<str>>,
-	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
+	sniffer: Option<Arc<dyn TcpSniffer>>,
 	context: Arc<AppContext>,
 }
 
@@ -215,7 +215,7 @@ impl<R: Router, O: Outbound> Dispatcher<R, O> {
 	pub(crate) fn from_registry(
 		router: Arc<R>,
 		handlers: Arc<OutboundRegistry<O>>,
-		sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
+		sniffer: Option<Arc<dyn TcpSniffer>>,
 		context: Arc<AppContext>,
 	) -> Self {
 		Self {
@@ -227,7 +227,7 @@ impl<R: Router, O: Outbound> Dispatcher<R, O> {
 		}
 	}
 
-	pub fn with_tls_sniffer(mut self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) -> Self {
+	pub fn with_sniffer(mut self, sniffer: Option<Arc<dyn TcpSniffer>>) -> Self {
 		self.sniffer = sniffer;
 		self
 	}
@@ -330,22 +330,23 @@ impl<R: Router, O: Outbound> SessionDispatch for Dispatcher<R, O> {
 }
 
 impl<R: Router, O: Outbound> Dispatcher<R, O> {
-	async fn dispatch_tcp(&self, ctx: FlowContext, stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
-		let (destination, port) = match &ctx.target {
-			TargetAddr::IPv4(ip, port) => (Destination::Ip((*ip).into()), *port),
-			TargetAddr::IPv6(ip, port) => (Destination::Ip((*ip).into()), *port),
-			TargetAddr::Domain(name, port) => (Destination::Domain(name), *port),
+	async fn dispatch_tcp(&self, ctx: FlowContext, mut stream: impl AbstractTcpStream + 'static) -> eyre::Result<()> {
+		let port = match &ctx.target {
+			TargetAddr::IPv4(_, port) | TargetAddr::IPv6(_, port) | TargetAddr::Domain(_, port) => *port,
 		};
 		// Keep a single outbound instantiation per incoming stream type.
 		let (request, stream) = if let Some(sniffer) = &self.sniffer
 			&& (self.fixed_outbound.is_none() || sniffer.overrides_destination())
-			&& sniffer.should_inspect(&ctx.inbound_tag, ctx.source.map(|s| s.ip()), destination, port)
+			&& sniffer.should_inspect(&ctx)
 		{
-			let (outcome, stream) = tokio::select! {
+			let result = tokio::select! {
 				_ = self.context.cancelled() => return Ok(()),
-				result = sniffer.inspect(stream) => result,
+				result = sniffer.inspect(&mut stream) => result,
 			};
-			(InspectedFlow::inspected(ctx, outcome, port), stream)
+			(
+				InspectedFlow::inspected(ctx, result.outcome, port),
+				Replay::from_parts(stream, result.prefix, result.read_error),
+			)
 		} else {
 			(InspectedFlow::new(ctx), Replay::passthrough(stream))
 		};

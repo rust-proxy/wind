@@ -105,7 +105,7 @@ pub struct Startup<R, O> {
 	sample_interval: Duration,
 	shutdown_timeout: Duration,
 	outbounds: Arc<OutboundRegistry<O>>,
-	sniffer: Option<Arc<crate::sniff::TlsSniffer>>,
+	sniffer: Option<Arc<dyn crate::sniff::TcpSniffer>>,
 	factories: Vec<PendingInbound<Dispatcher<R, O>>>,
 	early: mpsc::UnboundedSender<RunningInbound>,
 }
@@ -163,9 +163,9 @@ impl<R: Router, O: Outbound> App<R, O> {
 		self.try_configure(move |startup| startup.add_outbound(name, handler))
 	}
 
-	/// Register [`Startup::set_tls_sniffer`] in declaration order.
-	pub fn set_tls_sniffer(self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) -> Self {
-		self.configure(move |startup| startup.set_tls_sniffer(sniffer))
+	/// Register [`Startup::set_sniffer`] in declaration order.
+	pub fn set_sniffer(self, sniffer: Option<Arc<dyn crate::sniff::TcpSniffer>>) -> Self {
+		self.configure(move |startup| startup.set_sniffer(sniffer))
 	}
 
 	/// Register [`Startup::set_router`] in declaration order.
@@ -389,7 +389,7 @@ impl<R: Router, O: Outbound> Startup<R, O> {
 		self.outbounds.get(name)
 	}
 
-	pub fn set_tls_sniffer(&mut self, sniffer: Option<Arc<crate::sniff::TlsSniffer>>) {
+	pub fn set_sniffer(&mut self, sniffer: Option<Arc<dyn crate::sniff::TcpSniffer>>) {
 		self.sniffer = sniffer;
 	}
 

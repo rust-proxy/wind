@@ -17,6 +17,7 @@ mod outbound;
 pub mod resolve;
 pub use wind_rule as rule;
 pub mod signal;
+pub mod sniff;
 pub mod types;
 
 pub use active::ActiveConnections;
@@ -33,7 +34,7 @@ pub use interface::*;
 pub use outbound::*;
 pub use resolve::{Resolver, SystemResolver};
 pub use signal::shutdown_signal;
-pub use wind_sniff as sniff;
+pub use sniff::{Replay, SniffOutcome, SniffResult, TcpSniffer};
 pub mod tcp;
 pub mod udp;
 pub mod utils;

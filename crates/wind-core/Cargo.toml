@@ -30,7 +30,6 @@ portable-atomic = "1"
 serde = { version = "1", features = ["derive"] }
 
 bytes = "1"
-wind-sniff.workspace = true
 eyre = "0.6"
 pin-project-lite = "0.2"
 
