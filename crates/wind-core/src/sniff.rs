@@ -49,6 +49,11 @@ impl SniffResult {
 /// every consumed byte (plus any read error) in [`SniffResult`], allowing the
 /// dispatcher to wrap the concrete stream in [`Replay`] with full
 /// monomorphization on both inspection and outbound forwarding.
+///
+/// Concrete sniffers (for example `wind_sniff::TlsSniffer`) may also provide an
+/// inherent `inspect` convenience method that takes a stream by value; callers
+/// holding a concrete type that want the trait method should call
+/// `<Sn as TcpSniffer>::inspect(&sniffer, &mut reader)`.
 pub trait TcpSniffer: Send + Sync + 'static {
 	/// Whether a positive inspection overrides the routed destination address.
 	fn overrides_destination(&self) -> bool;
@@ -58,6 +63,13 @@ pub trait TcpSniffer: Send + Sync + 'static {
 
 	/// Inspect the initial bytes of `reader` and return the verdict along with
 	/// all consumed bytes for verbatim replay.
+	///
+	/// # Cancellation
+	///
+	/// Dropping the returned future before completion may leave `reader`
+	/// partially consumed because bytes buffered inside the in-flight future
+	/// are discarded. Callers that cancel inspection must abandon the stream
+	/// rather than continuing to read from `reader`.
 	fn inspect<R: AsyncRead + Unpin + Send + ?Sized>(&self, reader: &mut R) -> impl Future<Output = SniffResult> + Send;
 }
 
@@ -160,6 +172,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Replay<S> {
 
 #[cfg(test)]
 mod tests {
+	use std::io::IoSlice;
+
 	use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 	use super::*;
@@ -168,21 +182,32 @@ mod tests {
 	async fn replay_drains_prefix_before_reading_stream_and_forwards_writes() {
 		let (mut peer, stream) = duplex(64);
 		peer.write_all(b"world").await.unwrap();
-		peer.shutdown().await.unwrap();
 
 		let mut replay = Replay::from_parts(stream, Bytes::from_static(b"hello "), None);
 		let mut head = [0u8; 4];
 		replay.read_exact(&mut head).await.unwrap();
 		assert_eq!(&head, b"hell");
 
+		replay.write_all(b"reply!").await.unwrap();
+		replay.flush().await.unwrap();
+		replay.shutdown().await.unwrap();
+
+		let mut peer_got = Vec::new();
+		peer.read_to_end(&mut peer_got).await.unwrap();
+		assert_eq!(peer_got, b"reply!");
+
+		peer.shutdown().await.unwrap();
 		let mut rest = Vec::new();
 		replay.read_to_end(&mut rest).await.unwrap();
 		assert_eq!(rest, b"o world");
 	}
 
 	#[tokio::test]
-	async fn replay_surfaces_deferred_read_error_after_prefix() {
-		let (_peer, stream) = duplex(16);
+	async fn replay_surfaces_deferred_read_error_once_after_prefix_then_resumes() {
+		let (mut peer, stream) = duplex(32);
+		peer.write_all(b"tail").await.unwrap();
+		peer.shutdown().await.unwrap();
+
 		let err = io::Error::new(io::ErrorKind::ConnectionReset, "boom");
 		let mut replay = Replay::from_parts(stream, Bytes::from_static(b"abc"), Some(err));
 
@@ -193,5 +218,132 @@ mod tests {
 		let mut next = [0u8; 1];
 		let got = replay.read(&mut next).await.unwrap_err();
 		assert_eq!(got.kind(), io::ErrorKind::ConnectionReset);
+
+		let mut tail = Vec::new();
+		replay.read_to_end(&mut tail).await.unwrap();
+		assert_eq!(tail, b"tail");
+	}
+
+	#[tokio::test]
+	async fn replay_empty_prefix_deferred_error_and_zero_len_read_preserves_state() {
+		let (mut peer, stream) = duplex(16);
+		peer.write_all(b"after").await.unwrap();
+		peer.shutdown().await.unwrap();
+
+		let err = io::Error::new(io::ErrorKind::TimedOut, "sniff timeout");
+		let mut replay = Replay::from_parts(stream, Bytes::new(), Some(err));
+
+		// A zero-capacity read must succeed without consuming the deferred
+		// error.
+		let mut empty = [];
+		assert_eq!(replay.read(&mut empty).await.unwrap(), 0);
+
+		let mut one = [0u8; 1];
+		let got = replay.read(&mut one).await.unwrap_err();
+		assert_eq!(got.kind(), io::ErrorKind::TimedOut);
+
+		let mut rest = Vec::new();
+		replay.read_to_end(&mut rest).await.unwrap();
+		assert_eq!(rest, b"after");
+	}
+
+	struct RecordingWriter {
+		written: Vec<u8>,
+		vectored_calls: usize,
+		flushed: usize,
+		shutdowns: usize,
+		write_err: Option<io::ErrorKind>,
+		flush_err: Option<io::ErrorKind>,
+		shutdown_err: Option<io::ErrorKind>,
+	}
+
+	impl RecordingWriter {
+		fn ok() -> Self {
+			Self {
+				written: Vec::new(),
+				vectored_calls: 0,
+				flushed: 0,
+				shutdowns: 0,
+				write_err: None,
+				flush_err: None,
+				shutdown_err: None,
+			}
+		}
+	}
+
+	impl AsyncWrite for RecordingWriter {
+		fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+			if let Some(kind) = self.write_err {
+				return Poll::Ready(Err(io::Error::new(kind, "write failed")));
+			}
+			self.written.extend_from_slice(buf);
+			Poll::Ready(Ok(buf.len()))
+		}
+
+		fn is_write_vectored(&self) -> bool {
+			true
+		}
+
+		fn poll_write_vectored(
+			mut self: Pin<&mut Self>,
+			_cx: &mut Context<'_>,
+			bufs: &[IoSlice<'_>],
+		) -> Poll<io::Result<usize>> {
+			self.vectored_calls += 1;
+			if let Some(kind) = self.write_err {
+				return Poll::Ready(Err(io::Error::new(kind, "vectored write failed")));
+			}
+			let mut total = 0;
+			for slice in bufs {
+				self.written.extend_from_slice(slice);
+				total += slice.len();
+			}
+			Poll::Ready(Ok(total))
+		}
+
+		fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			self.flushed += 1;
+			if let Some(kind) = self.flush_err {
+				return Poll::Ready(Err(io::Error::new(kind, "flush failed")));
+			}
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			self.shutdowns += 1;
+			if let Some(kind) = self.shutdown_err {
+				return Poll::Ready(Err(io::Error::new(kind, "shutdown failed")));
+			}
+			Poll::Ready(Ok(()))
+		}
+	}
+
+	#[tokio::test]
+	async fn replay_forwards_vectored_writes_flush_shutdown_and_propagates_errors() {
+		let mut replay = Replay::passthrough(RecordingWriter::ok());
+		assert!(replay.is_write_vectored());
+		assert_eq!(replay.write(b"ab").await.unwrap(), 2);
+		let slices = [IoSlice::new(b"cd"), IoSlice::new(b"ef")];
+		assert_eq!(replay.write_vectored(&slices).await.unwrap(), 4);
+		replay.flush().await.unwrap();
+		replay.shutdown().await.unwrap();
+		assert_eq!(replay.stream.written, b"abcdef");
+		assert_eq!(replay.stream.vectored_calls, 1);
+		assert_eq!(replay.stream.flushed, 1);
+		assert_eq!(replay.stream.shutdowns, 1);
+
+		let mut failing = Replay::passthrough(RecordingWriter {
+			write_err: Some(io::ErrorKind::BrokenPipe),
+			flush_err: Some(io::ErrorKind::WriteZero),
+			shutdown_err: Some(io::ErrorKind::NotConnected),
+			..RecordingWriter::ok()
+		});
+		assert_eq!(failing.write(b"x").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+		assert_eq!(
+			failing.write_vectored(&slices).await.unwrap_err().kind(),
+			io::ErrorKind::BrokenPipe
+		);
+		assert_eq!(failing.flush().await.unwrap_err().kind(), io::ErrorKind::WriteZero);
+		assert_eq!(failing.shutdown().await.unwrap_err().kind(), io::ErrorKind::NotConnected);
 	}
 }

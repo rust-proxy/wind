@@ -347,6 +347,7 @@ impl<R: Router, O: Outbound, Sn: TcpSniffer> Dispatcher<R, O, Sn> {
 			&& sniffer.should_inspect(&ctx)
 		{
 			let result = tokio::select! {
+				biased;
 				_ = self.context.cancelled() => return Ok(()),
 				result = sniffer.inspect(&mut stream) => result,
 			};

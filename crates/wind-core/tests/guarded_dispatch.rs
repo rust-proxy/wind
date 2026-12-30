@@ -423,3 +423,90 @@ async fn udp_target_lookup_is_cancelled_on_application_shutdown() {
 		.unwrap();
 	assert!(input.is_closed());
 }
+
+struct PendingSniffer {
+	started: Arc<Notify>,
+}
+
+impl TcpSniffer for PendingSniffer {
+	fn overrides_destination(&self) -> bool {
+		false
+	}
+
+	fn should_inspect(&self, _ctx: &FlowContext) -> bool {
+		true
+	}
+
+	async fn inspect<R: AsyncRead + Unpin + Send + ?Sized>(&self, _reader: &mut R) -> SniffResult {
+		self.started.notify_one();
+		std::future::pending().await
+	}
+}
+
+struct PanickingRouter;
+
+impl Router for PanickingRouter {
+	async fn route(&self, _request: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+		panic!("router must not be called after sniff cancellation")
+	}
+}
+
+#[tokio::test]
+async fn tcp_sniff_is_cancelled_on_application_shutdown() {
+	let context = AppHandle::new();
+	let started = Arc::new(Notify::new());
+	let handler = Arc::new(RecordingOutbound::new());
+	let mut dispatcher = Dispatcher::new(PanickingRouter, context.context()).with_sniffer(Some(Arc::new(PendingSniffer {
+		started: started.clone(),
+	})));
+	dispatcher.add_handler("default", handler.clone()).unwrap();
+
+	let (stream, _peer) = tokio::io::duplex(64);
+	let dispatch = tokio::spawn(async move {
+		dispatcher
+			.handle_tcpstream(
+				flow(TargetAddr::Domain("other.example".into(), 443), NetworkType::Tcp),
+				stream,
+			)
+			.await
+	});
+	tokio::time::timeout(Duration::from_secs(5), started.notified())
+		.await
+		.unwrap();
+	context.cancel();
+	tokio::time::timeout(Duration::from_secs(5), dispatch)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert!(handler.seen.lock().unwrap().context.is_none());
+}
+
+#[tokio::test]
+async fn tcp_sniff_prefers_cancellation_when_already_cancelled() {
+	let context = AppHandle::new();
+	context.cancel();
+	let handler = Arc::new(RecordingOutbound::new());
+	let sniffer = Arc::new(MockSniffer {
+		domain: "rebind.example",
+		override_destination: false,
+	});
+	let mut dispatcher = Dispatcher::new(PanickingRouter, context.context()).with_sniffer(Some(sniffer));
+	dispatcher.add_handler("default", handler.clone()).unwrap();
+
+	let (mut peer, stream) = tokio::io::duplex(32);
+	peer.write_all(b"hello").await.unwrap();
+	peer.shutdown().await.unwrap();
+
+	tokio::time::timeout(
+		Duration::from_secs(5),
+		dispatcher.handle_tcpstream(
+			flow(TargetAddr::Domain("other.example".into(), 443), NetworkType::Tcp),
+			stream,
+		),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(handler.seen.lock().unwrap().context.is_none());
+}

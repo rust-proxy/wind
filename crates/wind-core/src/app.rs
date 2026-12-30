@@ -46,6 +46,10 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A startup step registered with [`App::add_plugin`]. The application keeps
 /// ownership of resources while this future performs asynchronous setup.
+///
+/// Reusable plugins that do not depend on a specific sniffer should be generic
+/// over `Sn: TcpSniffer` so they compose with both [`App::new`] and
+/// [`App::with_sniffer`].
 pub trait Plugin<R: Router, O: Outbound, Sn: TcpSniffer = NoopSniffer>: Send + 'static {
 	fn build(self, startup: &mut Startup<R, O, Sn>) -> impl SendFuture<eyre::Result<()>>;
 }
@@ -81,6 +85,60 @@ enum Step<R, O, Sn> {
 }
 
 /// An ordered plan. Registration does not start listeners or poll plugins.
+///
+/// # Construction and sniffer type inference
+///
+/// - [`App::new`] fixes the sniffer type to [`NoopSniffer`] for hosts that do
+///   not inspect streams.
+/// - [`App::with_sniffer`] is an associated constructor that infers `Sn` from
+///   the provided sniffer (unlike [`Dispatcher::with_sniffer`], which is a
+///   method that transforms an existing dispatcher).
+/// - [`App::default`] leaves `Sn` open for type inference when a downstream
+///   [`Plugin`] fixes the sniffer type.
+///
+/// ```
+/// # use std::{convert::Infallible, sync::Arc};
+/// # use tokio::io::AsyncRead;
+/// # use wind_core::{App, FlowContext, Plugin, RouteDecision, RouteRequest, Router, SniffResult, Startup, TcpSniffer};
+/// struct Policy;
+/// impl Router for Policy {
+///     async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+///         Ok(RouteDecision::forward_default())
+///     }
+/// }
+///
+/// struct CustomSniffer;
+/// impl TcpSniffer for CustomSniffer {
+///     fn overrides_destination(&self) -> bool { false }
+///     fn should_inspect(&self, _: &FlowContext) -> bool { false }
+///     async fn inspect<R: AsyncRead + Unpin + Send + ?Sized>(&self, _: &mut R) -> SniffResult {
+///         SniffResult::pass_through(Default::default(), None)
+///     }
+/// }
+///
+/// // A reusable plugin generic over any sniffer works with both App::new and App::with_sniffer.
+/// struct GenericPlugin;
+/// impl<Sn: TcpSniffer> Plugin<Policy, Infallible, Sn> for GenericPlugin {
+///     async fn build(self, startup: &mut Startup<Policy, Infallible, Sn>) -> eyre::Result<()> {
+///         startup.set_router(Policy);
+///         Ok(())
+///     }
+/// }
+///
+/// // A sniffer-specific plugin fixes Sn = CustomSniffer via App::default().
+/// struct SniffPlugin;
+/// impl Plugin<Policy, Infallible, CustomSniffer> for SniffPlugin {
+///     async fn build(self, startup: &mut Startup<Policy, Infallible, CustomSniffer>) -> eyre::Result<()> {
+///         startup.set_router(Policy);
+///         startup.set_sniffer(Some(Arc::new(CustomSniffer)));
+///         Ok(())
+///     }
+/// }
+///
+/// let _default_app = App::new().add_plugin(GenericPlugin);
+/// let _sniffed_app = App::with_sniffer(Some(Arc::new(CustomSniffer))).add_plugin(GenericPlugin);
+/// let _inferred_app = App::default().add_plugin(SniffPlugin);
+/// ```
 pub struct App<R, O, Sn = NoopSniffer> {
 	handle: AppHandle,
 	_cancel: tokio_util::sync::DropGuard,
@@ -124,12 +182,13 @@ impl<R: Router, O: Outbound, Sn: TcpSniffer> Default for App<R, O, Sn> {
 }
 
 impl<R: Router, O: Outbound> App<R, O, NoopSniffer> {
+	/// Create an [`App`] with the default [`NoopSniffer`].
 	pub fn new() -> Self {
 		Self::default()
 	}
 
 	/// Start an [`App`] configured with a concrete statically dispatched
-	/// [`TcpSniffer`].
+	/// [`TcpSniffer`], inferring `Sn` from the supplied sniffer.
 	pub fn with_sniffer<Sn: TcpSniffer>(sniffer: Option<Arc<Sn>>) -> App<R, O, Sn> {
 		App::<R, O, Sn>::default().set_sniffer(sniffer)
 	}
