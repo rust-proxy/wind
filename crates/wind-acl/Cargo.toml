@@ -42,9 +42,10 @@ tracing = "0.1"
 eyre = { version = "0.6" }
 
 [dev-dependencies]
+bytes = "1"
 flate2 = "1"
 wind-geodata = { workspace = true, features = ["dat", "mmdb"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
 toml = "1.0"
 geosite-rs = "0.1.6"
 tempfile = "3"

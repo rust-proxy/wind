@@ -38,7 +38,5 @@ async-trait = "0.1"
 bytesize = "2"
 
 [dev-dependencies]
-rustls = { workspace = true, features = ["std"] }
 tokio = { version = "1", features = ["test-util"] }
 serde_json = "1"
-wind-acl = { path = "../wind-acl" }

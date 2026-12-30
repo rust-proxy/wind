@@ -5811,6 +5811,7 @@ dependencies = [
 name = "wind-acl"
 version = "0.5.0"
 dependencies = [
+ "bytes",
  "eyre",
  "flate2",
  "geosite-rs",
@@ -5890,9 +5891,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vstd",
- "wind-acl",
  "wind-rule",
- "wind-rustls",
 ]
 
 [[package]]
