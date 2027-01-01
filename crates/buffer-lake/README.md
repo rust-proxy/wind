@@ -7,7 +7,7 @@ stream from getting a buffer.
 
 ```toml
 [dependencies]
-buffer-lake = "0.6.2"
+buffer-lake = "0.6.3"
 ```
 
 ## Fixed-size buffers

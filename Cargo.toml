@@ -28,7 +28,7 @@ wind-socks = { path = "crates/wind-socks", version = "=0.6.2" }
 wind-tuic = { path = "crates/wind-tuic", version = "=0.6.2" }
 
 # Independently versioned workspace crate.
-buffer-lake = { path = "crates/buffer-lake", version = "=0.6.2" }
+buffer-lake = { path = "crates/buffer-lake", version = "=0.6.3" }
 
 aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
 # Keep QUIC, the ACME certificate resolver and the OS verifier on one TLS API.

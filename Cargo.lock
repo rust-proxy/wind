@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "buffer-lake"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "crossbeam-queue",
 ]
