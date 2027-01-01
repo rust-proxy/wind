@@ -1,0 +1,169 @@
+diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.rs
+index 3e400669092cb4f774c615212eaf8c24aac49d42..763b1d5b92c6029ddf24d29bdcf5bba6b2f8672d 100644
+--- a/quinn-proto/src/connection/mod.rs
++++ b/quinn-proto/src/connection/mod.rs
+@@ -397,6 +397,13 @@ impl Connection {
+         this
+     }
+ 
++    /// Pacing deadline used by the Windows driver to select timer resolution.
++    #[cfg(windows)]
++    #[doc(hidden)]
++    pub fn pacing_deadline(&self) -> Option<Instant> {
++        self.timers.get(Timer::Pacing)
++    }
++
+     /// Returns the next time at which `handle_timeout` should be called
+     ///
+     /// The value returned may change after:
+diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
+index 8a80fc3b8d78cf459a1e8d01ffc7a3bd3ab020e3..95d5b789c65b4874cdec81ebf901992427bece30 100644
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -246,6 +246,8 @@ impl Future for Connecting {
+ #[must_use = "connection drivers must be spawned for their connections to function"]
+ #[derive(Debug)]
+ struct ConnectionDriver {
++    #[cfg(windows)]
++    resolution: crate::timer_resolution::Resolution,
+     conn: ConnectionRef,
+     span: Span,
+ }
+@@ -257,7 +259,12 @@ impl ConnectionDriver {
+             debug_span!("drive", id = conn.handle.0)
+         };
+ 
+-        Self { conn, span }
++        Self {
++            conn,
++            span,
++            #[cfg(windows)]
++            resolution: Default::default(),
++        }
+     }
+ }
+ 
+@@ -274,24 +281,33 @@ impl Future for ConnectionDriver {
+     type Output = Result<(), io::Error>;
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+-        let conn = &mut *self.conn.state.lock("poll");
+-        let _guard = self.span.enter();
++        let driver = self.get_mut();
++        let conn = &mut *driver.conn.state.lock("poll");
++        let _guard = driver.span.enter();
+ 
+-        if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
+-            conn.terminate(e, &self.conn.shared);
++        if let Err(e) = conn.process_conn_events(&driver.conn.shared, cx) {
++            conn.terminate(e, &driver.conn.shared);
+             return Poll::Ready(Ok(()));
+         }
+         let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
+             // Transmit failed, so close the connection and clean state before returning the error.
+             if !conn.inner.is_closed() {
+-                conn.implicit_close(&self.conn.shared);
++                conn.implicit_close(&driver.conn.shared);
+             }
+         })?;
+         // If a timer expires, there might be more to transmit. When we transmit something, we
+         // might need to reset a timer. Hence, we must loop until neither happens.
++        #[cfg(windows)]
++        driver.resolution.update(
++            !conn.inner.is_closed()
++                && conn.inner.pacing_deadline().is_some_and(|deadline| {
++                    deadline.saturating_duration_since(conn.runtime.now())
++                        < Duration::from_millis(16)
++                }),
++        );
+         keep_going |= conn.drive_timer(cx);
+         conn.forward_endpoint_events();
+-        conn.forward_app_events(&self.conn.shared);
++        conn.forward_app_events(&driver.conn.shared);
+ 
+         if !conn.inner.is_drained() {
+             if keep_going {
+diff --git a/quinn/src/lib.rs b/quinn/src/lib.rs
+index a186a389b78b93b8cf78b4454b6a4402e8ed90fe..55f5a36467ba8a9c70989ae0ff21592378f69c0e 100644
+--- a/quinn/src/lib.rs
++++ b/quinn/src/lib.rs
+@@ -48,6 +48,8 @@ mod mutex;
+ mod recv_stream;
+ mod runtime;
+ mod send_stream;
++#[cfg(windows)]
++mod timer_resolution;
+ mod work_limiter;
+ 
+ #[cfg(not(wasm_browser))]
+diff --git a/quinn/src/timer_resolution.rs b/quinn/src/timer_resolution.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dc784cd485961f3ec26676031bddd23b9607c18
+--- /dev/null
++++ b/quinn/src/timer_resolution.rs
+@@ -0,0 +1,65 @@
++//! Share one WinMM request across drivers waiting for short pacing timers.
++use std::sync::Mutex;
++
++#[link(name = "winmm")]
++unsafe extern "system" {
++    fn timeBeginPeriod(period: u32) -> u32;
++    fn timeEndPeriod(period: u32) -> u32;
++}
++
++static USERS: Mutex<usize> = Mutex::new(0);
++
++#[derive(Debug, Default)]
++pub(crate) struct Resolution {
++    active: bool,
++}
++
++impl Resolution {
++    pub(crate) fn update(&mut self, needed: bool) {
++        if needed == self.active {
++            return;
++        }
++        let mut users = USERS.lock().unwrap_or_else(|e| e.into_inner());
++        if needed {
++            // SAFETY: WinMM takes a millisecond count by value. A failed request
++            // leaves the driver on the default timer resolution.
++            if *users == 0 && unsafe { timeBeginPeriod(1) } != 0 {
++                return;
++            }
++            *users += 1;
++        } else {
++            *users -= 1;
++            if *users == 0 {
++                // SAFETY: the first user successfully requested this same period.
++                unsafe { timeEndPeriod(1) };
++            }
++        }
++        self.active = needed;
++    }
++}
++
++impl Drop for Resolution {
++    fn drop(&mut self) {
++        self.update(false);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn overlapping_requests_and_idle_release() {
++        let mut first = Resolution::default();
++        let mut second = Resolution::default();
++        first.update(true);
++        first.update(true);
++        second.update(true);
++        assert!(first.active && second.active);
++        first.update(false);
++        assert!(!first.active && second.active);
++        drop(second);
++        first.update(true);
++        assert!(first.active);
++    }
++}

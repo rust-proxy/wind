@@ -1,0 +1,216 @@
+diff --git a/quinn-proto/src/connection/pacing.rs b/quinn-proto/src/connection/pacing.rs
+index 2e9cfa71c12aa74ff1f4e18a414e470c6bbb22e6..5b167c5895c0c79077c34ed1d703d6c0a9ee9630 100644
+--- a/quinn-proto/src/connection/pacing.rs
++++ b/quinn-proto/src/connection/pacing.rs
+@@ -20,12 +20,16 @@ pub(super) struct Pacer {
+     tokens: u64,
+     max_bytes_per_second: Option<u64>,
+     prev: Instant,
+-    /// Max bytes released in a single burst on the rate path (the controller's send quantum)
++    /// Normal burst size on the rate path, also used to schedule refills
+     quantum: u64,
+     /// Bytes sent in the current burst
+     burst_sent: u64,
+     /// Start of the current burst, or `None` prior to the first burst
+     burst_start: Option<Instant>,
++    /// Deadline from the last blocked rate check, consumed by the next send.
++    blocked_until: Option<Instant>,
++    /// Total permitted across batches in the current burst.
++    burst_budget: u64,
+ }
+ 
+ /// Inputs a window-derived [`Pacer::capacity`] was calculated from
+@@ -57,6 +61,8 @@ impl Pacer {
+             quantum: capacity,
+             burst_sent: 0,
+             burst_start: None,
++            blocked_until: None,
++            burst_budget: capacity,
+         }
+     }
+ 
+@@ -111,6 +117,7 @@ impl Pacer {
+             );
+         }
+ 
++        self.blocked_until = None;
+         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
+         let inputs = WindowInputs { window, mtu };
+         if self.last_window_inputs != Some(inputs) {
+@@ -165,7 +172,7 @@ impl Pacer {
+ 
+     /// Computes the next transmit instant under an explicit `pacing_rate` (bytes/sec).
+     ///
+-    /// Refills `tokens` at `pacing_rate` up to `capacity`, and caps each burst at `quantum`.
++    /// Refills `tokens` at `pacing_rate` up to `capacity`, allowing bounded catch-up after a late wake.
+     /// When blocked by insufficient tokens or the burst limit, returns the instant when a
+     /// full `quantum` of tokens will be available and the next burst is permitted to start.
+     fn delay_at_rate(
+@@ -184,9 +191,13 @@ impl Pacer {
+         // Size bucket capacity to absorb late timer wakeups without dropping refilled tokens
+         self.capacity = rate_capacity(rate, mtu);
+         self.tokens = self.tokens.min(self.capacity);
++        let previous_quantum = self.quantum;
+         self.quantum = send_quantum
+             .unwrap_or(self.capacity)
+             .clamp(u64::from(mtu), self.capacity);
++        if self.quantum < previous_quantum {
++            self.burst_budget = self.quantum;
++        }
+         self.last_window_inputs = None;
+ 
+         let elapsed = self.elapsed_since_prev(now);
+@@ -196,19 +207,30 @@ impl Pacer {
+             self.prev = now;
+         }
+ 
+-        // Space burst starts by at least half a quantum duration so accumulated tokens
+-        // cannot drain faster than 2x `rate`.
++        // Keep the normal minimum spacing even after a catch-up burst.
+         let min_burst_interval = Duration::from_secs_f64(self.quantum as f64 / rate as f64 / 2.0);
+         let next_burst_at = self
+             .burst_start
+             .map_or(now, |start| start + min_burst_interval);
+         if now >= next_burst_at {
+             self.burst_sent = 0;
++            self.burst_budget = self.quantum;
++            // Only a missed pacing deadline earns catch-up, never startup or
++            // ordinary application idle time. poll_transmit still limits each
++            // GSO batch to one quantum. Spend only real tokens, capped by the
++            // existing bucket, even if the scheduler stalled for much longer.
++            if self.blocked_until.is_some_and(|deadline| now > deadline)
++                && let Some(start) = self.burst_start
++            {
++                let due = (now.duration_since(start).as_secs_f64() * rate as f64) as u64;
++                self.burst_budget = due.clamp(self.quantum, self.capacity);
++            }
+         }
+ 
+         let bytes_needed = bytes_to_send.min(self.quantum);
+-        let fits_in_burst = self.burst_sent + bytes_needed <= self.quantum;
++        let fits_in_burst = self.burst_sent + bytes_needed <= self.burst_budget.min(self.capacity);
+         if self.tokens >= bytes_needed && fits_in_burst {
++            self.blocked_until = None;
+             if self.burst_sent == 0 {
+                 self.burst_start = Some(now);
+             }
+@@ -219,11 +241,13 @@ impl Pacer {
+         // until `next_burst_at`.
+         let deficit = self.quantum.saturating_sub(self.tokens);
+         let tokens_ready_at = now + Duration::from_secs_f64(deficit as f64 / rate as f64);
+-        if fits_in_burst {
+-            Some(tokens_ready_at)
++        let deadline = if fits_in_burst {
++            tokens_ready_at
+         } else {
+-            Some(tokens_ready_at.max(next_burst_at))
+-        }
++            tokens_ready_at.max(next_burst_at)
++        };
++        self.blocked_until = Some(deadline);
++        Some(deadline)
+     }
+ 
+     fn elapsed_since_prev(&self, now: Instant) -> Duration {
+@@ -416,6 +440,69 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn rate_path_catches_up_on_coarse_timers() {
++        let rtt = Duration::from_millis(160);
++        let mtu = 1200;
++        let window = 32_000_000;
++        for rate in [10_000_000_u64, 125_000_000] {
++            let quantum = (rate / 1000).min(65536);
++            let metrics = paced_metrics(window, rate, quantum);
++            for micros in [1000, 2000, 4000, 15625] {
++                let tick = Duration::from_micros(micros);
++                let start = Instant::now();
++                let mut pacer = Pacer::new(rtt, window, mtu, None, start);
++                let stats = drive_with_timer(
++                    &mut pacer,
++                    rtt,
++                    mtu,
++                    start,
++                    Duration::from_secs(1),
++                    &metrics,
++                    |requested| {
++                        let ticks = (requested - start).as_nanos().div_ceil(tick.as_nanos());
++                        start + tick * ticks as u32
++                    },
++                );
++                let capacity = rate_capacity(rate, mtu);
++                let wakes = 1_000_000 / micros;
++                let expected = rate.min(wakes * capacity);
++                eprintln!(
++                    "rate={rate} B/s tick={micros} us sent={} B peak={} B",
++                    stats.sent, stats.max_burst
++                );
++                assert!(stats.max_burst <= capacity);
++                assert!(stats.sent <= rate + capacity);
++                // Allow one partial packet per wake and a single-quantum startup.
++                assert!(stats.sent + wakes * u64::from(mtu) + capacity >= expected);
++                if micros >= 2000 || rate == 125_000_000 {
++                    assert!(stats.max_burst > quantum);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn idle_without_a_pacing_wait_does_not_earn_catch_up() {
++        let start = Instant::now();
++        let rtt = Duration::from_millis(50);
++        let mtu = 1200;
++        let quantum = TEST_PACING_RATE / 1000;
++        let metrics = paced_metrics(2_000_000, TEST_PACING_RATE, quantum);
++        let mut pacer = Pacer::new(rtt, 2_000_000, mtu, None, start);
++        assert_eq!(pacer.delay(rtt, mtu.into(), mtu, start, &metrics), None);
++        pacer.on_transmit(mtu);
++        let (_, sent) = burst_until_blocked(
++            &mut pacer,
++            rtt,
++            mtu,
++            start + Duration::from_secs(1),
++            &metrics,
++        )
++        .unwrap();
++        assert!(sent <= quantum);
++    }
++
+     #[test]
+     fn blocks_greedy_sender_at_controller_pacing_rate() {
+         let mtu = 1500;
+@@ -602,15 +689,11 @@ mod tests {
+             "emitted {sent} bytes in {SECONDS}s on a 1ms timer, underrunning pacing_rate \
+              {expected}"
+         );
+-        assert!(
+-            max_burst <= quantum + u64::from(mtu),
+-            "burst of {max_burst} bytes overshoots the {quantum} byte send quantum by over one \
+-             datagram"
+-        );
++        assert!(max_burst <= pacer.capacity);
+     }
+ 
+     #[test]
+-    fn rate_path_burst_stays_within_send_quantum_after_a_stall() {
++    fn rate_path_burst_stays_within_capacity_after_a_stall() {
+         const SECONDS: u64 = 1;
+ 
+         let mtu = 1500;
+@@ -644,12 +727,7 @@ mod tests {
+             timer,
+         );
+ 
+-        // Accumulated tokens after a stall must still be released in `quantum`-sized bursts.
+-        assert!(
+-            max_burst <= quantum + u64::from(mtu),
+-            "burst of {max_burst} bytes after a stall overshoots the {quantum} byte send \
+-             quantum by over one datagram"
+-        );
++        assert!(max_burst > quantum && max_burst <= pacer.capacity);
+         let expected = TEST_PACING_RATE * SECONDS;
+         let slack = expected / 20;
+         assert!(

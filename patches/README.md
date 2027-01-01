@@ -39,6 +39,21 @@ pinned in the manifest. Apply the patches in this order.
 3. [Wind rustls compatibility](quinn/0003-wind-rustls.patch) restores the
    `rustls-aws-lc-rs` feature used by Wind. Test fixtures that depend on a
    single Initial packet prefer X25519. Production TLS preferences are unchanged.
+4. [Windows timer resolution](quinn/0004-windows-timer-resolution.patch)
+   shares a 1 ms WinMM request among connection drivers with pacing deadlines
+   less than 16 ms away. The last driver releases it when pacing stops or the
+   driver exits. If Windows declines the request, normal timers remain in use.
+5. [Late pacing wakeups](quinn/0005-pacer-late-wakeup.patch) let rate-based
+   controllers spend accrued tokens across multiple batches after a missed
+   deadline. The existing bucket capacity bounds catch-up, and each GSO
+   batch still respects the controller's send quantum. Window-based pacing
+   keeps its existing refill and scheduling rules.
+
+The last two patches apply independently after the first three. To check
+late wakeups in a patched Quinn checkout with its test dependencies intact,
+run `cargo test -p quinn-proto --lib connection::pacing -- --nocapture`.
+The simulated timer intervals measure the pacer's byte budget. Actual
+Windows timer precision and network throughput require native testing.
 
 ## Quinn early authentication
 

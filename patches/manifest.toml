@@ -33,7 +33,13 @@ registry = {rustls = "0.23.48-1"}
 repository = "https://github.com/quinn-rs/quinn"
 rev = "72f03d46210409be84d57368461779e8e5e80e9a"
 crates = ["quinn-udp", "quinn-proto", "quinn"]
-patches = ["0001-bbr3.patch", "0002-early-auth.patch", "0003-wind-rustls.patch"]
+patches = [
+    "0001-bbr3.patch",
+    "0002-early-auth.patch",
+    "0003-wind-rustls.patch",
+    "0004-windows-timer-resolution.patch",
+    "0005-pacer-late-wakeup.patch",
+]
 patch = 3
 registry = {rustls = "0.23.48-1", rustls-platform-verifier = "0.7.0-1"}
 version = "0.1.0"
