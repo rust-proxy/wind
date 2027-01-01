@@ -48,7 +48,7 @@ jobs:
   build:
     name: Build
     needs: [check-pins, features]
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@a0ffa46e298e8871be337d22d01090faf515f228 # main
     with:
       rust-toolchain: "stable"
       packages: "wind"
@@ -104,7 +104,7 @@ jobs:
       pull-requests: read
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@a0ffa46e298e8871be337d22d01090faf515f228 # main
     with:
       cliff-config: '.github/cliff.toml'
       create-latest-on-push: true
@@ -113,7 +113,7 @@ jobs:
     name: Docker
     if: github.event_name != 'push' || github.ref_type == 'tag'
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
+    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@a0ffa46e298e8871be337d22d01090faf515f228 # main
     with:
       docker-file: '.github/Dockerfile'
       image-name: 'wind'

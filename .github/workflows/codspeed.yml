@@ -42,7 +42,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
           tool: cargo-codspeed
 
@@ -61,7 +61,7 @@ jobs:
         run: cargo codspeed build --workspace -m ${{ matrix.instrument }}
 
       - name: Run the benchmarks (${{ matrix.instrument }})
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5
+        uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16 # v5
         with:
           mode: ${{ matrix.instrument }}
           run: cargo codspeed run --workspace
