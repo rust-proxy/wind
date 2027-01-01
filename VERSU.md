@@ -1,6 +1,6 @@
 # Wind formal verification
 
-This index links each Verus guarantee to the code that implements it and identifies the inputs supplied by the runtime. The [runtime state machine index](STATE-MACHINES.md) describes how these components interact on a live connection.
+This index links each Verus guarantee to the code that implements it and identifies the inputs supplied by the runtime. For live connection issues, see [troubleshooting](STATE-MACHINES.md).
 
 ## Hysteria 2
 
@@ -57,5 +57,3 @@ From the Wind root, use the Verus release, `RUSTUP_TOOLCHAIN` and `RUSTC_BOOTSTR
 ```sh
 cargo verify-wind
 ```
-
-The [Cargo alias](.cargo/config.toml) selects the verification roots, disables default features and passes `--no-cheating` to each root. When adding a verified crate, inherit [the workspace `vstd` pin](Cargo.toml), enable `package.metadata.verus.verify` and add the crate to the alias. Follow the [proof conventions](AGENTS.md#verus) and update the corresponding row when a guarantee or runtime assumption changes.

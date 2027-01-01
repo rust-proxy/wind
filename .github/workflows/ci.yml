@@ -21,7 +21,7 @@ env:
 
 jobs:
   check-pins:
-    name: Check workflow pins
+    name: Check workflow pins and workspace invariants
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,9 +32,22 @@ jobs:
       - run: python3 .github/check_pins.py
       - run: python3 -m unittest discover -s .github -p 'test_*.py'
 
+  features:
+    name: Check isolated features and routing defaults
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: bash .github/check_features.sh
+      - run: cargo test --locked -p wind-rule -p wind-sniff --lib
+      - run: cargo test --locked -p wind-quic --no-default-features --features quinn --lib quinn::tls::tests
+
   build:
     name: Build
-    needs: [check-pins]
+    needs: [check-pins, features]
     uses: rust-proxy/workflows/.github/workflows/rust-build.yml@072320c84aece9fe23f41d32e95acc84a963fcdd # main
     with:
       rust-toolchain: "stable"

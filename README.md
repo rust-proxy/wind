@@ -6,29 +6,7 @@
 
 Wind is a modular proxy framework and CLI written in Rust (Edition 2024). It provides shared transport, protocol, routing, DNS, GeoData, and ACME building blocks for proxy applications such as [TUIC](https://github.com/Itsusinn/tuic).
 
-[Documentation (中文)](https://rust-proxy.github.io/wind/zh/) · [Documentation (EN)](https://rust-proxy.github.io/wind/en/) · [Runtime State Machines](STATE-MACHINES.md) · [Formal Verification](VERSU.md)
-
-## Workspace layout
-
-Wind is organized as a layered Cargo workspace:
-
-| Crate | Kind | Responsibility |
-| --- | --- | --- |
-| `wind` | bin / lib | CLI entry point, configuration parsing and resolution, logging, and plugin wiring |
-| `wind-sniff` | lib | TCP ClientHello inspection, SNI selection policy, and buffered replay |
-| `wind-core` | lib | Core `App`, `Dispatcher`, `FlowContext`, inbound/outbound traits, TCP/UDP relay, [connection and traffic hooks](crates/wind-core/src/hooks/mod.rs), and graceful shutdown |
-| `wind-base` | lib | Reusable primitives: direct, lazy, load-balanced, loopback, resolved outbounds, and TCP/UDP tunnel inbounds |
-| `wind-rule` | lib | Leaf crate for routing rule types, parsing, and matching (no internal Wind dependencies) |
-| `wind-acl` | lib | nftables-shaped ACL syntax, typed IR, compiler optimizations, and routing engine |
-| `wind-geodata` | lib | DAT and MMDB import, named rule sets, Vest zero-copy mmap snapshots, and query engine |
-| `wind-dns` | lib | DNS configuration and Hickory-based resolver integration |
-| `wind-socks` | lib | HTTP/1, SOCKS4/4a, SOCKS5, and mixed inbound listeners with [per-listener authentication](crates/wind-socks/src/auth.rs) plus SOCKS5 TCP/UDP outbound |
-| `wind-quic` | lib | Backend-agnostic QUIC traits, [congestion control](crates/wind-quic/src/congestion.rs), and `quinn` / `quiche` adapters, plus an HTTP/3 server surface |
-| `wind-tuic` | lib | TUIC v5 server and client implementations with [server authentication](crates/wind-tuic/src/server/auth.rs), `quinn` / `quiche` providers and HTTP/3 masquerade |
-| `wind-hysteria2` | lib | Hysteria 2 outbound with HTTP/3 authentication, TCP streams and native UDP |
-| `wind-naive` | lib | Chromium Cronet-backed NaiveProxy outbound with UDP-over-TCP v2 ([details](crates/wind-naive/README.md)) |
-| `wind-acme` | lib | ACME resolvers, file-backed HTTP-01 provisioning/renewal, and self-signed certificate support |
-| `wind-test` | lib | Shared cross-crate integration tests, benchmarks, and the [inbound factory example](crates/wind-test/examples/hooks.rs) |
+[Documentation (中文)](https://rust-proxy.github.io/wind/zh/) · [Documentation (EN)](https://rust-proxy.github.io/wind/en/) · [Troubleshooting stalled connections](STATE-MACHINES.md) · [Formal Verification](VERSU.md)
 
 Normal builds resolve external dependencies from crates.io without Python or submodules. See [Maintaining Wind's crates.io forks](patches/README.md) for the pinned upstream sources, patches and packaging tools.
 
@@ -290,11 +268,11 @@ See [`crates/wind-naive/README.md`](crates/wind-naive/README.md) for runtime opt
 
 ## Correctness and verification
 
-Wind documents its runtime state transitions and formally verifies core protocol, routing, and transport logic:
+Wind verifies core protocol, routing and transport logic.
 
-- **Vest binary codecs**: Cargo generates parsers and serializers at build time from Vest schemas for [Hysteria 2](crates/wind-hysteria2/src/wire.vest), [TUIC v5](crates/wind-tuic/src/wire/tuic.vest), [SOCKS4/4a/5](crates/wind-socks/src/socks.vest), and [Naive UoT v2](crates/wind-naive/src/uot/wire.vest).
-- **Verus proofs**: Eight workspace crates (`wind-hysteria2`, `wind-tuic`, `wind-geodata`, `wind-acl`, `wind-naive`, `wind-socks`, `wind-core`, `wind-base`) carry machine-checked proofs verified on both `x86_64` and `i686` Linux in CI. See [VERSU.md](VERSU.md) for the full guarantee table and local verification command.
-- **State machine index**: [STATE-MACHINES.md](STATE-MACHINES.md) maps every connection, stream, routing, and lifecycle state machine to its owner and regression tests.
+- **Vest binary codecs** — Cargo generates parsers and serializers at build time from Vest schemas for [Hysteria 2](crates/wind-hysteria2/src/wire.vest), [TUIC v5](crates/wind-tuic/src/wire/tuic.vest), [SOCKS4/4a/5](crates/wind-socks/src/socks.vest), and [Naive UoT v2](crates/wind-naive/src/uot/wire.vest).
+- **Verus proofs** — [Verified guarantees and runtime assumptions](VERSU.md) describe the scope of the 32-bit and 64-bit CI checks.
+- **Troubleshooting** — [Identify where a connection stalled](STATE-MACHINES.md) and run the corresponding local regression test.
 
 ## Development
 
@@ -315,7 +293,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-AI-assisted contributions must include the `Assisted-by:` commit trailer described in [LLM.md](LLM.md).
+For AI-assisted code, configuration, build scripts or substantial documentation, append `Assisted-by: AGENT:MODEL_VERSION [TOOLS]` after any sign-off. Omit the model provider prefix. List only significant specialist tools and use a separate trailer per assistant. Typo and formatting fixes are exempt.
 
 ## Publishing the workspace
 

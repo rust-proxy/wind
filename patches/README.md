@@ -4,14 +4,6 @@ Normal Wind builds use crates.io. Only maintainers rebuilding a fork need Git, [
 
 [manifest.toml](manifest.toml) pins the source repository, Git commit, crate list, ordered patches and Wind patch number for each group.
 
-| Group | Changes | Release version |
-| --- | --- | --- |
-| `quiche` | TLS hooks, BBR tuning, connection send window, musl and 32-bit portability, and the libc version range | Each crate's upstream version followed by `-N` |
-| `vest` | 32-bit support in `vest_lib`. The generator uses the upstream `vest` release. | Upstream version followed by `-N` |
-| `rustls` | TLS 1.3 early exporter for QUIC | `0.23.48-1` |
-| `verifier` | System certificate verification against `wind-rustls` | `0.7.0-1` |
-| `quinn` | BBRv3, early exporter, idle padding and resumed handshake recovery | `0.1.0-<short SHA>.N` |
-
 ## Quiche send window
 
 [`0003-connection-send-window.patch`](quiche/0003-connection-send-window.patch)
@@ -26,10 +18,9 @@ still in flight. ACKs restore credit when the sender can discard complete
 buffers in order. Stopping or resetting a stream releases its remaining
 credit. Empty FINs, control frames and DATAGRAMs need no stream credit.
 
-## Quinn patch order
+## Quinn compatibility
 
-Start from the official [Quinn main revision](https://github.com/quinn-rs/quinn/commit/72f03d46210409be84d57368461779e8e5e80e9a)
-pinned in the manifest. Apply the patches in this order.
+The [manifest](manifest.toml) determines the upstream revision and application order.
 
 1. [BBRv3](quinn/0001-bbr3.patch) adapts [Tipuch's four commits](https://github.com/Tipuch/quinn/compare/c7b46a969cd315398b504792e9e9af6a15a7dcc6...0ebaf7e2c9932e432ef5e7caf916291b02d8277e)
    to the current packet space iterator. The separate `perf` tool is excluded.

@@ -54,6 +54,26 @@ fn policy(value: Value) -> Arc<TlsSniffer> {
 }
 
 #[test]
+fn defaults_require_opt_in_and_leave_the_destination_intact() {
+	let config: TlsSnifferConfig = serde_json::from_value(json!({})).unwrap();
+	assert!(config.build().unwrap().is_none());
+
+	let sniffer = policy(json!({"enabled": true}));
+	assert_eq!(sniffer.timeout(), Duration::from_millis(300));
+	assert!(sniffer.should_inspect("test", None, ip_target(), 443));
+	assert!(!sniffer.should_inspect("test", None, ip_target(), 8443));
+	assert!(!sniffer.should_inspect("test", None, Destination::Domain("example.org"), 443));
+	let hello = ClientHello {
+		domain: "example.org".into(),
+		ech: false,
+	};
+	assert_eq!(
+		sniffer.outcome(Some(hello)),
+		SniffOutcome::RouteByDomain("example.org".into())
+	);
+}
+
+#[test]
 fn selects_ports_sources_domains_and_dns_mappings() {
 	let p = policy(json!({
 		"enabled": true, "ports": ["443,8000-8010", 9443], "parse_pure_ip": false,

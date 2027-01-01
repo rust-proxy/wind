@@ -24,7 +24,7 @@ Windows the interface index must be nonzero.
 
 ```toml
 [dependencies]
-wind-naive = "0.2"
+wind-naive = "0.6"
 # feature "dynamic":          prefer runtime loading on desktop (also the platform default)
 # feature "static-link":      embed Cronet on desktop unless "dynamic" is enabled
 # feature "download":         fetch + SHA-256-verify a prebuilt libcronet
@@ -63,21 +63,7 @@ outbounds:
     cronet_lib_path: "/usr/lib/libcronet.so"   # optional
 ```
 
-### Standalone Options
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `server_address` | `String` | required | NaiveProxy server (host:port) |
-| `server_name` | `Option<String>` | server host | SNI override |
-| `username` | `Option<String>` | `None` | Basic auth |
-| `password` | `Option<String>` | `None` | Basic auth |
-| `concurrency` | `u32` | `1` | Cronet connection pool size |
-| `quic_enabled` | `bool` | `false` | Use QUIC instead of HTTP/2 |
-| `quic_congestion_control` | `String` | `default` | `default` / `bbr` / `bbrv2` / `cubic` / `reno` |
-| `trusted_root_certificates` | `Option<String>` | `None` | Custom CA PEM |
-| `ech_enabled` | `bool` | `false` | Encrypted Client Hello |
-| `extra_headers` | `HashMap<String,String>` | `{}` | Extra CONNECT headers |
-| `cronet_lib_path` | `Option<String>` | `None` | Path to libcronet.so |
+For Rust callers, [`NaiveOutboundOpts`](src/lib.rs) documents the connection options. Use `host_resolver_rules` to pin a dial address while keeping the configured server name for certificate checks.
 
 ## libcronet
 
@@ -106,30 +92,9 @@ On Windows the default candidates are `<exe directory>\libcronet.dll` and
 `<exe directory>\cronet.dll`; the current directory and `PATH` are not searched.
 On every platform, an explicit `cronet_lib_path` must be an absolute path to a trusted library or directory. A failed explicit load stops initialization. No working-directory or bare library names are tried.
 
-## Architecture
+## TCP half-close
 
-```
-[SOCKS5 :6666]
-     │
-     ▼
-NaiveOutbound (libcronet)
-     │
-     ├── load_library("/usr/local/lib/libcronet.so")
-     ├── NaiveClient::start()        ── Cronet engine init
-     ├── dial_async(target).await  ── HTTP/2 CONNECT + padding
-     │
-     ▼
-[NaiveProxy Server :443]
-     │
-     ▼
-[Internet]
-```
-
-### Data relay
-
-TCP and UDP-over-TCP use `NaiveClient::dial_async`. Cronet wakes the waiting Tokio task when a handshake, read or write completes. Canceling a pending relay drops its tunnel and cancels the corresponding Cronet stream.
-
-TCP forwards both directions independently. Local EOF sends `END_STREAM` and the response continues until remote EOF. Remote EOF shuts down the local write half while uploads can continue.
+A client can finish uploading and still receive the response. The reverse direction also stays open when the server finishes sending first.
 
 ## UDP (UDP-over-TCP v2)
 
@@ -148,11 +113,6 @@ CONNECT tunnel:
 > **Server requirement:** the upstream must understand UoT v2 (e.g. a sing-box
 > server with a `naive` inbound). A stock Chromium NaiveProxy server only speaks
 > TCP CONNECT and will reject the magic authority.
-
-```
-UdpStream ── encode datagram ──▶ async CONNECT write half
-UdpStream ◀─ decode datagram ─── async CONNECT read half
-```
 
 ## Building
 
@@ -185,16 +145,7 @@ tried automatically (when `cronet_lib_path` is omitted, before the fixed install
 
 ## Half-close end-to-end tests
 
-`tests/half_close_e2e.rs` exercises Wind's public outbound through a real Cronet
-library, a Docker sing-box Naive server, and a Python TCP target container sharing
-the server network namespace.
-The destination waits for request EOF before sending a 256 KiB response. Both
-HTTP/2 and HTTP/3 cover empty, 7-byte, and 256 KiB requests, including repeated
-client shutdown, repeated with three fresh clients per transport. The HTTP/3
-server listens only on UDP to prevent H2 fallback.
-Temporary certificates and configuration are uploaded through the Docker API;
-containers are removed on success or failure. No production configuration or
-public proxy is used.
+The [half-close tests](tests/half_close_e2e.rs) check responses to EOF-delimited requests over HTTP/2 and HTTP/3 using a real Cronet library and temporary containers.
 
 Start Docker with Linux containers. The tests pull the pinned
 `ghcr.io/sagernet/sing-box:v1.14.4` image and a digest-pinned

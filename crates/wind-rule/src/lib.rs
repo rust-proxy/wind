@@ -456,7 +456,7 @@ impl Rule {
 
 		// Split respecting parenthesised groups (for AND/OR/NOT compound
 		// rules).
-		let parts = split_top_level(line);
+		let parts: Vec<_> = split_top_level(line).collect();
 		if parts.len() < 2 {
 			return Err(RuleParseError::InvalidFormat(
 				"rule must have at least type and target".into(),
@@ -741,36 +741,13 @@ impl Rule {
 			.ok_or_else(|| RuleParseError::InvalidFormat("compound rule must be wrapped in parentheses".into()))?;
 
 		let mut rules = Vec::new();
-		let mut depth = 0i32;
-		let mut start = 0;
-
-		for (i, ch) in content.char_indices() {
-			match ch {
-				'(' => depth += 1,
-				')' => depth -= 1,
-				',' if depth == 0 => {
-					Self::push_compound_part(content, start, i, &mut rules)?;
-					start = i + 1;
-				}
-				_ => {}
-			}
+		for part in split_top_level(content).map(str::trim).filter(|part| !part.is_empty()) {
+			let inner = part.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(part);
+			let mut rule = Rule::parse(&format!("{inner},TEMP"))?;
+			rule.target = String::new();
+			rules.push(rule);
 		}
-		Self::push_compound_part(content, start, content.len(), &mut rules)?;
-
 		Ok(rules)
-	}
-
-	fn push_compound_part(content: &str, start: usize, end: usize, out: &mut Vec<Rule>) -> Result<(), RuleParseError> {
-		let part = content[start..end].trim();
-		if part.is_empty() {
-			return Ok(());
-		}
-		let inner = part.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(part);
-		let rule_with_target = format!("{inner},TEMP");
-		let mut rule = Rule::parse(&rule_with_target)?;
-		rule.target = String::new();
-		out.push(rule);
-		Ok(())
 	}
 
 	/// Parse multiple rules from a multi-line string.  Comments (`#`) and
@@ -996,24 +973,20 @@ fn ascii_ci_contains(host: &str, needle_lc: &str) -> bool {
 ///
 /// e.g. `AND,((NETWORK,tcp),(DST-PORT,443)),PROXY` → `["AND",
 /// "((NETWORK,tcp),(DST-PORT,443))", "PROXY"]`
-fn split_top_level(s: &str) -> Vec<String> {
-	let mut parts = Vec::new();
-	let mut depth = 0i32;
-	let mut start = 0;
-
-	for (i, ch) in s.char_indices() {
-		match ch {
-			'(' => depth += 1,
-			')' => depth -= 1,
-			',' if depth == 0 => {
-				parts.push(s[start..i].to_string());
-				start = i + 1;
-			}
-			_ => {}
+fn split_top_level(s: &str) -> impl Iterator<Item = &str> {
+	let mut paren_depth = 0i32;
+	s.split(move |ch| match ch {
+		'(' => {
+			paren_depth += 1;
+			false
 		}
-	}
-	parts.push(s[start..].to_string());
-	parts
+		')' => {
+			paren_depth -= 1;
+			false
+		}
+		',' => paren_depth == 0,
+		_ => false,
+	})
 }
 
 #[cfg(test)]
@@ -1664,6 +1637,29 @@ mod tests {
 			..Default::default()
 		};
 		assert!(rule.matches(&ctx));
+	}
+
+	#[test]
+	fn nested_compounds_round_trip_with_siblings_and_options() {
+		let mut condition = "DOMAIN-SUFFIX,example.org".to_owned();
+		for op in ["NOT", "NOT", "SUB-RULE", "AND", "OR"].into_iter().cycle().take(15) {
+			condition = format!("{op},(({condition}))");
+		}
+		let siblings = vec!["(DST-PORT,80)"; 64].join(",");
+		let line = format!("OR,(({condition}),{siblings}),PROXY,no-resolve");
+		let original = Rule::parse(&line).unwrap();
+		let parsed = Rule::parse(&original.to_string()).unwrap();
+		assert_eq!(parsed.target, "PROXY");
+		assert!(parsed.no_resolve());
+		for (domain, port, expected) in [("a.example.org", 443, true), ("例.test", 80, true), ("例.test", 443, false)] {
+			let ctx = MatchContext {
+				domain: Some(domain),
+				dst_port: Some(port),
+				..Default::default()
+			};
+			assert_eq!(original.matches(&ctx), expected);
+			assert_eq!(parsed.matches(&ctx), expected);
+		}
 	}
 
 	#[test]

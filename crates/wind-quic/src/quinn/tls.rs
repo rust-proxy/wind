@@ -160,6 +160,20 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
 #[cfg(test)]
 mod tests {
 	#[test]
+	fn client_verifies_by_default_and_rejects_requested_ech() {
+		use super::*;
+
+		let mut client = ClientTlsConfig::new("proxy.example");
+		assert!(client.verify_certificate);
+		assert!(client.ech_config_list.is_none());
+		client.ech_config_list = Some(vec![0, 0]);
+		for verify in [true, false] {
+			client.verify_certificate = verify;
+			assert!(matches!(client_crypto(&client), Err(QuicError::Tls(reason)) if reason.contains("ECH")));
+		}
+	}
+
+	#[test]
 	fn pq_preference_is_endpoint_local_and_preserves_fallback_order() {
 		use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 
