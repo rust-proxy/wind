@@ -6,7 +6,10 @@ use std::{
 	},
 };
 
-use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig};
+use quinn::{
+	ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig,
+	crypto::rustls::{QuicClientConfig, QuicServerConfig},
+};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
 use super::*;
@@ -87,14 +90,20 @@ async fn repeated_peer_errors_yield_and_local_errors_propagate() {
 fn endpoints(protected: bool) -> (Endpoint, Endpoint, Arc<Mutex<VecDeque<io::ErrorKind>>>) {
 	super::super::tls::ensure_provider();
 	let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-	let server_config = ServerConfig::with_single_cert(
-		vec![cert.cert.der().clone()],
-		PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-	)
-	.unwrap();
+	let server_tls = rustls::ServerConfig::builder()
+		.with_no_client_auth()
+		.with_single_cert(
+			vec![cert.cert.der().clone()],
+			PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+		)
+		.unwrap();
+	let server_config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap()));
 	let mut roots = rustls::RootCertStore::empty();
 	roots.add(cert.cert.der().clone()).unwrap();
-	let client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+	let client_tls = rustls::ClientConfig::builder()
+		.with_root_certificates(roots)
+		.with_no_client_auth();
+	let client_config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
 	let fault = fault_socket();
 	let errors = fault.errors.clone();
 	let socket: Box<dyn AsyncUdpSocket> = if protected {

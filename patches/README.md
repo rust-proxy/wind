@@ -26,6 +26,20 @@ still in flight. ACKs restore credit when the sender can discard complete
 buffers in order. Stopping or resetting a stream releases its remaining
 credit. Empty FINs, control frames and DATAGRAMs need no stream credit.
 
+## Quinn patch order
+
+Start from the official [Quinn main revision](https://github.com/quinn-rs/quinn/commit/72f03d46210409be84d57368461779e8e5e80e9a)
+pinned in the manifest. Apply the patches in this order.
+
+1. [BBRv3](quinn/0001-bbr3.patch) adapts [Tipuch's four commits](https://github.com/Tipuch/quinn/compare/c7b46a969cd315398b504792e9e9af6a15a7dcc6...0ebaf7e2c9932e432ef5e7caf916291b02d8277e)
+   to the current packet space iterator. The separate `perf` tool is excluded.
+2. [Early authentication](quinn/0002-early-auth.patch) keeps the bounded
+   queue for resumed 0-RTT clients. Other clients use Quinn's upstream
+   queue for packets that arrive before their keys.
+3. [Wind rustls compatibility](quinn/0003-wind-rustls.patch) restores the
+   `rustls-aws-lc-rs` feature used by Wind. Test fixtures that depend on a
+   single Initial packet prefer X25519. Production TLS preferences are unchanged.
+
 ## Quinn early authentication
 
 These crates are normal registry dependencies. No Cargo path override or

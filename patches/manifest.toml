@@ -30,10 +30,10 @@ patch = 1
 registry = {rustls = "0.23.48-1"}
 
 [quinn]
-repository = "https://github.com/Tipuch/quinn"
-rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
+repository = "https://github.com/quinn-rs/quinn"
+rev = "72f03d46210409be84d57368461779e8e5e80e9a"
 crates = ["quinn-udp", "quinn-proto", "quinn"]
-patches = ["0001-early-auth.patch"]
-patch = 2
+patches = ["0001-bbr3.patch", "0002-early-auth.patch", "0003-wind-rustls.patch"]
+patch = 3
 registry = {rustls = "0.23.48-1", rustls-platform-verifier = "0.7.0-1"}
 version = "0.1.0"

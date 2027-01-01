@@ -1,74 +1,9 @@
-diff --git a/quinn-proto/src/crypto.rs b/quinn-proto/src/crypto.rs
-index 2ac40fc..2fc5d1f 100644
---- a/quinn-proto/src/crypto.rs
-+++ b/quinn-proto/src/crypto.rs
-@@ -79,6 +79,16 @@ pub trait Session: Send + Sync + 'static {
-     /// Verify the integrity of a retry packet
-     fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool;
-
-+    /// Derive replayable keying material for 0-RTT. Never falls back to the ordinary exporter.
-+    fn export_early_keying_material(
-+        &self,
-+        _output: &mut [u8],
-+        _label: &[u8],
-+        _context: &[u8],
-+    ) -> Result<(), ExportEarlyKeyingMaterialError> {
-+        Err(ExportEarlyKeyingMaterialError::Unavailable)
-+    }
-+
-     /// Fill `output` with `output.len()` bytes of keying material derived
-     /// from the [Session]'s secrets, using `label` and `context` for domain
-     /// separation.
-@@ -181,6 +191,17 @@ pub trait HmacKey: Send + Sync {
-     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError>;
- }
-
-+/// Error returned by [Session::export_early_keying_material].
-+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-+pub enum ExportEarlyKeyingMaterialError {
-+    /// No 0-RTT keys are available or the crypto backend lacks early export support.
-+    #[error("early exporter unavailable")]
-+    Unavailable,
-+    /// The backend rejected the exporter parameters.
-+    #[error("early keying material derivation failed")]
-+    DerivationFailed,
-+}
-+
- /// Error returned by [Session::export_keying_material].
- ///
- /// This error occurs if the requested output length is too large.
-diff --git a/quinn-proto/src/crypto/rustls.rs b/quinn-proto/src/crypto/rustls.rs
-index 84f797e..8357e63 100644
---- a/quinn-proto/src/crypto/rustls.rs
-+++ b/quinn-proto/src/crypto/rustls.rs
-@@ -215,6 +215,22 @@ impl crypto::Session for TlsSession {
-         key.open_in_place(nonce, aead::Aad::from(aad), tag).is_ok()
-     }
-
-+    fn export_early_keying_material(
-+        &self,
-+        output: &mut [u8],
-+        label: &[u8],
-+        context: &[u8],
-+    ) -> Result<(), crypto::ExportEarlyKeyingMaterialError> {
-+        use crypto::ExportEarlyKeyingMaterialError as ExportError;
-+
-+        self.inner
-+            .early_exporter()
-+            .ok_or(ExportError::Unavailable)?
-+            .derive(label, Some(context), output)
-+            .map_err(|_| ExportError::DerivationFailed)?;
-+        Ok(())
-+    }
-+
-     fn export_keying_material(
-         &self,
-         output: &mut [u8],
 diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transport.rs
+index cff7fb0243d5eb2aed0123176d6225baed959bb3..0ed18c7656be78b70ebc94a07f38b35c5789446b 100644
 --- a/quinn-proto/src/config/transport.rs
 +++ b/quinn-proto/src/config/transport.rs
-@@ -45,6 +45,10 @@
-
+@@ -45,6 +45,10 @@ pub struct TransportConfig {
+ 
      pub(crate) persistent_congestion_threshold: u32,
      pub(crate) keep_alive_interval: Option<Duration>,
 +    pub(crate) idle_padding_interval: Option<Duration>,
@@ -78,13 +13,10 @@ diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transp
      pub(crate) crypto_buffer_size: usize,
      pub(crate) allow_spin: bool,
      pub(crate) datagram_receive_buffer_size: Option<usize>,
-@@ -274,6 +278,35 @@
-     /// peers to be effective.
-     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
-         self.keep_alive_interval = value;
-+        self
-+    }
-+
+@@ -277,6 +281,35 @@ impl TransportConfig {
+         self
+     }
+ 
 +    /// Pad the first client 1-RTT application datagram after inactivity to at
 +    /// least 1200 bytes. Never schedules traffic. None (default) or zero disables it.
 +    pub fn idle_padding_interval(&mut self, value: Option<Duration>) -> &mut Self {
@@ -111,11 +43,14 @@ diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transp
 +    /// Disabled by default. Zero schedules a separate immediate transmission.
 +    pub fn handshake_copy_delay(&mut self, delay: Option<Duration>) -> &mut Self {
 +        self.handshake_copy_delay = delay;
-         self
-     }
-
-@@ -400,6 +433,10 @@
-
++        self
++    }
++
+     /// Maximum quantity of out-of-order crypto layer data to buffer
+     pub fn crypto_buffer_size(&mut self, value: usize) -> &mut Self {
+         self.crypto_buffer_size = value;
+@@ -400,6 +433,10 @@ impl Default for TransportConfig {
+ 
              persistent_congestion_threshold: 3,
              keep_alive_interval: None,
 +            idle_padding_interval: None,
@@ -125,7 +60,7 @@ diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transp
              crypto_buffer_size: 16 * 1024,
              allow_spin: true,
              datagram_receive_buffer_size: Some(STREAM_RWND as usize),
-@@ -437,6 +474,10 @@
+@@ -437,6 +474,10 @@ impl fmt::Debug for TransportConfig {
              max_outgoing_bytes_per_second,
              persistent_congestion_threshold,
              keep_alive_interval,
@@ -136,7 +71,7 @@ diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transp
              crypto_buffer_size,
              allow_spin,
              datagram_receive_buffer_size,
-@@ -473,6 +514,10 @@
+@@ -473,6 +514,10 @@ impl fmt::Debug for TransportConfig {
                  persistent_congestion_threshold,
              )
              .field("keep_alive_interval", keep_alive_interval)
@@ -147,24 +82,11 @@ diff --git a/quinn-proto/src/config/transport.rs b/quinn-proto/src/config/transp
              .field("crypto_buffer_size", crypto_buffer_size)
              .field("allow_spin", allow_spin)
              .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
-diff --git a/quinn-proto/src/connection/sent_packets.rs b/quinn-proto/src/connection/sent_packets.rs
---- a/quinn-proto/src/connection/sent_packets.rs
-+++ b/quinn-proto/src/connection/sent_packets.rs
-@@ -53,6 +53,10 @@
-         range: impl RangeBounds<u64>,
-     ) -> impl Iterator<Item = (u64, &SentPacket)> + '_ {
-         self.packets.range(range).map(|(&pn, packet)| (pn, packet))
-+    }
-+
-+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut SentPacket)> {
-+        self.packets.iter_mut().map(|(&pn, packet)| (pn, packet))
-     }
-
-     /// Mutably iterate present entries in increasing packet-number order.
 diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.rs
+index 8353df3eb88e5224baa837e03e55673914b072a5..3e400669092cb4f774c615212eaf8c24aac49d42 100644
 --- a/quinn-proto/src/connection/mod.rs
 +++ b/quinn-proto/src/connection/mod.rs
-@@ -157,6 +157,13 @@
+@@ -157,6 +157,13 @@ pub struct Connection {
      zero_rtt_enabled: bool,
      /// Set if 0-RTT is supported, then cleared when no longer needed.
      zero_rtt_crypto: Option<ZeroRttCrypto>,
@@ -178,7 +100,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
      key_phase: bool,
      /// How many packets are in the current key phase. Used only for `Data` space.
      key_phase_size: u64,
-@@ -189,6 +196,8 @@
+@@ -189,6 +196,8 @@ pub struct Connection {
      accepted_0rtt: bool,
      /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
      permit_idle_reset: bool,
@@ -187,7 +109,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
      /// Negotiated idle timeout
      idle_timeout: Option<Duration>,
      /// The time we send next bundled ACK
-@@ -303,6 +312,9 @@
+@@ -305,6 +314,9 @@ impl Connection {
              side: connection_side,
              zero_rtt_enabled: false,
              zero_rtt_crypto: None,
@@ -197,7 +119,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
              key_phase: false,
              // A small initial key phase size ensures peers that don't handle key updates correctly
              // fail sooner rather than later. It's okay for both peers to do this, as the first one
-@@ -325,6 +337,7 @@
+@@ -327,6 +339,7 @@ impl Connection {
              next_crypto: None,
              accepted_0rtt: false,
              permit_idle_reset: true,
@@ -205,10 +127,10 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
              idle_timeout: match config.max_idle_timeout {
                  None | Some(VarInt(0)) => None,
                  Some(dur) => Some(Duration::from_millis(dur.0)),
-@@ -954,6 +967,22 @@
+@@ -955,6 +968,22 @@ impl Connection {
              );
              pad_datagram |= sent.requires_padding;
-
+ 
 +            // Pad before encryption. An ACK, FIN-only frame or probe must not
 +            // consume the first application write after a quiet period.
 +            if let Some(interval) = self.config.idle_padding_interval
@@ -228,12 +150,10 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
              if sent.largest_acked.is_some() {
                  self.spaces[space_id].pending_acks.acks_sent();
                  self.timers.stop(Timer::MaxAckDelay);
-@@ -994,6 +1023,21 @@
-                 now,
-                 self.orig_rem_cid,
+@@ -997,6 +1026,21 @@ impl Connection {
              );
-+        }
-+
+         }
+ 
 +        // Arm only after packet tracking, including when delay is zero.
 +        if self.side.is_server()
 +            && self.has_0rtt()
@@ -247,10 +167,12 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
 +            && let Some(deadline) = now.checked_add(delay)
 +        {
 +            self.timers.set(Timer::HandshakeCopy, deadline);
-         }
-
++        }
++
          self.app_limited = buf.is_empty() && !send_blocked;
-@@ -1258,6 +1302,8 @@
+         if self.app_limited {
+             self.path
+@@ -1268,6 +1312,8 @@ impl Connection {
              self.timers.stop(timer);
              trace!(timer = ?timer, "timeout");
              match timer {
@@ -259,10 +181,10 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
                  Timer::Close => {
                      self.state = State::Drained;
                      self.endpoint_events.push_back(EndpointEventInner::Drained);
-@@ -1750,6 +1796,24 @@
+@@ -1760,6 +1806,24 @@ impl Connection {
              );
          }
-
+ 
 +        if space != SpaceId::Data && !self.repeated_ranges.is_empty() {
 +            let state = &mut self.spaces[space];
 +            self.repeated_ranges.retain(|(id, original, range)| {
@@ -284,10 +206,10 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
          // Update state for confirmed delivery of frames
          if let Some(retransmits) = info.retransmits.get() {
              for (id, _) in retransmits.reset_stream.iter() {
-@@ -1778,6 +1842,45 @@
+@@ -1788,6 +1852,45 @@ impl Connection {
              .set(Timer::KeyDiscard, start + self.pto(space) * 3);
      }
-
+ 
 +    // RFC 9002 §6.2.3. Use normal packet assembly, pacing and amplification
 +    // accounting. Never enqueue STREAM, DATAGRAM or application-space CRYPTO.
 +    fn repeat_handshake_crypto(&mut self) {
@@ -330,7 +252,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
      fn on_loss_detection_timeout(&mut self, now: Instant) {
          if let Some((_, pn_space)) = self.loss_time_and_space() {
              // Time threshold loss Detection
-@@ -1807,6 +1910,31 @@
+@@ -1817,6 +1920,31 @@ impl Connection {
              // Conventional loss probe
              _ => 2,
          };
@@ -362,7 +284,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
          self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
          self.pto_count = self.pto_count.saturating_add(1);
          self.set_loss_detection_timer(now);
-@@ -2087,6 +2215,7 @@
+@@ -2098,6 +2226,7 @@ impl Connection {
          is_1rtt: bool,
      ) {
          self.total_authed_packets += 1;
@@ -370,7 +292,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
          self.reset_keep_alive(now);
          self.reset_idle_timeout(now, space_id);
          self.permit_idle_reset = true;
-@@ -2361,6 +2490,11 @@
+@@ -2373,6 +2502,11 @@ impl Connection {
      fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
          debug_assert!(space_id != SpaceId::Data);
          trace!("discarding {:?} keys", space_id);
@@ -382,15 +304,10 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
          if space_id == SpaceId::Initial {
              // No longer needed
              if let ConnectionSide::Client { token, .. } = &mut self.side {
-@@ -2412,6 +2546,124 @@
-     }
-
-     fn handle_decode(
-+        &mut self,
-+        now: Instant,
-+        remote: SocketAddr,
-+        ecn: Option<EcnCodepoint>,
-+        partial_decode: PartialDecode,
+@@ -2429,9 +2563,129 @@ impl Connection {
+         remote: SocketAddr,
+         ecn: Option<EcnCodepoint>,
+         partial_decode: PartialDecode,
 +    ) {
 +        if self.is_handshaking() && remote == self.path.remote {
 +            // A separate 0-RTT packet can overtake the last Initial carrying
@@ -504,19 +421,29 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
 +    }
 +
 +    fn decode_received(
-         &mut self,
-         now: Instant,
-         remote: SocketAddr,
-@@ -2723,6 +2975,8 @@
++        &mut self,
++        now: Instant,
++        remote: SocketAddr,
++        ecn: Option<EcnCodepoint>,
++        partial_decode: PartialDecode,
+     ) {
+         // Keep packets that a reordered server flight brings ahead of their keys
++        // Resumed clients use the bounded pending_keys queue above exclusively.
+         if self.side.is_client()
++            && !self.has_0rtt()
+             && partial_decode
+                 .space()
+                 .is_some_and(|space| space > self.highest_space)
+@@ -2759,6 +3013,8 @@ impl Connection {
                  }
-
+ 
                  trace!("retrying with CID {}", rem_cid);
 +                self.pending_keys = Vec::new();
 +                self.timers.stop(Timer::KeyWait);
                  let client_hello = state.client_hello.take().unwrap();
                  self.retry_src_cid = Some(rem_cid);
                  self.rem_cids.update_initial_cid(rem_cid);
-@@ -2930,6 +3184,7 @@
+@@ -2966,6 +3222,7 @@ impl Connection {
          debug_assert_ne!(packet.header.space(), SpaceId::Data);
          let payload_len = packet.payload.len();
          let mut ack_eliciting = false;
@@ -524,7 +451,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
          for result in frame::Iter::new(packet.payload.freeze())? {
              let frame = result?;
              let span = match frame {
-@@ -2946,6 +3201,11 @@
+@@ -2982,6 +3239,11 @@ impl Connection {
              match frame {
                  Frame::Padding | Frame::Ping => {}
                  Frame::Crypto(frame) => {
@@ -536,10 +463,10 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
                      self.read_crypto(packet.header.space(), &frame, payload_len)?;
                  }
                  Frame::Ack(ack) => {
-@@ -2975,6 +3235,10 @@
+@@ -3011,6 +3273,10 @@ impl Connection {
                  .set_immediate_ack_required();
          }
-
+ 
 +        // Apply all ACK frames first, even when they follow CRYPTO.
 +        if self.config.fast_handshake_recovery && duplicate_initial {
 +            self.repeat_handshake_crypto();
@@ -547,7 +474,7 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
          self.write_crypto();
          Ok(())
      }
-@@ -3608,6 +3872,7 @@
+@@ -3641,6 +3907,7 @@ impl Connection {
                  false => break,
              }
          }
@@ -555,26 +482,42 @@ diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.
          if self.datagrams.send_blocked && sent_datagrams {
              self.events.push_back(Event::DatagramsUnblocked);
              self.datagrams.send_blocked = false;
-@@ -3735,6 +4000,7 @@
-
+@@ -3768,6 +4035,7 @@ impl Connection {
+ 
      fn close_common(&mut self) {
          trace!("connection closed");
 +        self.pending_keys = Vec::new();
          for &timer in &Timer::VALUES {
              self.timers.stop(timer);
          }
-@@ -4376,6 +4642,7 @@
+@@ -4419,6 +4687,7 @@ struct SentFrames {
      /// Whether the packet contains non-retransmittable frames (like datagrams)
      non_retransmits: bool,
      requires_padding: bool,
 +    has_datagram: bool,
  }
-
+ 
  impl SentFrames {
+diff --git a/quinn-proto/src/connection/sent_packets.rs b/quinn-proto/src/connection/sent_packets.rs
+index 8b83ebd07415a1e33039dd789b060d018b4f07c0..9fc3b7aefead24fec217618ad09ce5d6c2f4d818 100644
+--- a/quinn-proto/src/connection/sent_packets.rs
++++ b/quinn-proto/src/connection/sent_packets.rs
+@@ -55,6 +55,10 @@ impl SentPackets {
+         self.packets.range(range).map(|(&pn, packet)| (pn, packet))
+     }
+ 
++    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut SentPacket)> {
++        self.packets.iter_mut().map(|(&pn, packet)| (pn, packet))
++    }
++
+     /// Mutably iterate present entries in increasing packet-number order.
+     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> + '_ {
+         self.packets.values_mut()
 diff --git a/quinn-proto/src/connection/timer.rs b/quinn-proto/src/connection/timer.rs
+index 566652d0da83cf2b15a819b58d5c966af06b1da5..8be64624593deab588b1a053e07b6476616d2ecb 100644
 --- a/quinn-proto/src/connection/timer.rs
 +++ b/quinn-proto/src/connection/timer.rs
-@@ -20,10 +20,14 @@
+@@ -20,10 +20,14 @@ pub(crate) enum Timer {
      PushNewCid = 7,
      /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
      MaxAckDelay = 8,
@@ -583,14 +526,14 @@ diff --git a/quinn-proto/src/connection/timer.rs b/quinn-proto/src/connection/ti
 +    /// Optional one-shot server handshake redundancy on resumption.
 +    HandshakeCopy = 10,
  }
-
+ 
  impl Timer {
 -    pub(crate) const VALUES: [Self; 9] = [
 +    pub(crate) const VALUES: [Self; 11] = [
          Self::LossDetection,
          Self::Idle,
          Self::Close,
-@@ -33,13 +37,15 @@
+@@ -33,13 +37,15 @@ impl Timer {
          Self::Pacing,
          Self::PushNewCid,
          Self::MaxAckDelay,
@@ -598,40 +541,106 @@ diff --git a/quinn-proto/src/connection/timer.rs b/quinn-proto/src/connection/ti
 +        Self::HandshakeCopy,
      ];
  }
-
+ 
  /// A table of data associated with each distinct kind of `Timer`
  #[derive(Debug, Copy, Clone, Default)]
  pub(crate) struct TimerTable {
 -    data: [Option<Instant>; 10],
 +    data: [Option<Instant>; 11],
  }
-
+ 
  impl TimerTable {
-diff --git a/quinn-proto/src/packet.rs b/quinn-proto/src/packet.rs
---- a/quinn-proto/src/packet.rs
-+++ b/quinn-proto/src/packet.rs
-@@ -60,6 +60,12 @@
-     /// The underlying partially-decoded packet data
-     pub(crate) fn data(&self) -> &[u8] {
-         self.buf.get_ref()
+diff --git a/quinn-proto/src/crypto.rs b/quinn-proto/src/crypto.rs
+index f221b93878f7f6cf370f2c33e0c2903c4490d7d6..5a1a21b06745ee1fd7682ddd12f825eb176954a2 100644
+--- a/quinn-proto/src/crypto.rs
++++ b/quinn-proto/src/crypto.rs
+@@ -85,6 +85,16 @@ pub trait Session: Send + Sync + 'static {
+     /// Verify the integrity of a retry packet
+     fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool;
+ 
++    /// Derive replayable keying material for 0-RTT. Never falls back to the ordinary exporter.
++    fn export_early_keying_material(
++        &self,
++        _output: &mut [u8],
++        _label: &[u8],
++        _context: &[u8],
++    ) -> Result<(), ExportEarlyKeyingMaterialError> {
++        Err(ExportEarlyKeyingMaterialError::Unavailable)
 +    }
 +
+     /// Fill `output` with `output.len()` bytes of keying material derived
+     /// from the [Session]'s secrets, using `label` and `context` for domain
+     /// separation.
+@@ -187,6 +197,17 @@ pub trait HmacKey: Send + Sync {
+     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError>;
+ }
+ 
++/// Error returned by [Session::export_early_keying_material].
++#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
++pub enum ExportEarlyKeyingMaterialError {
++    /// No 0-RTT keys are available or the crypto backend lacks early export support.
++    #[error("early exporter unavailable")]
++    Unavailable,
++    /// The backend rejected the exporter parameters.
++    #[error("early keying material derivation failed")]
++    DerivationFailed,
++}
++
+ /// Error returned by [Session::export_keying_material].
+ ///
+ /// This error occurs if the requested output length is too large.
+diff --git a/quinn-proto/src/crypto/rustls.rs b/quinn-proto/src/crypto/rustls.rs
+index add91e63b87e01af04e612023c34a516626499b4..2b1d82c2e9dee4785d052f8ef5288032b5bdbb6e 100644
+--- a/quinn-proto/src/crypto/rustls.rs
++++ b/quinn-proto/src/crypto/rustls.rs
+@@ -208,6 +208,22 @@ impl crypto::Session for TlsSession {
+         key.open_in_place(nonce, aead::Aad::from(aad), tag).is_ok()
+     }
+ 
++    fn export_early_keying_material(
++        &self,
++        output: &mut [u8],
++        label: &[u8],
++        context: &[u8],
++    ) -> Result<(), crypto::ExportEarlyKeyingMaterialError> {
++        use crypto::ExportEarlyKeyingMaterialError as ExportError;
++
++        self.inner
++            .early_exporter()
++            .ok_or(ExportError::Unavailable)?
++            .derive(label, Some(context), output)
++            .map_err(|_| ExportError::DerivationFailed)?;
++        Ok(())
++    }
++
+     fn export_keying_material(
+         &self,
+         output: &mut [u8],
+diff --git a/quinn-proto/src/packet.rs b/quinn-proto/src/packet.rs
+index c923e53866a6edbc2068455719aa0da1920962ba..bb025e316d5bb6a8241334e0c6bc4d3f860706fd 100644
+--- a/quinn-proto/src/packet.rs
++++ b/quinn-proto/src/packet.rs
+@@ -62,6 +62,12 @@ impl PartialDecode {
+         self.buf.get_ref()
+     }
+ 
 +    /// Detach a retained packet from a potentially much larger receive batch.
 +    pub(crate) fn into_compact(mut self) -> Self {
 +        *self.buf.get_mut() = BytesMut::from(self.data());
 +        self
-     }
-
++    }
++
      pub(crate) fn initial_header(&self) -> Option<&ProtectedInitialHeader> {
+         self.plain_header.as_initial()
+     }
 diff --git a/quinn-proto/src/tests/mod.rs b/quinn-proto/src/tests/mod.rs
+index 6ed43001f345913ea8c7ed4980d3295508a4374f..bb77a8be3e6e8ef01dea0353646c31d75b14391b 100644
 --- a/quinn-proto/src/tests/mod.rs
 +++ b/quinn-proto/src/tests/mod.rs
-@@ -839,6 +839,505 @@
-     assert_eq!(pair.server_conn_mut(server_ch).bytes_in_flight(), 0);
-     assert!(pair.client_conn_mut(client_ch).using_ecn());
+@@ -884,6 +884,505 @@ fn high_latency_handshake() {
      assert!(pair.server_conn_mut(server_ch).using_ecn());
-+}
-+
+ }
+ 
 +/// Force a fragmented ClientHello under both ring and AWS-LC, then deliver
 +/// standalone 0-RTT packets before the remaining Initial datagrams.
 +fn reordered_zero_rtt(bytes: usize, wait_ms: u64, expire_timer: bool) -> u64 {
@@ -1129,17 +1138,19 @@ diff --git a/quinn-proto/src/tests/mod.rs b/quinn-proto/src/tests/mod.rs
 +    queue(conn);
 +    conn.close(now, VarInt(0), Bytes::new());
 +    assert_eq!(conn.pending_key_count(), 0);
- }
-
++}
++
  #[test]
+ fn zero_rtt_happypath() {
+     let _guard = subscribe();
 diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
-index 628ef3e..0ade3c3 100644
+index 023f8be52a2f0c1d77c3e27c5e91abe3c55ae9b1..8a80fc3b8d78cf459a1e8d01ffc7a3bd3ab020e3 100644
 --- a/quinn/src/connection.rs
 +++ b/quinn/src/connection.rs
-@@ -755,6 +755,35 @@ impl Connection {
+@@ -764,6 +764,35 @@ impl Connection {
              .force_key_update()
      }
-
+ 
 +    /// Whether the server accepted this client's early data.
 +    ///
 +    /// Only meaningful on outgoing connections after [`Self::authenticated`] succeeds.

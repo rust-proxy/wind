@@ -1,0 +1,60 @@
+diff --git a/quinn-proto/Cargo.toml b/quinn-proto/Cargo.toml
+index 9224c5e62ae79d8901480850c4fb7b03c8c366aa..b41753ba422836f95dc32f1ac854b6478944aa51 100644
+--- a/quinn-proto/Cargo.toml
++++ b/quinn-proto/Cargo.toml
+@@ -21,6 +21,7 @@ bloom = ["dep:fastbloom"]
+ # Enable rustls, which also needs `aws-lc-rs` or `ring`; the application supplies the rustls
+ # `CryptoProvider`
+ rustls = ["dep:rustls"]
++rustls-aws-lc-rs = ["rustls", "aws-lc-rs", "rustls/aws-lc-rs"]
+ ring = ["dep:ring"]
+ # Provides `ClientConfig::with_platform_verifier()` convenience method
+ platform-verifier = ["dep:rustls-platform-verifier"]
+diff --git a/quinn-proto/src/tests/mod.rs b/quinn-proto/src/tests/mod.rs
+index bb77a8be3e6e8ef01dea0353646c31d75b14391b..696f478d0c9d8016c7795ec8e559ff28a6cf6d4b 100644
+--- a/quinn-proto/src/tests/mod.rs
++++ b/quinn-proto/src/tests/mod.rs
+@@ -1990,7 +1990,12 @@ pub(crate) fn test_provider() -> CryptoProvider {
+     use rustls::crypto::aws_lc_rs::default_provider;
+     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+     use rustls::crypto::ring::default_provider;
+-    default_provider()
++    // Packet-count tests assume the first ClientHello fits in one Initial.
++    let mut provider = default_provider();
++    provider
++        .kx_groups
++        .sort_by_key(|group| group.name() != rustls::NamedGroup::X25519);
++    provider
+ }
+ 
+ #[test]
+diff --git a/quinn/Cargo.toml b/quinn/Cargo.toml
+index 81acf43f26430c1d324a8c77986f23c1cf4c3705..283f9c760108bd568c53b9305eea6b38b1ea5c88 100644
+--- a/quinn/Cargo.toml
++++ b/quinn/Cargo.toml
+@@ -28,6 +28,7 @@ platform-verifier = ["proto/platform-verifier"]
+ # Enable rustls, which also needs `aws-lc-rs` or `ring`; the application supplies the rustls
+ # `CryptoProvider`
+ rustls = ["dep:rustls", "proto/rustls"]
++rustls-aws-lc-rs = ["rustls", "aws-lc-rs", "rustls/aws-lc-rs"]
+ # Use `ring` for Quinn's own cryptography; this does not select the rustls `CryptoProvider`.
+ # Outside wasm*-unknown-unknown targets, this enables `Endpoint::client` and `Endpoint::server` conveniences.
+ ring = ["proto/ring"]
+diff --git a/quinn/src/tests.rs b/quinn/src/tests.rs
+index c6ba676ba0b71b433b1b8954601f73c0b3f39286..b5689f239fba8332fdf4bb4c58b312e99718ae6f 100755
+--- a/quinn/src/tests.rs
++++ b/quinn/src/tests.rs
+@@ -530,7 +530,12 @@ fn blocking_server_pair(
+     let mut roots = RootCertStore::empty();
+     roots.add(factory.cert.cert.der().clone()).unwrap();
+     let client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+-    let mut client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
++    // Exercise failure during accept, before a fragmented ClientHello would spawn a connection.
++    let mut provider = default_provider();
++    provider
++        .kx_groups
++        .sort_by_key(|group| group.name() != rustls::NamedGroup::X25519);
++    let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider.into())
+         .with_protocol_versions(&[&rustls::version::TLS13])
+         .unwrap()
+         .with_root_certificates(roots)
