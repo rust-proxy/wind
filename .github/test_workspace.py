@@ -55,12 +55,16 @@ class WorkspaceTests(unittest.TestCase):
     def test_release_versions(self):
         version = self.workspace["package"]["version"]
         for name, package in self.packages.items():
-            self.assertEqual(package["version"], version, name)
+            if name.startswith("wind"):
+                self.assertEqual(package["version"], version, name)
+            else:
+                package_manifest = manifest(Path(package["manifest_path"]))["package"]
+                self.assertEqual(package_manifest["version"], package["version"], name)
         for key, dep in self.workspace["dependencies"].items():
             name = dep.get("package", key) if isinstance(dep, dict) else key
             if name in self.packages:
                 self.assertIsInstance(dep, dict, key)
-                self.assertEqual(dep.get("version"), f"={version}", key)
+                self.assertEqual(dep.get("version"), "=" + self.packages[name]["version"], key)
                 self.assertEqual((ROOT / dep["path"] / "Cargo.toml").resolve(), Path(self.packages[name]["manifest_path"]))
 
     def test_bootstrap_scope(self):

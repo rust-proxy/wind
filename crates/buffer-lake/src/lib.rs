@@ -1,6 +1,4 @@
-//! Bounded scratch storage for stream relays. Each direction starts small and
-//! grows independently. The pool limits idle storage only. A miss allocates
-//! immediately so a blocked writer cannot starve another direction.
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -14,9 +14,13 @@ def workspace(tag):
     data = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version=1", "--no-deps"]
     ))
-    members = {p["name"]: p["version"] for p in data["packages"] if p["id"] in data["workspace_members"]}
+    members = {
+        p["name"]: p["version"]
+        for p in data["packages"]
+        if p["id"] in data["workspace_members"] and p["name"].startswith("wind")
+    }
     if not members or {f"v{v}" for v in members.values()} != {tag}:
-        raise SystemExit(f"Tag {tag!r} must match every workspace member version: {members}")
+        raise SystemExit(f"Tag {tag!r} must match every Wind package version: {members}")
     return members
 
 
@@ -46,9 +50,9 @@ def publish(members):
             print("Already published:", ", ".join(done), flush=True)
         if len(done) == len(members):
             return
-        command = ["cargo", "publish", "--workspace", "--locked", "--registry", "crates-io", "--no-verify"]
+        command = ["cargo", "publish", "--locked", "--registry", "crates-io", "--no-verify"]
         result = subprocess.run(
-            command + [f"--exclude={name}" for name in done],
+            command + [f"--package={name}" for name in members if name not in done],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         print(result.stdout, flush=True)

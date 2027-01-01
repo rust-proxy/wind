@@ -297,7 +297,9 @@ For AI-assisted code, configuration, build scripts or substantial documentation,
 
 ## Publishing the workspace
 
-Pushing a `v<workspace version>` tag publishes all workspace crates to crates.io after the CI build succeeds. Configure the repository's `CARGO_REGISTRY_TOKEN` Actions secret with permission to create and update crates. Before tagging, update `workspace.package.version` and the exact internal dependency versions in the root `Cargo.toml`, refresh `Cargo.lock` and verify the archives with `cargo package --workspace --locked --registry crates-io`.
+Pushing a `v<workspace version>` tag publishes packages whose names start with `wind` to crates.io after the CI build succeeds. Configure the repository's `CARGO_REGISTRY_TOKEN` Actions secret with permission to create and update crates. Before tagging, update `workspace.package.version` and the exact Wind dependency versions in the root `Cargo.toml`, refresh `Cargo.lock` and verify the archives with `cargo package --workspace --locked --registry crates-io`.
+
+[buffer-lake](crates/buffer-lake/README.md) has its own version in `crates/buffer-lake/Cargo.toml`. When releasing it, update its exact dependency pin in the root manifest and refresh `Cargo.lock`. Publish it independently before tagging a Wind release that requires the new version.
 
 The job skips versions already on crates.io and retries rate-limited uploads when the registry supplies a retry time. [Fork releases](patches/README.md) run separately.
 

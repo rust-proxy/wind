@@ -12,13 +12,14 @@ class PublicationTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("builtins.print"))
 
-    def test_every_member_must_match_tag(self):
+    def test_only_wind_packages_follow_the_tag(self):
         members = [{"id": name, "name": name, "version": "1.2.3"} for name in ("wind", "wind-core")]
+        members.append({"id": "buffer-lake", "name": "buffer-lake", "version": "0.6.2"})
         with patch("subprocess.check_output") as metadata:
-            metadata.return_value = json.dumps({"packages": members, "workspace_members": ["wind", "wind-core"]})
+            metadata.return_value = json.dumps({"packages": members, "workspace_members": [p["id"] for p in members]})
             self.assertEqual(release.workspace("v1.2.3"), {"wind": "1.2.3", "wind-core": "1.2.3"})
             members[1]["version"] = "1.2.2"
-            metadata.return_value = json.dumps({"packages": members, "workspace_members": ["wind", "wind-core"]})
+            metadata.return_value = json.dumps({"packages": members, "workspace_members": [p["id"] for p in members]})
             with self.assertRaises(SystemExit):
                 release.workspace("v1.2.3")
 
@@ -43,8 +44,12 @@ class PublicationTests(unittest.TestCase):
         run.side_effect = [CompletedProcess([], 101, message), CompletedProcess([], 0, "done")]
         release.publish({"wind": "1.2.3", "wind-core": "1.2.3"})
         sleep.assert_called_once_with(605)
-        self.assertNotIn("--exclude=wind-core", run.call_args_list[0].args[0])
-        self.assertIn("--exclude=wind-core", run.call_args_list[1].args[0])
+        first, retry = (call.args[0] for call in run.call_args_list)
+        for command in (first, retry):
+            self.assertNotIn("--workspace", command)
+            self.assertIn("--package=wind", command)
+        self.assertIn("--package=wind-core", first)
+        self.assertNotIn("--package=wind-core", retry)
 
     @patch("subprocess.run")
     def test_completed_release_is_a_noop_and_other_errors_fail(self, run):
