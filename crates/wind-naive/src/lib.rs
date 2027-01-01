@@ -15,10 +15,11 @@ use libcronet::{
 	AsyncNaiveConn,
 	naive_client::{NaiveClient, NaiveClientConfig, QuicCongestionControl as CronetCongestionControl},
 };
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::info;
 use wind_core::{
 	Outbound, RoutedFlow,
+	io::copy_flushed,
 	tcp::{AbstractTcpStream, DuplexStream},
 	udp::{DatagramReceiver, UdpPacket, UdpStream},
 };
@@ -282,30 +283,12 @@ async fn write_to_tunnel(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) ->
 }
 
 async fn relay_tcp(local: &mut impl DuplexStream, tunnel: &mut impl DuplexStream) -> io::Result<()> {
-	let (mut local_read, mut local_write) = tokio::io::split(local);
-	let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
-	let upload = async {
-		let mut buf = vec![0; RELAY_CHUNK];
-		loop {
-			let n = local_read.read(&mut buf).await?;
-			if n == 0 {
-				return tokio::time::timeout(CRONET_TIMEOUT, tunnel_write.shutdown()).await?;
-			}
-			write_to_tunnel(&mut tunnel_write, &buf[..n]).await?;
-		}
-	};
-	let download = async {
-		let mut buf = vec![0; RELAY_CHUNK];
-		loop {
-			let n = tunnel_read.read(&mut buf).await?;
-			if n == 0 {
-				return local_write.shutdown().await;
-			}
-			local_write.write_all(&buf[..n]).await?;
-			local_write.flush().await?;
-		}
-	};
-	tokio::try_join!(upload, download)?;
+	let (local_read, local_write) = tokio::io::split(local);
+	let (tunnel_read, tunnel_write) = tokio::io::split(tunnel);
+	tokio::try_join!(
+		copy_flushed(local_read, tunnel_write, RELAY_CHUNK, Some(CRONET_TIMEOUT)),
+		copy_flushed(tunnel_read, local_write, RELAY_CHUNK, None),
+	)?;
 	Ok(())
 }
 
@@ -464,7 +447,7 @@ mod library_tests;
 
 #[cfg(test)]
 mod tests {
-	use tokio::sync::mpsc;
+	use tokio::{io::AsyncReadExt, sync::mpsc};
 
 	use super::*;
 

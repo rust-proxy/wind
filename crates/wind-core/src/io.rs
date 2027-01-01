@@ -2,29 +2,33 @@ use std::{
 	future::{Future, poll_fn},
 	io,
 	pin::Pin,
+	sync::LazyLock,
 	task::{Context, Poll},
 	time::Duration,
 };
 
 use tokio::{
-	io::{AsyncRead, AsyncWrite, ReadBuf},
+	io::{AsyncRead, AsyncWrite},
 	time::{Instant, Sleep},
 };
+use tokio_util::io::poll_read_buf;
 
 use crate::tcp::DuplexStream;
 
-/// Per-direction copy buffer size. 64 KiB keeps enough bytes in flight over
-/// high bandwidth-delay-product links (a QUIC tunnel to a distant peer).
-const BUFFER_SIZE: usize = 64 * 1024;
+static BUFFERS: LazyLock<buffer_lake::Pool> = LazyLock::new(buffer_lake::Pool::default);
+
 /// Drain already-ready I/O without letting a busy stream monopolize its worker.
 const STEPS_PER_POLL: usize = 8;
 
 mod direction;
+mod flushed;
 mod half_close;
 use direction::{CopyDirection, Endpoints, Fault};
+pub use flushed::copy_flushed;
 use half_close::{Clock, ClockPoll, HalfCloseTimer};
 
-struct TokioEndpoints<'io, 'task, R: ?Sized, W: ?Sized> {
+struct TokioEndpoints<'io, 'task, 'pool, R: ?Sized, W: ?Sized> {
+	buffers: &'io mut buffer_lake::Direction<'pool>,
 	reader: &'io mut R,
 	writer: &'io mut W,
 	cx: &'io mut Context<'task>,
@@ -37,12 +41,14 @@ fn completed<T>(poll: Poll<T>) -> Option<T> {
 	}
 }
 
-impl<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite + Unpin + ?Sized> Endpoints for TokioEndpoints<'_, '_, R, W> {
+impl<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite + Unpin + ?Sized> Endpoints for TokioEndpoints<'_, '_, '_, R, W> {
 	type Error = io::Error;
 
-	fn read(&mut self, buf: &mut [u8]) -> Option<io::Result<usize>> {
-		let mut buf = ReadBuf::new(buf);
-		completed(Pin::new(&mut *self.reader).poll_read(self.cx, &mut buf)).map(|result| result.map(|()| buf.filled().len()))
+	fn read(&mut self, buf: &mut Vec<u8>, written: usize) -> Option<io::Result<usize>> {
+		// poll_read_buf treats spare capacity as uninitialized and advances
+		// the vector by exactly the filled prefix, even on a pool hit.
+		self.buffers.prepare_spare(buf, written);
+		completed(poll_read_buf(Pin::new(&mut *self.reader), self.cx, buf))
 	}
 
 	fn write(&mut self, buf: &[u8]) -> Option<io::Result<usize>> {
@@ -106,57 +112,82 @@ where
 	A: DuplexStream + ?Sized,
 	B: DuplexStream + ?Sized,
 {
-	let mut a2b = CopyDirection::new(vec![0; BUFFER_SIZE]);
-	let mut b2a = CopyDirection::new(vec![0; BUFFER_SIZE]);
+	copy_with_pool(a, b, half_close_timeout, &BUFFERS).await
+}
+
+async fn copy_with_pool<A: DuplexStream + ?Sized, B: DuplexStream + ?Sized>(
+	a: &mut A,
+	b: &mut B,
+	half_close_timeout: Duration,
+	pool: &buffer_lake::Pool,
+) -> (usize, usize, Option<io::Error>) {
+	let (mut upload, mut download) = (pool.direction(), pool.direction());
+	let mut a2b = CopyDirection::new();
+	let mut b2a = CopyDirection::new();
 	let mut last_err = None;
 	let mut reaper = HalfCloseTimer::new(half_close_timeout.is_zero());
 
 	poll_fn(|cx| {
-		for _ in 0..STEPS_PER_POLL {
-			let forward = a2b.poll_step(
-				&mut TokioEndpoints {
-					reader: a,
-					writer: b,
-					cx,
-				},
-				&mut last_err,
-			);
-			let progress = match forward.and_then(|forward| {
-				b2a.poll_step(
+		let mut active = (false, false);
+		let result = 'poll: {
+			for _ in 0..STEPS_PER_POLL {
+				let forward = a2b.poll_step(
 					&mut TokioEndpoints {
-						reader: b,
-						writer: a,
+						buffers: &mut upload,
+						reader: a,
+						writer: b,
 						cx,
 					},
 					&mut last_err,
-				)
-				.map(|backward| forward || backward)
-			}) {
-				Ok(progress) => progress,
-				Err(error) => {
-					last_err = Some(error);
-					return Poll::Ready(());
+				);
+				active = match forward.and_then(|forward| {
+					b2a.poll_step(
+						&mut TokioEndpoints {
+							buffers: &mut download,
+							reader: b,
+							writer: a,
+							cx,
+						},
+						&mut last_err,
+					)
+					.map(|backward| (forward, backward))
+				}) {
+					Ok(progress) => progress,
+					Err(error) => {
+						last_err = Some(error);
+						break 'poll Poll::Ready(());
+					}
+				};
+				let progress = active.0 || active.1;
+				if a2b.is_done() && b2a.is_done() {
+					break 'poll Poll::Ready(());
 				}
-			};
-			if a2b.is_done() && b2a.is_done() {
-				return Poll::Ready(());
-			}
 
-			// Keep the reaper active while a FIN is pending too: shutdown can
-			// encounter backpressure just like a write.
-			let mut clock = ClockPoll::new(TokioClock {
-				timeout: half_close_timeout,
-				cx,
-			});
-			if reaper.expired(&mut clock, a2b.read_ended() || b2a.read_ended(), progress) {
-				return Poll::Ready(());
+				// Keep the reaper active while a FIN is pending too: shutdown
+				// can encounter backpressure just like a write.
+				let mut clock = ClockPoll::new(TokioClock {
+					timeout: half_close_timeout,
+					cx,
+				});
+				if reaper.expired(&mut clock, a2b.read_ended() || b2a.read_ended(), progress) {
+					break 'poll Poll::Ready(());
+				}
+				if !progress {
+					break 'poll Poll::Pending;
+				}
 			}
-			if !progress {
-				return Poll::Pending;
-			}
+			cx.waker().wake_by_ref();
+			Poll::Pending
+		};
+		// A cooperative yield is not an idle wait. Keep only the direction
+		// still making progress. take_spare protects any pending write.
+		if result.is_ready() || !active.0 || a2b.read_ended() {
+			upload.recycle(a2b.take_spare());
 		}
-		cx.waker().wake_by_ref();
-		Poll::Pending
+		if result.is_ready() || !active.1 || b2a.read_ended() {
+			download.recycle(b2a.take_spare());
+		}
+		result
 	})
 	.await;
 
@@ -165,9 +196,157 @@ where
 
 #[cfg(test)]
 mod tests {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 	use super::*;
+
+	#[test]
+	fn cooperative_yield_keeps_only_the_busy_direction_until_idle() {
+		use buffer_lake::{Pool, SMALL};
+
+		let pool = Pool::new(2, 1);
+		let mut a = TestStream {
+			input: &[1; SMALL * STEPS_PER_POLL],
+			read_end: ReadEnd::Pending,
+			..Default::default()
+		};
+		let mut b = TestStream {
+			read_end: ReadEnd::Pending,
+			..Default::default()
+		};
+		let mut relay = std::pin::pin!(copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
+		let mut cx = Context::from_waker(std::task::Waker::noop());
+		assert!(relay.as_mut().poll(&mut cx).is_pending());
+		assert_eq!(pool.idle_bytes(), SMALL);
+		assert!(relay.as_mut().poll(&mut cx).is_pending());
+		assert_eq!(pool.idle_bytes(), 2 * SMALL);
+	}
+
+	#[test]
+	fn recycled_storage_exposes_only_the_current_filled_prefix() {
+		use buffer_lake::{Pool, SMALL};
+
+		struct Inspect {
+			pending: bool,
+		}
+		impl AsyncRead for Inspect {
+			fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+				assert_eq!(buf.remaining(), SMALL);
+				assert!(buf.initialized().is_empty());
+				buf.initialize_unfilled_to(32).fill(1);
+				if self.pending {
+					self.pending = false;
+					return Poll::Pending;
+				}
+				buf.put_slice(b"ok");
+				Poll::Ready(Ok(()))
+			}
+		}
+		let pool = Pool::new(1, 1);
+		pool.direction().recycle(vec![7; SMALL]);
+		let mut buf = Vec::new();
+		let mut endpoints = TokioEndpoints {
+			buffers: &mut pool.direction(),
+			reader: &mut Inspect { pending: true },
+			writer: &mut tokio::io::sink(),
+			cx: &mut Context::from_waker(std::task::Waker::noop()),
+		};
+		assert!(endpoints.read(&mut buf, 0).is_none());
+		assert!(buf.is_empty());
+		endpoints.buffers.recycle(std::mem::take(&mut buf));
+		for _ in 0..2 {
+			assert_eq!(endpoints.read(&mut buf, 0).unwrap().unwrap(), 2);
+			assert_eq!(buf, b"ok");
+		}
+	}
+
+	#[tokio::test]
+	async fn idle_releases_both_buffers_but_a_short_write_keeps_its_suffix() {
+		use buffer_lake::{Pool, SMALL};
+
+		let pool = Pool::new(2, 1);
+		let (mut client, mut a) = tokio::io::duplex(16);
+		let (mut b, mut server) = tokio::io::duplex(2);
+		let mut relay = std::pin::pin!(copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
+		let mut cx = Context::from_waker(std::task::Waker::noop());
+		assert!(relay.as_mut().poll(&mut cx).is_pending());
+		assert_eq!(pool.idle_bytes(), 2 * SMALL);
+
+		client.write_all(b"abcd").await.unwrap();
+		assert!(relay.as_mut().poll(&mut cx).is_pending());
+		assert_eq!(pool.idle_bytes(), SMALL);
+		let mut bytes = [0; 2];
+		server.read_exact(&mut bytes).await.unwrap();
+		assert_eq!(&bytes, b"ab");
+
+		assert!(relay.as_mut().poll(&mut cx).is_pending());
+		assert_eq!(pool.idle_bytes(), 2 * SMALL);
+		server.read_exact(&mut bytes).await.unwrap();
+		assert_eq!(&bytes, b"cd");
+
+		server.write_all(b"ok").await.unwrap();
+		client.shutdown().await.unwrap();
+		server.shutdown().await.unwrap();
+		let (up, down, err) = relay.await;
+		assert!(err.is_none());
+		assert_eq!((up, down), (4, 2));
+		client.read_exact(&mut bytes).await.unwrap();
+		assert_eq!(&bytes, b"ok");
+		assert_eq!(pool.idle_bytes(), 2 * SMALL);
+	}
+
+	#[tokio::test]
+	async fn bulk_transfer_grows_only_the_busy_direction_and_preserves_bytes() {
+		use buffer_lake::{GROW_AFTER, LARGE, Pool, SMALL};
+
+		let pool = Pool::new(2, 2);
+		let payload: Vec<u8> = (0..GROW_AFTER + LARGE + 17).map(|i| (i % 251) as u8).collect();
+		let (mut client, mut a) = tokio::io::duplex(payload.len());
+		let (mut b, mut server) = tokio::io::duplex(payload.len());
+		client.write_all(&payload).await.unwrap();
+		client.shutdown().await.unwrap();
+		server.shutdown().await.unwrap();
+		let (up, down, err) = copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool).await;
+		assert!(err.is_none());
+		assert_eq!((up, down), (payload.len(), 0));
+		assert_eq!(pool.idle_bytes(), 2 * SMALL + LARGE);
+		let mut received = Vec::new();
+		server.read_to_end(&mut received).await.unwrap();
+		assert_eq!(received, payload);
+	}
+
+	#[tokio::test]
+	async fn first_write_after_an_idle_bulk_transfer_holds_only_a_small_buffer() {
+		use buffer_lake::{GROW_AFTER, LARGE, Pool, SMALL};
+
+		let pool = Pool::new(2, 2);
+		let bytes = vec![7; GROW_AFTER + LARGE];
+		let (mut client, mut a) = tokio::io::duplex(bytes.len());
+		let (mut b, mut server) = tokio::io::duplex(bytes.len());
+		let mut relay = std::pin::pin!(copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
+		let mut cx = Context::from_waker(std::task::Waker::noop());
+		client.write_all(&bytes).await.unwrap();
+		// Drain the burst across cooperative yields until the reader parks.
+		for _ in 0..=GROW_AFTER / SMALL / STEPS_PER_POLL {
+			assert!(relay.as_mut().poll(&mut cx).is_pending());
+		}
+		assert_eq!(pool.idle_bytes(), 2 * SMALL + LARGE);
+
+		// The server's input is full. The blocked byte must leave the large
+		// allocation in the pool while retaining its own small allocation.
+		client.write_all(b"x").await.unwrap();
+		assert!(relay.as_mut().poll(&mut cx).is_pending());
+		assert_eq!(pool.idle_bytes(), SMALL + LARGE);
+		let mut received = vec![0; bytes.len()];
+		server.read_exact(&mut received).await.unwrap();
+		assert_eq!(received, bytes);
+		client.shutdown().await.unwrap();
+		server.shutdown().await.unwrap();
+		let (up, down, err) = relay.await;
+		assert!(err.is_none());
+		assert_eq!((up, down), (bytes.len() + 1, 0));
+		assert_eq!(server.read_u8().await.unwrap(), b'x');
+	}
 
 	#[tokio::test]
 	async fn relay_accepts_tcp_trait_objects() {
@@ -190,7 +369,7 @@ mod tests {
 		let (mut b, mut target) = tokio::io::duplex(64);
 		let (mut client_read, mut client_write) = tokio::io::split(client);
 		let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-		let request = vec![1; BUFFER_SIZE * 2 + 17];
+		let request = vec![1; buffer_lake::LARGE * 2 + 17];
 		let reply = [2; 128];
 
 		let relay = async {

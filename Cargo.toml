@@ -15,6 +15,7 @@ readme = "README.md"
 license = "MPL-2.0"
 
 [workspace.dependencies]
+buffer-lake = { path = "crates/buffer-lake", version = "=0.6.1" }
 wind-acl = { path = "crates/wind-acl", version = "=0.6.1" }
 wind-base = { path = "crates/wind-base", version = "=0.6.1" }
 wind-core = { path = "crates/wind-core", version = "=0.6.1" }

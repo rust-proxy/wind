@@ -7,12 +7,11 @@ verus! {
 
 pub(super) enum Fault { ZeroWrite, InvalidCount }
 
-// None means Pending. Reads initialize the indicated prefix of the supplied
-// buffer; writes acknowledge the indicated prefix of the offered slice.
+// None means Pending. Reads may replace drained storage and expose exactly the filled bytes.
+// Successful writes acknowledge the indicated prefix of the offered slice.
 pub(super) trait Endpoints {
     type Error;
-    fn read(&mut self, buf: &mut [u8]) -> Option<Result<usize, Self::Error>>
-        ensures final(buf)@.len() == old(buf)@.len();
+    fn read(&mut self, buf: &mut Vec<u8>, written: usize) -> Option<Result<usize, Self::Error>>;
     fn write(&mut self, buf: &[u8]) -> Option<Result<usize, Self::Error>>;
     fn shutdown(&mut self) -> Option<Result<(), Self::Error>>;
     fn fault(kind: Fault) -> Self::Error;
@@ -56,14 +55,27 @@ fn advance_count(count: usize, n: usize, Ghost(total): Ghost<nat>) -> (next: usi
 }
 
 impl CopyDirection {
-    pub(super) fn new(buffer: Vec<u8>) -> (d: Self)
-        requires buffer.len()>0,
+    pub(super) fn new() -> (d: Self)
         ensures d.valid(), d.initial(),
     {
         Self {
-            buffer, phase: Phase::Reading, transferred: 0,
+            buffer: Vec::new(), phase: Phase::Reading, transferred: 0,
             read: Ghost(Seq::empty()), written: Ghost(Seq::empty()), eof: Ghost(false),
             events: Ghost(Events { read: None, write: None, shutdown_ready: None }),
+        }
+    }
+
+    // Only Writing owns an unwritten suffix. Never lend that storage to another stream.
+    pub(super) fn take_spare(&mut self) -> (spare: Vec<u8>)
+        requires old(self).valid(),
+        ensures final(self).valid(), Self::released(*old(self), *final(self), spare),
+    {
+        if matches!(self.phase, Phase::Writing { .. }) {
+            Vec::new()
+        } else {
+            let mut spare = Vec::new();
+            core::mem::swap(&mut self.buffer, &mut spare);
+            spare
         }
     }
 
@@ -99,13 +111,13 @@ impl CopyDirection {
         self.events = Ghost(Events { read: None, write: None, shutdown_ready: None });
         let mut progress = false;
         if matches!(self.phase, Phase::Reading) {
-            let poll = io.read(self.buffer.as_mut_slice());
+            let poll = io.read(&mut self.buffer, self.transferred);
             let length = match poll {
                 None => return Ok(false),
                 Some(Err(e)) => return Err(e),
                 Some(Ok(n)) => n,
             };
-            if length > self.buffer.len() { return Err(I::fault(Fault::InvalidCount)); }
+            if length != self.buffer.len() { return Err(I::fault(Fault::InvalidCount)); }
             let ghost bytes = self.buffer@[..length];
             self.read = Ghost(self.read@ + bytes);
             self.events = Ghost(Events { read: Some(bytes), ..self.events@ });
@@ -159,7 +171,6 @@ impl CopyDirection {
 
 impl CopyDirection {
     pub(super) closed spec fn valid(&self) -> bool {
-        &&& self.buffer.len() > 0
         &&& self.written@.is_prefix_of(self.read@)
         &&& self.transferred == (self.written@.len() as int) % (usize::MAX as int + 1)
         &&& match self.phase {
@@ -168,6 +179,18 @@ impl CopyDirection {
                 !self.eof@ && position < length <= self.buffer.len()
                     && self.read@ == self.written@ + self.buffer@[position..length],
             Phase::ShuttingDown | Phase::Done => self.eof@ && self.written@ == self.read@,
+        }
+    }
+
+    pub(super) closed spec fn released(before: Self, after: Self, spare: Vec<u8>) -> bool {
+        &&& after.phase == before.phase
+        &&& after.read == before.read
+        &&& after.written == before.written
+        &&& after.transferred == before.transferred
+        &&& if before.phase is Writing {
+            after == before && spare.len() == 0
+        } else {
+            after.buffer.len() == 0 && spare == before.buffer
         }
     }
 

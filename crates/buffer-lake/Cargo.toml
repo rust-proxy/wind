@@ -1,0 +1,10 @@
+[package]
+name = "buffer-lake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bounded, reusable buffers for adaptive stream relays"
+
+[dependencies]
+crossbeam-queue = "0.3"

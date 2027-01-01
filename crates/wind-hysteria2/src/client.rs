@@ -5,13 +5,14 @@ use eyre::WrapErr;
 use http::{HeaderValue, Request};
 use quinn_congestions::brutal::BrutalConfig;
 use tokio::{
-	io::{AsyncWriteExt, copy_bidirectional, join},
+	io::{AsyncWriteExt, join},
 	net::lookup_host,
 	sync::Mutex,
 	time::timeout,
 };
 use wind_core::{
 	AppContext, Outbound, RoutedFlow,
+	io::copy_flushed,
 	tcp::AbstractTcpStream,
 	types::TargetAddr,
 	udp::{DatagramReceiver, UdpStream},
@@ -273,11 +274,15 @@ fn server_rx(header: Option<&HeaderValue>) -> Option<u64> {
 }
 
 impl Outbound for Hysteria2Outbound {
-	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, mut local: S) -> eyre::Result<()> {
+	async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, ctx: RoutedFlow, local: S) -> eyre::Result<()> {
 		let relay = async {
 			let session = self.session().await?;
-			let mut remote = session.open_tcp(ctx.forward_target()).await?;
-			copy_bidirectional(&mut local, &mut remote).await?;
+			let (recv, send) = session.open_tcp(ctx.forward_target()).await?.into_inner();
+			let (read, write) = tokio::io::split(local);
+			tokio::try_join!(
+				copy_flushed(read, send, usize::MAX, None),
+				copy_flushed(recv, write, usize::MAX, None),
+			)?;
 			Ok(())
 		};
 		tokio::select! { _ = self.ctx.cancelled() => Ok(()), result = relay => result }

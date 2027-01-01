@@ -16,10 +16,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 vstd = { workspace = true, features = ["alloc"] }
 
 # Wind framework
+buffer-lake.workspace = true
 wind-rule.workspace = true
 
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "time", "net", "signal"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 dashmap = "6"

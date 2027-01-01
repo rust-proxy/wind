@@ -33,7 +33,8 @@ class WorkspaceTests(unittest.TestCase):
             for name, p in self.packages.items()
         }
         self.assertFalse(graph["wind-rule"], graph["wind-rule"])
-        self.assertFalse(graph["wind-core"] - {"wind-rule"}, graph["wind-core"])
+        self.assertFalse(graph["buffer-lake"], graph["buffer-lake"])
+        self.assertEqual(graph["wind-core"], {"wind-rule", "buffer-lake"})
         graphlib.TopologicalSorter(graph).prepare()
 
     def test_optional_backends(self):

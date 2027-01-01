@@ -628,6 +628,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "buffer-lake"
+version = "0.6.1"
+dependencies = [
+ "crossbeam-queue",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1084,6 +1091,15 @@ name = "crossbeam-epoch"
 version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -5878,6 +5894,7 @@ name = "wind-core"
 version = "0.6.1"
 dependencies = [
  "async-trait",
+ "buffer-lake",
  "bytes",
  "bytesize",
  "dashmap",
