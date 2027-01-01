@@ -3722,9 +3722,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-congestions"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0c1e25e69e4602af918020972535c37892e791325d7e6f1062562a9d654d3f3"
+checksum = "09c269631961ec0d192deaf8cb630af752b5687a6afb787c68d50de2200f62b3"
 dependencies = [
  "rand 0.10.4",
  "rand_pcg",
@@ -6055,9 +6055,9 @@ dependencies = [
 
 [[package]]
 name = "wind-quinn"
-version = "0.1.0-0ebaf7e.2"
+version = "0.1.0-72f03d4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49af983ce78ba588be065bb411b7759586df15f1fb420795d49298b877c20d13"
+checksum = "05a3dfec54fadb162d1dc5997dbd579030193b7104bcd192588aa4247abda9ca"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -6075,9 +6075,9 @@ dependencies = [
 
 [[package]]
 name = "wind-quinn-proto"
-version = "0.1.0-0ebaf7e.2"
+version = "0.1.0-72f03d4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a71aaa3e47e3dc206889188a1e4f9f62f360ff364af4f5e3a5a8032a3b342f4"
+checksum = "fe4759aa74c09feb3d9634cc56416b78a09593b1fb0cca067174870e5be9e39e"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -6097,15 +6097,15 @@ dependencies = [
 
 [[package]]
 name = "wind-quinn-udp"
-version = "0.1.0-0ebaf7e.2"
+version = "0.1.0-72f03d4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0006af2391f99a4620c15cc475aad29d95d1c23b745a36abf07a669f3bbaae54"
+checksum = "f08ff3bc0daff88ee34cfa03a435836d45b36d5e0ec0e4fe8d744ea32d2acf3d"
 dependencies = [
  "cfg_aliases",
  "libc",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -33,8 +33,8 @@ aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nas
 rustls-platform-verifier = { package = "wind-rustls-platform-verifier", version = "=0.7.0-1", default-features = false }
 rustls = { package = "wind-rustls", version = "=0.23.48-1", default-features = false, features = ["aws-lc-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.2", default-features = false }
-quinn-congestions = { version = "=0.2.1", default-features = false }
+quinn = { package = "wind-quinn", version = "=0.1.0-72f03d4.3", default-features = false }
+quinn-congestions = { version = "=0.2.2", default-features = false }
 tokio-quiche = { package = "wind-tokio-quiche", version = "=0.23.0-2" }
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
 vest = "=0.2.4"
