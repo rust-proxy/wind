@@ -88,7 +88,7 @@ rustls-platform-verifier = { workspace = true, optional = true }
 # no hyper/rustls plumbing here). Gated behind the `masquerade` feature.
 # reqwest 0.13 renamed the `rustls-tls` feature to `rustls` and now takes roots
 # from `rustls-platform-verifier` (system CA store) instead of `webpki-roots`.
-h3 = { version = "0.0.8", optional = true }
+h3 = { version = "0.0.9", optional = true }
 http = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"], optional = true }
 

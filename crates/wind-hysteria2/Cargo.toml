@@ -21,7 +21,7 @@ vest_lib = { workspace = true, features = ["alloc"] }
 vstd = { workspace = true, features = ["alloc"] }
 bytes = { version = "1", optional = true }
 eyre = { version = "0.6", optional = true }
-h3 = { version = "0.0.8", optional = true }
+h3 = { version = "0.0.9", optional = true }
 http = { version = "1", optional = true }
 quinn-congestions = { workspace = true, optional = true }
 serde = { version = "1", optional = true }
