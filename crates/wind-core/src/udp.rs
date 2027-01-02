@@ -158,7 +158,9 @@ mod tests {
 		let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let dest = receiver.local_addr().unwrap();
 		let mut retained = Vec::new();
-		for size in [60_000, 1, 0] {
+		// Keep the loopback send below the default macOS UDP send limit.
+		let large = if cfg!(target_os = "macos") { 8192 } else { 60_000 };
+		for size in [large, 1, 0] {
 			let mut read = std::pin::pin!(recv_with_pool(&receiver, &pool));
 			assert!(futures_util::poll!(&mut read).is_pending());
 			assert_eq!(pool.idle_bytes(), DATAGRAM_SIZE);
