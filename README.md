@@ -276,6 +276,8 @@ Wind verifies core protocol, routing and transport logic.
 
 ## Development
 
+The Wind CLI uses the system allocator by default. To build it with jemalloc, run `cargo build --release -p wind --features jemallocator`. Applications that use Wind libraries choose their own allocator.
+
 Wind uses Rust 2024 and stable Rust for builds, tests and Clippy. The workspace enables `trait_alias` and `default_field_values` for the crates that use them. These features are unstable and can change across compiler versions.
 
 Cargo does not inherit a dependency's `.cargo/config.toml`. If your project uses the following Wind crates directly or transitively, add this setting to your own `.cargo/config.toml` when building on stable.

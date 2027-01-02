@@ -11,6 +11,10 @@ mod conf;
 mod log;
 mod plugin;
 
+#[cfg(feature = "jemallocator")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 // curl --socks5 127.0.0.1:6666 https://www.bing.com
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
