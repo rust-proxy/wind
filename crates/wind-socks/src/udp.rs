@@ -2,10 +2,9 @@ use std::{net::SocketAddr, sync::Arc};
 
 use arc_swap::ArcSwapOption;
 use tokio::net::UdpSocket;
-use tokio_util::bytes::Bytes;
 use tracing::warn;
 use wind_core::{
-	udp::{UdpChannels, UdpPacket},
+	udp::{UdpChannels, UdpPacket, recv_datagram},
 	utils::IpBits,
 };
 
@@ -59,19 +58,18 @@ pub async fn serve_udp_with_client_limit(
 	let reply_peer = ArcSwapOption::<SocketAddr>::empty();
 	let mut expected_ip = expected_client_ip.map(IpBits::from);
 
-	let mut rx_buf = vec![0u8; 65536];
 
 	let rx_task = async {
 		loop {
-			match socket.recv_from(&mut rx_buf).await {
-				Ok((len, addr)) => {
+			match recv_datagram(&socket).await {
+				Ok((rx_buf, addr)) => {
 					let accepted = match source::receive(
 						&mut expected_ip,
 						IpBits::from(addr.ip()),
 						addr,
 						addr.port(),
 						max_packet_size,
-						|| parse_udp(&rx_buf[..len]),
+						|| parse_udp(&rx_buf),
 					) {
 						Ok(accepted) => accepted,
 						Err(Refusal::UnexpectedSource(ip)) => {
@@ -92,7 +90,7 @@ pub async fn serve_udp_with_client_limit(
 					let packet = UdpPacket {
 						source: None,
 						target: accepted.target,
-						payload: Bytes::copy_from_slice(accepted.payload),
+						payload: rx_buf.slice_ref(accepted.payload),
 					};
 					if tx.send(packet).await.is_err() {
 						break;

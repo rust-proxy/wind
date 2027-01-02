@@ -15,7 +15,7 @@ use wind_core::{
 	resolve::{Resolver, SystemResolver},
 	tcp::{AbstractTcpStream, TcpKeepalive},
 	types::TargetAddr,
-	udp::{DatagramReceiver, UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream, recv_datagram},
 	utils::StackPrefer,
 };
 
@@ -378,18 +378,15 @@ async fn relay_udp_direct(
 
 	let socket_recv = relay_socket.clone();
 	let recv_fut = async move {
-		let mut buf = vec![0u8; 65535];
 		loop {
-			match socket_recv.recv_from(&mut buf).await {
-				Ok((len, src_addr)) => {
-					use bytes::Bytes;
+			match recv_datagram(&socket_recv).await {
+				Ok((payload, src_addr)) => {
 					// A dual-stack relay socket reports an IPv4 responder as an
 					// IPv4-mapped IPv6 address (`::ffff:a.b.c.d`). Unmap it so
 					// the reply the client receives is attributed to the
 					// same address family as the target it originally sent
 					// to.
 					let src_addr = unmap_source(src_addr);
-					let payload = Bytes::copy_from_slice(&buf[..len]);
 					let pkt = UdpPacket {
 						source: Some(TargetAddr::from(src_addr)),
 						target: TargetAddr::from(src_addr),

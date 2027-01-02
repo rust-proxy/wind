@@ -1,10 +1,42 @@
-use std::{future::ready, sync::Arc};
+use std::{
+	future::ready,
+	io,
+	net::SocketAddr,
+	sync::{Arc, LazyLock},
+};
 
+use buffer_lake::FixedPool;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
-use tokio::sync::mpsc;
+use tokio::{net::UdpSocket, sync::mpsc};
 
 use crate::{AppContext, SendFuture, types::TargetAddr};
+
+const DATAGRAM_SIZE: usize = 64 * 1024;
+type DatagramPool = FixedPool<DATAGRAM_SIZE>;
+// At most 4 MiB of idle scratch space, shared across relay sockets.
+static DATAGRAMS: LazyLock<DatagramPool> = LazyLock::new(|| DatagramPool::new(64));
+
+/// Receive a complete UDP datagram and return only its initialized bytes.
+/// No scratch buffer is held across a wait for readiness or downstream space.
+pub async fn recv_datagram(socket: &UdpSocket) -> io::Result<(Bytes, SocketAddr)> {
+	recv_with_pool(socket, &DATAGRAMS).await
+}
+
+async fn recv_with_pool(socket: &UdpSocket, pool: &DatagramPool) -> io::Result<(Bytes, SocketAddr)> {
+	loop {
+		socket.readable().await?;
+		let mut buf = pool.acquire();
+		let result = socket
+			.try_recv_buf_from(&mut buf)
+			.map(|(_, peer)| (Bytes::copy_from_slice(&buf), peer));
+		pool.recycle(buf);
+		match result {
+			Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+			result => return result,
+		}
+	}
+}
 
 #[derive(Debug, Clone)]
 pub struct UdpPacket {
@@ -114,6 +146,30 @@ impl<S: Stream<Item = UdpPacket> + Send + Unpin + 'static> DatagramReceiver for 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn datagram_storage_is_idle_while_waiting_and_while_payload_is_live() {
+		let pool = DatagramPool::new(1);
+		pool.recycle(pool.acquire());
+		let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let dest = receiver.local_addr().unwrap();
+		let mut retained = Vec::new();
+		for size in [60_000, 1, 0] {
+			let mut read = std::pin::pin!(recv_with_pool(&receiver, &pool));
+			assert!(futures_util::poll!(&mut read).is_pending());
+			assert_eq!(pool.idle_bytes(), DATAGRAM_SIZE);
+			let data = vec![size as u8; size];
+			sender.send_to(&data, dest).await.unwrap();
+			let (payload, peer) = read.await.unwrap();
+			assert_eq!(peer, sender.local_addr().unwrap());
+			assert_eq!(pool.idle_bytes(), DATAGRAM_SIZE);
+			retained.push((payload, data));
+		}
+		for (payload, data) in retained {
+			assert_eq!(payload, data);
+		}
+	}
 
 	#[tokio::test]
 	async fn direct_input_drains_after_sender_drop_but_close_discards_queued_packets() {

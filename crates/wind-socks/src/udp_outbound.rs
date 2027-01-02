@@ -2,7 +2,6 @@
 
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
-use bytes::Bytes;
 use eyre::WrapErr;
 use tokio::{
 	io::AsyncReadExt,
@@ -11,7 +10,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use wind_core::{
 	types::TargetAddr,
-	udp::{DatagramReceiver, UdpPacket, UdpStream},
+	udp::{DatagramReceiver, UdpPacket, UdpStream, recv_datagram},
 };
 
 use crate::{action::SocksOutboundOpts, wire};
@@ -174,8 +173,8 @@ async fn relay(
 	stream: &mut UdpStream<impl DatagramReceiver>,
 	buffer_hint: usize,
 ) -> eyre::Result<()> {
-	let mut incoming = vec![0; BUFFER_SIZE];
-	let mut packet = Vec::with_capacity(buffer_hint.clamp(2048, BUFFER_SIZE));
+	let capacity = buffer_hint.clamp(2048, BUFFER_SIZE);
+	let mut packet = Vec::new();
 	let mut targets = HashSet::new();
 	let mut control_byte = [0];
 	loop {
@@ -190,16 +189,19 @@ async fn relay(
 				let header = wire::udp_header(&request.target)?;
 				if request.payload.len() + header.len() > 65507 { continue; }
 				packet.clear();
+				packet.reserve(capacity.max(header.len() + request.payload.len()));
 				packet.extend_from_slice(&header);
 				packet.extend_from_slice(&request.payload);
 				association.udp.send(&packet).await?;
+				// A single large datagram must not permanently grow this session.
+				if packet.capacity() > capacity { packet = Vec::new(); }
 				targets.insert(request.target);
 			},
-			result = association.udp.recv(&mut incoming) => {
-				let size = result?;
-				let Ok((0, source, payload)) = wire::parse_udp(&incoming[..size]) else { continue; };
+			result = recv_datagram(&association.udp) => {
+				let (incoming, _) = result?;
+				let Ok((0, source, payload)) = wire::parse_udp(&incoming) else { continue; };
 				if !accepts_reply(&targets, &source) { continue; }
-				let response = UdpPacket { source: Some(source.clone()), target: source, payload: Bytes::copy_from_slice(payload) };
+				let response = UdpPacket { source: Some(source.clone()), target: source, payload: incoming.slice_ref(payload) };
 				match stream.tx.try_send(response) {
 					Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {},
 					Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
