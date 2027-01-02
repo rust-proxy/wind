@@ -23,12 +23,13 @@ const STEPS_PER_POLL: usize = 8;
 mod direction;
 mod flushed;
 mod half_close;
+pub use buffer_lake;
 use direction::{CopyDirection, Endpoints, Fault};
-pub use flushed::copy_flushed;
+pub use flushed::{copy_flushed, copy_flushed_with_pool};
 use half_close::{Clock, ClockPoll, HalfCloseTimer};
 
-struct TokioEndpoints<'io, 'task, 'pool, R: ?Sized, W: ?Sized> {
-	buffers: &'io mut buffer_lake::Direction<'pool>,
+struct TokioEndpoints<'io, 'task, D, R: ?Sized, W: ?Sized> {
+	buffers: &'io mut D,
 	reader: &'io mut R,
 	writer: &'io mut W,
 	cx: &'io mut Context<'task>,
@@ -41,7 +42,14 @@ fn completed<T>(poll: Poll<T>) -> Option<T> {
 	}
 }
 
-impl<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite + Unpin + ?Sized> Endpoints for TokioEndpoints<'_, '_, '_, R, W> {
+impl<
+	R: AsyncRead + Unpin + ?Sized,
+	W: AsyncWrite + Unpin + ?Sized,
+	const INITIAL: usize,
+	const BULK: usize,
+	const THRESHOLD: usize,
+> Endpoints for TokioEndpoints<'_, '_, buffer_lake::Direction<'_, INITIAL, BULK, THRESHOLD>, R, W>
+{
 	type Error = io::Error;
 
 	fn read(&mut self, buf: &mut Vec<u8>, written: usize) -> Option<io::Result<usize>> {
@@ -78,6 +86,21 @@ where
 	copy_bidirectional(a, b, Duration::ZERO).await
 }
 
+/// Like [`copy_io`], using a caller-owned pool shared across connections.
+pub async fn copy_io_with_pool<
+	A: DuplexStream + ?Sized,
+	B: DuplexStream + ?Sized,
+	const INITIAL: usize,
+	const BULK: usize,
+	const THRESHOLD: usize,
+>(
+	a: &mut A,
+	b: &mut B,
+	pool: &buffer_lake::AdaptivePool<INITIAL, BULK, THRESHOLD>,
+) -> (usize, usize, Option<io::Error>) {
+	copy_bidirectional_with_pool(a, b, Duration::ZERO, pool).await
+}
+
 struct TokioClock<'a, 'task> {
 	timeout: Duration,
 	cx: &'a mut Context<'task>,
@@ -112,14 +135,35 @@ where
 	A: DuplexStream + ?Sized,
 	B: DuplexStream + ?Sized,
 {
-	copy_with_pool(a, b, half_close_timeout, &BUFFERS).await
+	copy_bidirectional_with_pool(a, b, half_close_timeout, &BUFFERS).await
 }
 
-async fn copy_with_pool<A: DuplexStream + ?Sized, B: DuplexStream + ?Sized>(
+/// Like [`copy_bidirectional`], using a caller-owned pool. Each direction
+/// grows independently. Reuse the pool for subsequent connections.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use wind_core::io::{buffer_lake::AdaptivePool, copy_bidirectional_with_pool};
+///
+/// # async fn example(a: &mut tokio::io::DuplexStream, b: &mut tokio::io::DuplexStream) {
+/// // Start at 32 KiB and grow to 64 KiB after 256 KiB of continuous writes.
+/// let pool = AdaptivePool::<32768, 65536, 262144>::new(1024, 512);
+/// let timeout = Duration::from_secs(30);
+/// let result = copy_bidirectional_with_pool(a, b, timeout, &pool).await;
+/// # }
+/// ```
+pub async fn copy_bidirectional_with_pool<
+	A: DuplexStream + ?Sized,
+	B: DuplexStream + ?Sized,
+	const INITIAL: usize,
+	const BULK: usize,
+	const THRESHOLD: usize,
+>(
 	a: &mut A,
 	b: &mut B,
 	half_close_timeout: Duration,
-	pool: &buffer_lake::Pool,
+	pool: &buffer_lake::AdaptivePool<INITIAL, BULK, THRESHOLD>,
 ) -> (usize, usize, Option<io::Error>) {
 	let (mut upload, mut download) = (pool.direction(), pool.direction());
 	let mut a2b = CopyDirection::new();
@@ -214,7 +258,7 @@ mod tests {
 			read_end: ReadEnd::Pending,
 			..Default::default()
 		};
-		let mut relay = std::pin::pin!(copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
+		let mut relay = std::pin::pin!(copy_bidirectional_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 		assert!(relay.as_mut().poll(&mut cx).is_pending());
 		assert_eq!(pool.idle_bytes(), SMALL);
@@ -267,7 +311,7 @@ mod tests {
 		let pool = Pool::new(2, 1);
 		let (mut client, mut a) = tokio::io::duplex(16);
 		let (mut b, mut server) = tokio::io::duplex(2);
-		let mut relay = std::pin::pin!(copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
+		let mut relay = std::pin::pin!(copy_bidirectional_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 		assert!(relay.as_mut().poll(&mut cx).is_pending());
 		assert_eq!(pool.idle_bytes(), 2 * SMALL);
@@ -306,7 +350,7 @@ mod tests {
 		client.write_all(&payload).await.unwrap();
 		client.shutdown().await.unwrap();
 		server.shutdown().await.unwrap();
-		let (up, down, err) = copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool).await;
+		let (up, down, err) = copy_bidirectional_with_pool(&mut a, &mut b, Duration::ZERO, &pool).await;
 		assert!(err.is_none());
 		assert_eq!((up, down), (payload.len(), 0));
 		assert_eq!(pool.idle_bytes(), 2 * SMALL + LARGE);
@@ -323,7 +367,7 @@ mod tests {
 		let bytes = vec![7; GROW_AFTER + LARGE];
 		let (mut client, mut a) = tokio::io::duplex(bytes.len());
 		let (mut b, mut server) = tokio::io::duplex(bytes.len());
-		let mut relay = std::pin::pin!(copy_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
+		let mut relay = std::pin::pin!(copy_bidirectional_with_pool(&mut a, &mut b, Duration::ZERO, &pool));
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 		client.write_all(&bytes).await.unwrap();
 		// Drain the burst across cooperative yields until the reader parks.
@@ -346,6 +390,24 @@ mod tests {
 		assert!(err.is_none());
 		assert_eq!((up, down), (bytes.len() + 1, 0));
 		assert_eq!(server.read_u8().await.unwrap(), b'x');
+	}
+
+	#[tokio::test]
+	async fn caller_pool_controls_both_relay_directions() {
+		let pool = buffer_lake::AdaptivePool::<4, 16, 8>::new(2, 2);
+		let (mut client, mut a) = tokio::io::duplex(32);
+		let (mut b, mut server) = tokio::io::duplex(32);
+		client.write_all(b"abcdefghijk").await.unwrap();
+		server.write_all(b"ok").await.unwrap();
+		client.shutdown().await.unwrap();
+		server.shutdown().await.unwrap();
+		let (up, down, err) = copy_io_with_pool(&mut a, &mut b, &pool).await;
+		assert!(err.is_none());
+		assert_eq!((up, down), (11, 2));
+		assert_eq!(pool.idle_bytes(), 2 * 4 + 16);
+		let mut bytes = Vec::new();
+		server.read_to_end(&mut bytes).await.unwrap();
+		assert_eq!(bytes, b"abcdefghijk");
 	}
 
 	#[tokio::test]

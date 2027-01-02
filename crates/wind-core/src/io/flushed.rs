@@ -11,15 +11,27 @@ use super::{BUFFERS, STEPS_PER_POLL};
 /// optional deadline covers each write plus flush, and the final shutdown.
 /// Waiting for input has no deadline.
 pub async fn copy_flushed(
+	reader: impl AsyncRead + Unpin,
+	writer: impl AsyncWrite + Unpin,
+	chunk_limit: usize,
+	write_timeout: Option<Duration>,
+) -> io::Result<()> {
+	copy_flushed_with_pool(reader, writer, chunk_limit, write_timeout, &BUFFERS).await
+}
+
+/// Like [`copy_flushed`], using a caller-owned pool. The protocol's chunk
+/// limit applies to both the initial and bulk buffer sizes.
+pub async fn copy_flushed_with_pool<const INITIAL: usize, const BULK: usize, const THRESHOLD: usize>(
 	mut reader: impl AsyncRead + Unpin,
 	mut writer: impl AsyncWrite + Unpin,
 	chunk_limit: usize,
 	write_timeout: Option<Duration>,
+	pool: &buffer_lake::AdaptivePool<INITIAL, BULK, THRESHOLD>,
 ) -> io::Result<()> {
 	if chunk_limit == 0 {
 		return Err(io::ErrorKind::InvalidInput.into());
 	}
-	let mut direction = BUFFERS.direction();
+	let mut direction = pool.direction();
 	let mut buf = Vec::new();
 	let mut written = 0usize;
 	loop {
@@ -95,6 +107,17 @@ mod tests {
 			self.closed = true;
 			Poll::Ready(Ok(()))
 		}
+	}
+
+	#[tokio::test]
+	async fn custom_pool_respects_the_protocol_limit_after_growth() {
+		let pool = buffer_lake::AdaptivePool::<4, 16, 8>::new(1, 1);
+		let mut out = Recorder::default();
+		copy_flushed_with_pool(&[1; 20][..], &mut out, 10, None, &pool).await.unwrap();
+		assert_eq!(out.chunks, [4, 4, 10, 2]);
+		assert_eq!(out.flushes, 4);
+		assert!(out.closed);
+		assert_eq!(pool.idle_bytes(), 4 + 16);
 	}
 
 	#[tokio::test]
