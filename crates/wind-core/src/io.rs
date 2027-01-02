@@ -56,7 +56,12 @@ impl<
 		// poll_read_buf treats spare capacity as uninitialized and advances
 		// the vector by exactly the filled prefix, even on a pool hit.
 		self.buffers.prepare_spare(buf, written);
-		completed(poll_read_buf(Pin::new(&mut *self.reader), self.cx, buf))
+		let result = completed(poll_read_buf(Pin::new(&mut *self.reader), self.cx, buf));
+		if matches!(result, Some(Ok(0))) {
+			// Release the drained buffer before shutdown can block.
+			self.buffers.recycle(std::mem::take(buf));
+		}
+		result
 	}
 
 	fn write(&mut self, buf: &[u8]) -> Option<io::Result<usize>> {
@@ -225,10 +230,10 @@ pub async fn copy_bidirectional_with_pool<
 		};
 		// A cooperative yield is not an idle wait. Keep only the direction
 		// still making progress. take_spare protects any pending write.
-		if result.is_ready() || !active.0 || a2b.read_ended() {
+		if result.is_ready() || !active.0 {
 			upload.recycle(a2b.take_spare());
 		}
-		if result.is_ready() || !active.1 || b2a.read_ended() {
+		if result.is_ready() || !active.1 {
 			download.recycle(b2a.take_spare());
 		}
 		result
@@ -302,6 +307,31 @@ mod tests {
 			assert_eq!(endpoints.read(&mut buf, 0).unwrap().unwrap(), 2);
 			assert_eq!(buf, b"ok");
 		}
+	}
+
+	#[tokio::test]
+	async fn eof_returns_storage_before_the_reverse_read() {
+		// Use one shard so both directions can reuse the same buffer.
+		let pool = buffer_lake::AdaptivePool::<4, 16, 8>::new(2, 1);
+		let (mut client, mut a) = tokio::io::duplex(2);
+		let (mut b, mut server) = tokio::io::duplex(8);
+		client.shutdown().await.unwrap();
+		server.write_all(b"abcd").await.unwrap();
+		server.shutdown().await.unwrap();
+
+		let mut relay = std::pin::pin!(copy_io_with_pool(&mut a, &mut b, &pool));
+		let mut cx = Context::from_waker(std::task::Waker::noop());
+		assert!(relay.as_mut().poll(&mut cx).is_pending());
+		// The only buffer now holds the unwritten reply suffix.
+		assert_eq!(pool.idle_bytes(), 0);
+		let mut reply = [0; 4];
+		client.read_exact(&mut reply[..2]).await.unwrap();
+		let (up, down, err) = relay.await;
+		assert!(err.is_none());
+		assert_eq!((up, down), (0, 4));
+		client.read_exact(&mut reply[2..]).await.unwrap();
+		assert_eq!(&reply, b"abcd");
+		assert_eq!(pool.idle_bytes(), 4);
 	}
 
 	#[tokio::test]
