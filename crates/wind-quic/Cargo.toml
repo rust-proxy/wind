@@ -61,7 +61,7 @@ rustls-platform-verifier = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 
 # HTTP/3 (masquerade) — transport-agnostic h3 over the `QuicConnection` adapter.
-h3 = { version = "0.0.8", optional = true }
+h3 = { version = "0.0.9", optional = true }
 
 # QUIC with quiche / tokio-quiche. `quiche_internal` unlocks
 # `quiche::Config::set_custom_bbr_params` (gated behind quiche's `internal`
