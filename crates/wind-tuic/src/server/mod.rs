@@ -475,7 +475,48 @@ pub async fn serve_connection_with_gc<C>(
 ) where
 	C: QuicConnection,
 {
-	if fragment_gc.validate().is_err() {
+	serve_connection_with_udp(
+		conn,
+		remote_addr,
+		authenticator,
+		auth_timeout,
+		callback,
+		cancel,
+		masq,
+		hooks,
+		active,
+		inbound_tag,
+		UdpSettings {
+			fragments: fragment_gc,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UdpSettings {
+	pub fragments: FragmentGc,
+	pub idle: Duration = Duration::from_secs(60),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_connection_with_udp<C>(
+	conn: C,
+	remote_addr: SocketAddr,
+	authenticator: Arc<dyn TuicAuthenticator>,
+	auth_timeout: Duration,
+	callback: impl SessionDispatch,
+	cancel: CancellationToken,
+	masq: Option<MasqueradeConfig>,
+	hooks: InboundHooks,
+	active: Option<ActiveConnections>,
+	inbound_tag: Arc<str>,
+	udp: UdpSettings,
+) where
+	C: QuicConnection,
+{
+	if udp.fragments.validate().is_err() {
 		conn.close(0, b"invalid GC configuration");
 		return;
 	}
@@ -529,7 +570,7 @@ pub async fn serve_connection_with_gc<C>(
 		auth_permit: Mutex::default(),
 		authenticator,
 		auth_timeout,
-		udp_sessions: UdpAssociations::new(&cancel, fragment_gc),
+		udp_sessions: UdpAssociations::new(&cancel, udp),
 		hooks,
 		conn_info,
 		inbound_tag,
@@ -1072,7 +1113,10 @@ async fn handle_udp_packet<C: QuicConnection>(
 		biased;
 		_ = session.cancel.cancelled() => Ok(()),
 		result = tokio::time::timeout(Duration::from_secs(5), session.tuic_stream.receive_packet(complete)) => match result {
-			Ok(sent) => sent,
+			Ok(sent) => {
+				if sent.is_ok() { session.touch(); }
+				sent
+			},
 			Err(_) => {
 				warn!("UDP outbound queue full (assoc {}), dropping packet after 5s", assoc_id);
 				Ok(())
@@ -1543,9 +1587,12 @@ pub(super) mod tests {
 		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
 		ctx.udp_sessions = UdpAssociations::new(
 			&ctx.conn_cancel,
-			FragmentGc {
-				interval: Duration::from_millis(10),
-				lifetime: Duration::from_millis(40),
+			UdpSettings {
+				fragments: FragmentGc {
+					interval: Duration::from_millis(10),
+					lifetime: Duration::from_millis(40),
+				},
+				..Default::default()
 			},
 		);
 
@@ -1866,6 +1913,38 @@ pub(super) mod tests {
 			&[value],
 		)
 		.unwrap()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn udp_requests_and_delayed_replies_each_refresh_idle_time() {
+		struct DelayedEcho;
+		impl Outbound for DelayedEcho {
+			async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
+				unreachable!()
+			}
+
+			async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, mut stream: CoreUdpStream<R>) -> eyre::Result<()> {
+				let packet = stream.rx.recv().await.unwrap();
+				tokio::time::sleep(Duration::from_secs(40)).await;
+				stream.tx.send(packet).await?;
+				future::pending().await
+			}
+		}
+
+		let (conn, obs) = DummyConn::observed();
+		let ctx = unauthenticated_test_ctx(conn, Arc::new(crate::StaticTuicAuth::default()));
+		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
+		let cb = callback(DelayedEcho);
+		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 1).await;
+		tokio::time::sleep(Duration::from_secs(40)).await;
+		let (packet, addr, payload) = crate::proto::decode_packet(&mut udp_frame(1).slice(2..)).unwrap();
+		handle_udp_packet(&ctx, &cb, packet, addr, payload).await.unwrap();
+		tokio::time::sleep(Duration::from_secs(75)).await;
+		assert_eq!(obs.datagrams_sent.load(Ordering::Relaxed), 1);
+		assert!(!session.cancel.is_cancelled());
+		tokio::time::timeout(Duration::from_secs(35), session.cancel.cancelled())
+			.await
+			.unwrap();
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2217,7 +2296,7 @@ pub(super) mod tests {
 			auth_permit: Mutex::default(),
 			authenticator: auth,
 			auth_timeout: Duration::from_secs(1),
-			udp_sessions: UdpAssociations::new(&conn_cancel, FragmentGc::default()),
+			udp_sessions: UdpAssociations::new(&conn_cancel, UdpSettings::default()),
 			hooks: InboundHooks::default(),
 			conn_info: ConnInfo {
 				remote_addr: "127.0.0.1:12345".parse().unwrap(),

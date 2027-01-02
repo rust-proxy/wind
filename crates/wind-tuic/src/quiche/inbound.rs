@@ -29,7 +29,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 #[allow(dead_code)]
 pub struct TuicheInbound {
 	dual_stack: Option<bool>,
-	fragment_gc: crate::server::FragmentGc,
+	udp_settings: crate::server::UdpSettings,
 	listen_addr: SocketAddr,
 	authenticator: Arc<dyn TuicAuthenticator>,
 	opts: ConnectionOpts,
@@ -91,7 +91,7 @@ impl TuicheInbound {
 	) -> Self {
 		Self {
 			dual_stack: None,
-			fragment_gc: Default::default(),
+			udp_settings: Default::default(),
 			listen_addr,
 			authenticator,
 			opts,
@@ -108,11 +108,18 @@ impl TuicheInbound {
 		}
 	}
 
+	/// Expire UDP associations idle in both directions (default 60 seconds).
+	/// Zero disables idle expiry. Explicit dissociation still applies.
+	pub fn with_udp_idle_timeout(mut self, timeout: Duration) -> Self {
+		self.udp_settings.idle = timeout;
+		self
+	}
+
 	/// Configure listener address families and fragment collection. Zero
 	/// durations fail before binding.
 	pub fn with_runtime_options(mut self, dual_stack: bool, gc_interval: Duration, gc_lifetime: Duration) -> Self {
 		self.dual_stack = Some(dual_stack);
-		self.fragment_gc = crate::server::FragmentGc {
+		self.udp_settings.fragments = crate::server::FragmentGc {
 			interval: gc_interval,
 			lifetime: gc_lifetime,
 		};
@@ -149,7 +156,7 @@ impl AbstractInbound for TuicheInbound {
 		let tls = ServerTlsConfig::from_pem_paths(self.cert_path.clone(), self.private_key_path.clone());
 		let transport = self.opts.to_transport();
 
-		self.fragment_gc.validate()?;
+		self.udp_settings.fragments.validate()?;
 		let socket = socket2::Socket::new(socket2::Domain::for_address(self.listen_addr), socket2::Type::DGRAM, None)?;
 		if self.listen_addr.is_ipv6()
 			&& let Some(dual) = self.dual_stack
@@ -204,7 +211,7 @@ impl AbstractInbound for TuicheInbound {
 			let hooks = self.hooks.clone();
 			let active = self.active.clone();
 			conn_tasks.spawn(
-				crate::server::serve_connection_with_gc(
+				crate::server::serve_connection_with_udp(
 					conn,
 					remote,
 					self.authenticator.clone(),
@@ -215,7 +222,7 @@ impl AbstractInbound for TuicheInbound {
 					hooks,
 					active,
 					self.inbound_tag.clone(),
-					self.fragment_gc,
+					self.udp_settings,
 				)
 				.instrument(span),
 			);
@@ -383,7 +390,7 @@ impl TuicheInboundBuilder {
 
 		Ok(TuicheInbound {
 			dual_stack: None,
-			fragment_gc: Default::default(),
+			udp_settings: Default::default(),
 			listen_addr,
 			authenticator: self.authenticator,
 			opts: self.opts,

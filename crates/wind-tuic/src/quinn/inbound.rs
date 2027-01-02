@@ -178,7 +178,7 @@ impl Default for TuicInboundOpts {
 
 pub struct TuicInbound {
 	dual_stack: bool,
-	fragment_gc: crate::server::FragmentGc,
+	udp_settings: crate::server::UdpSettings,
 	pmtu: bool,
 	prefer_post_quantum: bool,
 	pub ctx: Arc<AppContext>,
@@ -190,7 +190,7 @@ impl TuicInbound {
 	pub fn new(ctx: Arc<AppContext>, opts: TuicInboundOpts) -> Self {
 		Self {
 			dual_stack: true,
-			fragment_gc: Default::default(),
+			udp_settings: Default::default(),
 			pmtu: true,
 			prefer_post_quantum: false,
 			opts,
@@ -199,11 +199,18 @@ impl TuicInbound {
 		}
 	}
 
+	/// Expire UDP associations idle in both directions (default 60 seconds).
+	/// Zero disables idle expiry. Explicit dissociation still applies.
+	pub fn with_udp_idle_timeout(mut self, timeout: Duration) -> Self {
+		self.udp_settings.idle = timeout;
+		self
+	}
+
 	/// Configure listener address families and fragment collection. Zero
 	/// durations fail before binding.
 	pub fn with_runtime_options(mut self, dual_stack: bool, gc_interval: Duration, gc_lifetime: Duration) -> Self {
 		self.dual_stack = dual_stack;
-		self.fragment_gc = crate::server::FragmentGc {
+		self.udp_settings.fragments = crate::server::FragmentGc {
 			interval: gc_interval,
 			lifetime: gc_lifetime,
 		};
@@ -371,7 +378,7 @@ impl AbstractInbound for TuicInbound {
 	}
 
 	async fn listen<D: SessionDispatch>(&self, start: InboundStart<D>) -> eyre::Result<()> {
-		self.fragment_gc.validate()?;
+		self.udp_settings.fragments.validate()?;
 		let config = self.create_server_config()?;
 
 		let socket = bind_listener_socket_with_mode(self.opts.listen_addr, self.dual_stack)
@@ -432,7 +439,7 @@ impl AbstractInbound for TuicInbound {
 						hooks,
 						active,
 						inbound_tag,
-						self.fragment_gc,
+						self.udp_settings,
 					),
 				)
 				.instrument(span),
@@ -503,7 +510,7 @@ async fn handle_connection(
 	hooks: InboundHooks,
 	active: Option<crate::active::ActiveConnections>,
 	inbound_tag: Arc<str>,
-	fragment_gc: crate::server::FragmentGc,
+	udp_settings: crate::server::UdpSettings,
 ) -> eyre::Result<()> {
 	let remote_addr = incoming.remote_address();
 
@@ -545,7 +552,7 @@ async fn handle_connection(
 
 	let conn = QuinnConnection::new(conn);
 	let conn = conn.with_early_exporter(early_auth);
-	crate::server::serve_connection_with_gc(
+	crate::server::serve_connection_with_udp(
 		conn,
 		remote_addr,
 		authenticator,
@@ -556,7 +563,7 @@ async fn handle_connection(
 		hooks,
 		active,
 		inbound_tag,
-		fragment_gc,
+		udp_settings,
 	)
 	.await;
 

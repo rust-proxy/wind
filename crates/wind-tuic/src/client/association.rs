@@ -29,7 +29,7 @@ use crate::{
 	proto::{ClientProtoExt, UdpRelayMode, UdpStream, forward_remote_packet},
 };
 
-const ABANDONED_DISSOCIATE_GRACE: Duration = Duration::from_secs(5);
+const DISSOCIATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Sessions<C> = Cache<u16, Arc<UdpStream<C>>>;
 
@@ -73,7 +73,7 @@ pub(crate) async fn run<C: QuicConnection>(
 				_ = association.connection.closed() => {}
 				_ = association.relay(local, rx, options.gc_interval) => {}
 			}
-			association.finish(&cancel, &shutdown).await;
+			association.finish(&shutdown).await;
 			Ok(())
 		}
 		.in_current_span(),
@@ -155,7 +155,7 @@ impl<C: QuicConnection> RegisteredAssociation<C> {
 		}
 	}
 
-	async fn finish(self, cancel: &CancellationToken, shutdown: &CancellationToken) {
+	async fn finish(self, shutdown: &CancellationToken) {
 		let Self {
 			id,
 			stream,
@@ -163,9 +163,7 @@ impl<C: QuicConnection> RegisteredAssociation<C> {
 			sessions,
 		} = self;
 		// Keep this ID reserved while queuing Dissociate on its original
-		// connection. When the caller leaves, give the transport a
-		// brief chance to queue the notification even if opening a uni
-		// stream takes another driver poll.
+		// connection. Bound the wait even if the caller stays alive.
 		sessions
 			.entry(id)
 			.and_compute_with(|current| async move {
@@ -183,10 +181,7 @@ impl<C: QuicConnection> RegisteredAssociation<C> {
 							}
 						}
 						_ = shutdown.cancelled() => {}
-						_ = async {
-							cancel.cancelled().await;
-							tokio::time::sleep(ABANDONED_DISSOCIATE_GRACE).await;
-						} => {
+						_ = tokio::time::sleep(DISSOCIATE_TIMEOUT) => {
 							warn!(target: "tuic_out", "Timed out dropping UDP association {id:#06x}");
 						}
 					}
@@ -236,14 +231,23 @@ mod tests {
 		let mut ids = [one.id, two.id];
 		ids.sort();
 		assert_eq!(ids, [0, u16::MAX]);
-		one.finish(&cancel, &cancel).await;
+		one.finish(&cancel).await;
 		assert!(Arc::ptr_eq(&sessions.get(&two.id).await.unwrap(), &two.stream));
-		two.finish(&cancel, &cancel).await;
+		two.finish(&cancel).await;
 		assert!(sessions.get(&0).await.is_none() && sessions.get(&u16::MAX).await.is_none());
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn normal_exit_releases_its_id_when_dissociate_cannot_open_a_stream() {
+		blocked_dissociate(false).await;
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn abandoned_caller_releases_its_id_when_dissociate_cannot_open_a_stream() {
+		blocked_dissociate(true).await;
+	}
+
+	async fn blocked_dissociate(abandon: bool) {
 		let handle = wind_core::AppHandle::new();
 		let ctx = handle.context();
 		let token = ctx.child_token();
@@ -267,12 +271,12 @@ mod tests {
 			result = &mut owner => panic!("dissociation should be pending: {result:?}"),
 			_ = started.cancelled() => {}
 		}
-		tokio::time::advance(ABANDONED_DISSOCIATE_GRACE * 2).await;
-		assert!(sessions.contains_key(&8));
-		drop(owner);
-		tokio::time::timeout(ABANDONED_DISSOCIATE_GRACE * 2, handle.wait())
-			.await
-			.unwrap();
+		if abandon {
+			drop(owner);
+		} else {
+			tokio::time::timeout(DISSOCIATE_TIMEOUT * 2, owner).await.unwrap().unwrap();
+		}
+		tokio::time::timeout(DISSOCIATE_TIMEOUT * 2, handle.wait()).await.unwrap();
 		assert!(!sessions.contains_key(&8));
 	}
 

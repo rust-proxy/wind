@@ -20,11 +20,11 @@ async fn stale_owner_cannot_dissociate_or_remove_a_reused_id() {
 	// releases the blocked open, so a broken ownership check cannot hang us.
 	let shutdown = CancellationToken::new();
 	shutdown.cancel();
-	stale.finish(&cancel, &shutdown).await;
+	stale.finish(&shutdown).await;
 	assert!(!opened_uni.is_cancelled(), "stale owner tried to dissociate the reused ID");
 	assert!(Arc::ptr_eq(&sessions.get(&7).await.unwrap(), &current.stream));
 
-	current.finish(&cancel, &shutdown).await;
+	current.finish(&shutdown).await;
 	assert!(opened_uni.is_cancelled(), "current owner must attempt dissociation");
 	assert!(sessions.get(&7).await.is_none());
 }
@@ -43,7 +43,7 @@ async fn registration_wraps_past_an_id_while_dissociation_is_blocked() {
 		.unwrap()
 		.unwrap();
 	let old_stream = old.stream.clone();
-	let finish = old.finish(&cancel, &shutdown);
+	let finish = old.finish(&shutdown);
 	tokio::pin!(finish);
 	tokio::select! {
 		_ = &mut finish => panic!("dissociation must remain blocked"),
@@ -65,6 +65,6 @@ async fn registration_wraps_past_an_id_while_dissociation_is_blocked() {
 	finish.await;
 	assert!(sessions.get(&u16::MAX).await.is_none());
 	assert!(Arc::ptr_eq(&sessions.get(&0).await.unwrap(), &new.stream));
-	new.finish(&cancel, &shutdown).await;
+	new.finish(&shutdown).await;
 	assert!(sessions.get(&0).await.is_none());
 }
