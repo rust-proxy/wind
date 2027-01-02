@@ -76,7 +76,7 @@ struct Handoff {
 }
 
 struct Worker {
-	tx: mpsc::Sender<UdpPacket>,
+	tx: wind_core::udp::UdpSender,
 	drained: oneshot::Receiver<()>,
 	check_closed: oneshot::Sender<()>,
 	done: tokio::task::JoinHandle<()>,

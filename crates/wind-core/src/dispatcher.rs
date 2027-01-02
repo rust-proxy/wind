@@ -318,6 +318,17 @@ pub trait SessionDispatch: Clone + Send + Sync + 'static {
 	/// the destination for routing, so the initial context may use a
 	/// placeholder.
 	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl SendFuture<eyre::Result<()>>;
+
+	/// Apply the inbound transport's reply budget when dispatching to
+	/// an outbound. Legacy custom dispatchers retain their own queue policy.
+	fn handle_udpstream_with_budget(
+		&self,
+		ctx: FlowContext,
+		stream: UdpChannels,
+		_replies: udp::UdpQueueBudget,
+	) -> impl SendFuture<eyre::Result<()>> {
+		self.handle_udpstream(ctx, stream)
+	}
 }
 
 impl<R: Router, O: Outbound, Sn: TcpSniffer> SessionDispatch for Dispatcher<R, O, Sn> {
@@ -331,7 +342,17 @@ impl<R: Router, O: Outbound, Sn: TcpSniffer> SessionDispatch for Dispatcher<R, O
 	}
 
 	fn handle_udpstream(&self, ctx: FlowContext, stream: UdpChannels) -> impl SendFuture<eyre::Result<()>> {
-		self.dispatch_udp(ctx, stream)
+		self.dispatch_udp(ctx, stream, None)
+			.instrument(tracing::debug_span!("dispatch_udp"))
+	}
+
+	fn handle_udpstream_with_budget(
+		&self,
+		ctx: FlowContext,
+		stream: UdpChannels,
+		replies: udp::UdpQueueBudget,
+	) -> impl SendFuture<eyre::Result<()>> {
+		self.dispatch_udp(ctx, stream, Some(replies))
 			.instrument(tracing::debug_span!("dispatch_udp"))
 	}
 }
@@ -362,7 +383,12 @@ impl<R: Router, O: Outbound, Sn: TcpSniffer> Dispatcher<R, O, Sn> {
 		handler.handle_tcp(flow, stream).await
 	}
 
-	async fn dispatch_udp(&self, inbound: FlowContext, udp_stream: UdpChannels) -> eyre::Result<()> {
+	async fn dispatch_udp(
+		&self,
+		inbound: FlowContext,
+		udp_stream: UdpChannels,
+		replies: Option<udp::UdpQueueBudget>,
+	) -> eyre::Result<()> {
 		let UdpChannels { tx, mut rx } = udp_stream;
 		let first = tokio::select! {
 			biased;
@@ -398,6 +424,10 @@ impl<R: Router, O: Outbound, Sn: TcpSniffer> Dispatcher<R, O, Sn> {
 			Either::Right(authorized_packets(self.router.clone(), inbound, rx))
 		};
 		let rx = udp::dispatched(self.context.clone(), first, rest);
+		let tx = match replies {
+			Some(budget) => budget.sender(tx),
+			None => tx.into(),
+		};
 		handler.handle_udp(session, UdpStream { tx, rx }).await
 	}
 }

@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 use wind_core::{
 	FlowContext, Protocol, SessionDispatch,
 	rule::NetworkType,
-	udp::{UdpChannels, UdpPacket},
+	udp::{UdpChannels, UdpPacket, UdpQueueBudget},
 };
 use wind_quic::QuicConnection;
 
@@ -33,6 +33,8 @@ pub(super) struct UdpAssociations<C: QuicConnection> {
 	cache: Cache<u16, Arc<UdpSession<C>>>,
 	root: CancellationToken,
 	fragment_budget: Arc<Semaphore>,
+	requests: UdpQueueBudget,
+	replies: UdpQueueBudget,
 	settings: UdpSettings,
 	gc_started: Once,
 }
@@ -79,6 +81,8 @@ impl<C: QuicConnection> UdpAssociations<C> {
 				.build(),
 			root: parent.child_token(),
 			fragment_budget: crate::udp::connection_budget(),
+			requests: crate::proto::queue_budget(),
+			replies: crate::proto::queue_budget(),
 			settings,
 			gc_started: Once::new(),
 		}
@@ -149,7 +153,7 @@ impl<C: QuicConnection> UdpAssociations<C> {
 		// support.
 		let session = Arc::new(UdpSession {
 			tuic_stream: Arc::new(
-				UdpStream::new(ctx.conn.clone(), assoc_id, to_outbound_tx)
+				UdpStream::new(ctx.conn.clone(), assoc_id, self.requests.sender(to_outbound_tx))
 					.with_gc_lifetime(self.settings.fragments.lifetime)
 					.with_fragment_budget(self.fragment_budget.clone()),
 			),
@@ -179,10 +183,11 @@ impl<C: QuicConnection> UdpAssociations<C> {
 		});
 
 		let cb = dispatcher.clone();
+		let replies = self.replies.clone();
 		let activity = session.last_activity.clone();
 		let cache = self.cache.clone();
 		spawn_connection_child(&ctx.tasks, session.cancel.clone(), async move {
-			if let Err(e) = cb.handle_udpstream(udp_ctx, outbound_stream).await {
+			if let Err(e) = cb.handle_udpstream_with_budget(udp_ctx, outbound_stream, replies).await {
 				error!("UDP stream handler error (assoc {}): {}", assoc_id, e);
 				retire(&cache, assoc_id, &activity, None).await;
 			}

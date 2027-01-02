@@ -5,13 +5,12 @@ use std::{
 };
 
 use bytes::Bytes;
+#[cfg(any(test, all(feature = "client", any(feature = "quinn", feature = "quiche"))))]
 use tokio::sync::mpsc;
-use wind_core::{types::TargetAddr, udp::UdpPacket};
-
-use crate::wire::Packet;
-
-type UdpPacketTx = mpsc::Sender<UdpPacket>;
-
+use wind_core::{
+	types::TargetAddr,
+	udp::{UdpPacket, UdpSender},
+};
 use wind_quic::QuicConnection;
 
 use crate::{
@@ -20,7 +19,15 @@ use crate::{
 		DEFAULT_FRAGMENT_TIMEOUT, FragmentInfo, FragmentReassemblyBuffer,
 		send_plan::{PlanError, plan_datagrams},
 	},
+	wire::Packet,
 };
+
+/// Per direction: a full queue of typical MTU-sized packets still fits.
+/// Give requests and replies separate budgets to avoid circular waits.
+#[cfg(any(feature = "server", feature = "quinn", feature = "quiche"))]
+pub(crate) fn queue_budget() -> wind_core::udp::UdpQueueBudget {
+	wind_core::udp::UdpQueueBudget::new(512 * 1024, 8 * 1024 * 1024)
+}
 
 /// A TUIC UDP association over any [`QuicConnection`].
 ///
@@ -31,7 +38,7 @@ use crate::{
 pub struct UdpStream<C: QuicConnection> {
 	connection: C,
 	assoc_id: u16,
-	receive_tx: UdpPacketTx,
+	receive_tx: UdpSender,
 	next_pkt_id: AtomicU16,
 	/// Fragment reassembly state machine (backend-agnostic).
 	fragment_buffer: FragmentReassemblyBuffer,
@@ -40,11 +47,11 @@ pub struct UdpStream<C: QuicConnection> {
 }
 
 impl<C: QuicConnection> UdpStream<C> {
-	pub fn new(connection: C, assoc_id: u16, receive_tx: UdpPacketTx) -> Self {
+	pub fn new(connection: C, assoc_id: u16, receive_tx: impl Into<UdpSender>) -> Self {
 		Self {
 			connection,
 			assoc_id,
-			receive_tx,
+			receive_tx: receive_tx.into(),
 			next_pkt_id: AtomicU16::new(0),
 			fragment_buffer: FragmentReassemblyBuffer::new(DEFAULT_FRAGMENT_TIMEOUT),
 			relay_mode: UdpRelayMode::Native,

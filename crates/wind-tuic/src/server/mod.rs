@@ -2071,6 +2071,52 @@ pub(super) mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn byte_limits_apply_to_both_directions_before_packet_queues_fill() {
+		struct Stalled(CancellationToken);
+		impl Outbound for Stalled {
+			async fn handle_tcp<S: AbstractTcpStream + 'static>(&self, _: RoutedFlow, _: S) -> eyre::Result<()> {
+				unreachable!()
+			}
+
+			async fn handle_udp<R: DatagramReceiver>(&self, _: RoutedFlow, mut stream: CoreUdpStream<R>) -> eyre::Result<()> {
+				let mut first = stream.rx.recv().await.unwrap();
+				// A fresh reply must not hold the incoming packet's credits.
+				first.payload = vec![2; u16::MAX as usize].into();
+				for _ in 0..8 {
+					stream.tx.try_send(first.clone()).unwrap();
+				}
+				assert!(matches!(stream.tx.try_send(first), Err(mpsc::error::TrySendError::Full(_))));
+				self.0.cancel();
+				future::pending().await
+			}
+		}
+		let (ctx, _) = udp_session_fixture();
+		let ready = CancellationToken::new();
+		let cb = callback(Stalled(ready.clone()));
+		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		let packet = UdpPacket {
+			source: None,
+			target: wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 53),
+			payload: vec![1; u16::MAX as usize].into(),
+		};
+		for _ in 0..8 {
+			session.tuic_stream.receive_packet(packet.clone()).await.unwrap();
+		}
+		let limit = Duration::from_secs(1);
+		tokio::time::timeout(limit, ready.cancelled()).await.unwrap();
+		// The first packet has left the request queue. Drop one more into
+		// the available byte allowance while the handler is stalled.
+		tokio::time::timeout(limit, session.tuic_stream.receive_packet(packet.clone()))
+			.await
+			.unwrap()
+			.unwrap();
+		let mut extra = std::pin::pin!(session.tuic_stream.receive_packet(packet));
+		assert!(futures_util::poll!(&mut extra).is_pending());
+		ctx.udp_sessions.dissociate(7).await;
+		assert!(tokio::time::timeout(limit, extra).await.unwrap().is_err());
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn udp_dispatch_queue_times_out_only_the_excess_packet() {
 		let ctx = unauthenticated_test_ctx(DummyConn::default(), Arc::new(crate::StaticTuicAuth::default()));
 		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));

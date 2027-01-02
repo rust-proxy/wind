@@ -123,6 +123,10 @@ Implement [`Resolver`](crates/wind-core/src/resolve.rs) with `async fn resolve` 
 
 Import [`wind_core::udp::DatagramReceiver`](crates/wind-core/src/udp.rs) and implement `handle_udp<R: DatagramReceiver>` with `UdpStream<R>`. Inbounds submit `UdpChannels`. For direct calls, use `UdpStream::new(tx, rx)`. Read packets with `stream.rx.recv().await`. If a competing `select!` branch wins, the next read resumes the same destination check. Shutdown wakes a pending read. An idle receiver reports cancellation through `is_closed()` and releases its input on the next read, `close()` or drop.
 
+Outbounds that store `stream.tx` should use [`wind_core::udp::UdpSender`](crates/wind-core/src/udp/sender.rs). Use `send` to wait for space or `try_send` to handle a full queue immediately. `UdpStream::new` accepts both a Tokio sender and a Wind sender. When wrapping the dispatcher, forward `handle_udpstream_with_budget` to preserve reply limits.
+
+TUIC server associations expire after 60 seconds without a forwarded request or reply, on the next periodic sweep. Set `with_udp_idle_timeout` on either inbound to change the interval or pass `Duration::ZERO` to disable idle expiry. Requests and replies each have a 512 KiB payload allowance per association and 8 MiB shared per connection. The client shares an 8 MiB reply allowance across associations on the same outbound, including reconnects. Retaining a payload clone or slice keeps its allowance in use.
+
 Library callers can change the startup deadline with `App::set_startup_timeout`. A zero startup timeout, sampling interval or reporting interval on `App` fails before plugins run. Inside plugins, propagate errors from `Startup::set_flush_interval` and `Startup::set_sample_interval` with `?`.
 
 [`App::set_flush_interval` and `App::set_sample_interval`](crates/wind-core/src/app.rs) now operate independently. Both default to 60 seconds. Set both to keep the same custom interval. `App::run` and `run_with_ready` return an error if shutdown times out or the final traffic report exhausts its retries. Earlier application errors take precedence.

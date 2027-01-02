@@ -119,6 +119,7 @@ pub struct TuicheOutbound {
 	demand: Demand,
 	udp_assoc_counter: AtomicU16,
 	udp_session: Cache<u16, Arc<TuicUdpStream<QuicheConnection>>>,
+	udp_replies: wind_core::udp::UdpQueueBudget,
 }
 
 impl TuicheOutbound {
@@ -186,6 +187,7 @@ impl TuicheOutbound {
 			connection,
 			demand: Demand::default(),
 			udp_assoc_counter: AtomicU16::new(0),
+			udp_replies: crate::proto::queue_budget(),
 			udp_session: Cache::new(u64::from(u16::MAX) + 1),
 		})
 	}
@@ -372,6 +374,7 @@ impl Outbound for TuicheOutbound {
 			&self.udp_assoc_counter,
 			self.demand.current(&self.connection).await?.as_ref().clone(),
 			AssociationOptions {
+				replies: self.udp_replies.clone(),
 				mode: self.relay_mode(),
 				gc_interval: self.dialer.opts.gc_interval,
 				gc_lifetime: self.dialer.opts.gc_lifetime,

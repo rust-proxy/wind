@@ -199,6 +199,7 @@ pub struct TuicOutbound {
 	pub udp_assoc_counter: AtomicU16,
 	pub token: CancellationToken,
 	pub udp_session: Cache<u16, Arc<TuicUdpStream<QuinnConnection>>>,
+	udp_replies: wind_core::udp::UdpQueueBudget,
 }
 
 /// Per-outbound settings shared by the first dial and every reconnect.
@@ -465,6 +466,7 @@ impl TuicOutboundBuilder {
 			demand: Arc::default(),
 			resumption: dialer.resumption,
 			udp_assoc_counter: AtomicU16::new(0),
+			udp_replies: crate::proto::queue_budget(),
 			udp_session: Cache::new(u64::from(u16::MAX) + 1),
 		})
 	}
@@ -850,6 +852,7 @@ impl Outbound for TuicOutbound {
 			&self.udp_assoc_counter,
 			conn.clone(),
 			AssociationOptions {
+				replies: self.udp_replies.clone(),
 				mode: self.opts.udp_relay_mode,
 				gc_interval: self.opts.gc_interval,
 				gc_lifetime: self.opts.gc_lifetime,

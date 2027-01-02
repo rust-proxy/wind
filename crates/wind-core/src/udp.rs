@@ -12,6 +12,9 @@ use tokio::{net::UdpSocket, sync::mpsc};
 
 use crate::{AppContext, SendFuture, types::TargetAddr};
 
+mod sender;
+pub use sender::{UdpQueueBudget, UdpSender};
+
 const DATAGRAM_SIZE: usize = 64 * 1024;
 type DatagramPool = FixedPool<DATAGRAM_SIZE>;
 // At most 4 MiB of idle scratch space, shared across relay sockets.
@@ -47,20 +50,20 @@ pub struct UdpPacket {
 
 /// A UDP association. Outbounds receive datagrams on demand and send
 /// replies directly back to the inbound.
-pub struct UdpStream<R = DirectReceiver> {
-	pub tx: mpsc::Sender<UdpPacket>,
+pub struct UdpStream<R = DirectReceiver, T = UdpSender> {
+	pub tx: T,
 	pub rx: R,
 }
 
 /// The raw channels an inbound submits to
 /// [`crate::SessionDispatch::handle_udpstream`].
-pub type UdpChannels = UdpStream<mpsc::Receiver<UdpPacket>>;
+pub type UdpChannels = UdpStream<mpsc::Receiver<UdpPacket>, mpsc::Sender<UdpPacket>>;
 
 impl UdpStream {
 	/// Connect a caller directly to an outbound without dispatch or policy.
-	pub fn new(tx: mpsc::Sender<UdpPacket>, rx: mpsc::Receiver<UdpPacket>) -> Self {
+	pub fn new(tx: impl Into<UdpSender>, rx: mpsc::Receiver<UdpPacket>) -> Self {
 		Self {
-			tx,
+			tx: tx.into(),
 			rx: DirectReceiver(Some(rx)),
 		}
 	}

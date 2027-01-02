@@ -35,6 +35,7 @@ type Sessions<C> = Cache<u16, Arc<UdpStream<C>>>;
 
 pub(crate) struct AssociationOptions {
 	pub mode: UdpRelayMode,
+	pub replies: wind_core::udp::UdpQueueBudget,
 	pub gc_interval: Duration,
 	pub gc_lifetime: Duration,
 }
@@ -103,7 +104,7 @@ impl<C: QuicConnection> RegisteredAssociation<C> {
 				.and_try_compute_if_nobody_else(|entry| {
 					let put = insertion(entry.as_ref().map(|e| e.value()), || {
 						Arc::new(
-							UdpStream::new(connection.clone(), id, tx.clone())
+							UdpStream::new(connection.clone(), id, options.replies.sender(tx.clone()))
 								.with_relay_mode(options.mode)
 								.with_gc_lifetime(options.gc_lifetime),
 						)
@@ -205,6 +206,7 @@ mod tests {
 	fn options() -> AssociationOptions {
 		AssociationOptions {
 			mode: UdpRelayMode::Native,
+			replies: crate::proto::queue_budget(),
 			gc_interval: Duration::from_secs(1),
 			gc_lifetime: Duration::from_secs(30),
 		}
