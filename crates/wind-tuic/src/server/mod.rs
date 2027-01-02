@@ -774,7 +774,7 @@ pub(crate) async fn serve_connection_with_udp<C>(
 	// Both providers wait for the connection handler. Keep the sampler in
 	// that same future, including during rollback and peer disconnect.
 	tokio::join!(drain, run_traffic_sampler(connection));
-	connection.udp_sessions.clear().await;
+	connection.udp_sessions.clear();
 	drop(guard);
 	drop(connection_permit);
 
@@ -864,7 +864,7 @@ async fn handle_uni_stream<C: QuicConnection>(
 						.map_err(|e| eyre::eyre!("Failed to read dissociate body: {}", e))?;
 					let (_, assoc_id) =
 						wire::parse_dissociate(&body).map_err(|e| eyre::eyre!("Invalid dissociate body: {e}"))?;
-					ctx.udp_sessions.dissociate(assoc_id).await;
+					ctx.udp_sessions.dissociate(assoc_id);
 				}
 				CommandTag::Heartbeat => {
 					tracing::trace!("heartbeat received");
@@ -1088,7 +1088,7 @@ async fn handle_udp_packet<C: QuicConnection>(
 		return Ok(());
 	}
 
-	let session = ctx.udp_sessions.get_or_create(ctx, dispatcher, assoc_id).await;
+	let session = ctx.udp_sessions.get_or_create(ctx, dispatcher, assoc_id);
 
 	let complete = if frag_total == 1 {
 		tracing::trace!(assoc_id, pkt_id, target = %target_addr, len = payload.len(), "UDP packet → outbound");
@@ -1114,7 +1114,7 @@ async fn handle_udp_packet<C: QuicConnection>(
 		_ = session.cancel.cancelled() => Ok(()),
 		result = tokio::time::timeout(Duration::from_secs(5), session.tuic_stream.receive_packet(complete)) => match result {
 			Ok(sent) => {
-				if sent.is_ok() { session.touch(); }
+				if sent.is_ok() { ctx.udp_sessions.touch(assoc_id, &session); }
 				sent
 			},
 			Err(_) => {
@@ -1596,7 +1596,7 @@ pub(super) mod tests {
 			},
 		);
 
-		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 7);
 		let stream = &session.tuic_stream;
 		let target = wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 9);
 		// The dispatcher starts the outbound only after the first complete
@@ -1633,7 +1633,7 @@ pub(super) mod tests {
 
 		let dropped_notified = dropped.notified();
 		ctx.udp_sessions.cancel();
-		ctx.udp_sessions.clear().await;
+		ctx.udp_sessions.clear();
 
 		tokio::time::timeout(Duration::from_secs(1), dropped_notified)
 			.await
@@ -1935,7 +1935,7 @@ pub(super) mod tests {
 		let ctx = unauthenticated_test_ctx(conn, Arc::new(crate::StaticTuicAuth::default()));
 		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
 		let cb = callback(DelayedEcho);
-		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 1).await;
+		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 1);
 		tokio::time::sleep(Duration::from_secs(40)).await;
 		let (packet, addr, payload) = crate::proto::decode_packet(&mut udp_frame(1).slice(2..)).unwrap();
 		handle_udp_packet(&ctx, &cb, packet, addr, payload).await.unwrap();
@@ -1967,7 +1967,7 @@ pub(super) mod tests {
 		let (conn, obs) = DummyConn::observed();
 		let ctx = unauthenticated_test_ctx(conn, Arc::new(crate::StaticTuicAuth::default()));
 		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("test-user")));
-		let session = ctx.udp_sessions.get_or_create(&ctx, &callback(ReplyTwice), 7).await;
+		let session = ctx.udp_sessions.get_or_create(&ctx, &callback(ReplyTwice), 7);
 		obs.cancel_on_datagram.set(session.cancel.clone()).unwrap();
 		session
 			.tuic_stream
@@ -2093,7 +2093,7 @@ pub(super) mod tests {
 		let (ctx, _) = udp_session_fixture();
 		let ready = CancellationToken::new();
 		let cb = callback(Stalled(ready.clone()));
-		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 7);
 		let packet = UdpPacket {
 			source: None,
 			target: wind_core::types::TargetAddr::IPv4(Ipv4Addr::LOCALHOST, 53),
@@ -2112,7 +2112,7 @@ pub(super) mod tests {
 			.unwrap();
 		let mut extra = std::pin::pin!(session.tuic_stream.receive_packet(packet));
 		assert!(futures_util::poll!(&mut extra).is_pending());
-		ctx.udp_sessions.dissociate(7).await;
+		ctx.udp_sessions.dissociate(7);
 		assert!(tokio::time::timeout(limit, extra).await.unwrap().is_err());
 	}
 
@@ -2290,7 +2290,7 @@ pub(super) mod tests {
 		);
 
 		ctx.udp_sessions.cancel();
-		ctx.udp_sessions.clear().await;
+		ctx.udp_sessions.clear();
 	}
 
 	/// Counting [`TuicAuthenticator`] that records the credential lookups the

@@ -18,6 +18,8 @@ use crate::Error;
 #[cfg(any(feature = "quinn", feature = "quiche"))]
 pub(crate) mod association;
 #[cfg(any(feature = "quinn", feature = "quiche"))]
+pub use association::UdpSessions;
+#[cfg(any(feature = "quinn", feature = "quiche"))]
 pub(crate) mod session;
 #[cfg(any(feature = "quinn", feature = "quiche"))]
 pub use session::PeerResolver;

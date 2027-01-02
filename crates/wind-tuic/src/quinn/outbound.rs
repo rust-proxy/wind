@@ -7,7 +7,6 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use moka::future::Cache;
 use quinn::TokioRuntime;
 use tokio::{io::AsyncWriteExt as _, net::UdpSocket};
 use tokio_util::sync::CancellationToken;
@@ -26,13 +25,14 @@ pub use crate::client::PeerResolver;
 use crate::{
 	Error,
 	client::{
+		UdpSessions,
 		association::{self, AssociationOptions},
 		session::{
 			Demand,
 			supervisor::{DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, Dialer, Supervisor, validate_backoff, validate_gc},
 		},
 	},
-	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream},
+	proto::{ClientProtoExt, UdpRelayMode},
 	quinn::utils::{CongestionControl, congestion_controller_factory},
 };
 
@@ -198,7 +198,7 @@ pub struct TuicOutbound {
 	resumption: Resumption,
 	pub udp_assoc_counter: AtomicU16,
 	pub token: CancellationToken,
-	pub udp_session: Cache<u16, Arc<TuicUdpStream<QuinnConnection>>>,
+	pub udp_session: UdpSessions<QuinnConnection>,
 	udp_replies: wind_core::udp::UdpQueueBudget,
 }
 
@@ -467,7 +467,7 @@ impl TuicOutboundBuilder {
 			resumption: dialer.resumption,
 			udp_assoc_counter: AtomicU16::new(0),
 			udp_replies: crate::proto::queue_budget(),
-			udp_session: Cache::new(u64::from(u16::MAX) + 1),
+			udp_session: UdpSessions::new(),
 		})
 	}
 }
@@ -884,12 +884,13 @@ mod tests {
 	};
 
 	use bytes::BufMut as _;
-	use moka::future::Cache;
 
-	use super::{QuinnConnection, ReconnectConfig, TuicOutbound, TuicOutboundOpts, peer_family_differs, validate_reconnect};
+	use super::{
+		QuinnConnection, ReconnectConfig, TuicOutbound, TuicOutboundOpts, UdpSessions, peer_family_differs, validate_reconnect,
+	};
 	use crate::{
 		client::session::{dispatch_incoming_udp, next_backoff},
-		proto::{UdpRelayMode, UdpStream as TuicUdpStream, VER},
+		proto::{UdpRelayMode, VER},
 		quinn::CongestionControl,
 	};
 
@@ -1057,7 +1058,7 @@ mod tests {
 	/// (panic under `overflow-checks`, silent wrap to `0` in release).
 	#[test_log::test(tokio::test)]
 	async fn frag_id_255_does_not_overflow_the_log_path() {
-		let sessions: Cache<u16, Arc<TuicUdpStream<QuinnConnection>>> = Cache::new(u64::from(u16::MAX));
+		let sessions = UdpSessions::<QuinnConnection>::new();
 		for address in [Some((Ipv4Addr::LOCALHOST, 8080)), None] {
 			dispatch_incoming_udp(&sessions, packet_frame(0xFF, 2, address), UdpRelayMode::Native).await;
 		}

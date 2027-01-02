@@ -17,7 +17,6 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use moka::future::Cache;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -38,6 +37,7 @@ pub use crate::client::PeerResolver;
 use crate::{
 	Error,
 	client::{
+		UdpSessions,
 		association::{self, AssociationOptions},
 		session::{
 			Demand,
@@ -47,7 +47,7 @@ use crate::{
 			},
 		},
 	},
-	proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream, open_connect_stream},
+	proto::{ClientProtoExt, UdpRelayMode, open_connect_stream},
 	quiche::utils::{ConnectionOpts, UdpRelayMode as TransportUdpRelayMode},
 };
 
@@ -118,7 +118,7 @@ pub struct TuicheOutbound {
 	connection: Arc<ArcSwap<QuicheConnection>>,
 	demand: Demand,
 	udp_assoc_counter: AtomicU16,
-	udp_session: Cache<u16, Arc<TuicUdpStream<QuicheConnection>>>,
+	udp_session: UdpSessions<QuicheConnection>,
 	udp_replies: wind_core::udp::UdpQueueBudget,
 }
 
@@ -188,7 +188,7 @@ impl TuicheOutbound {
 			demand: Demand::default(),
 			udp_assoc_counter: AtomicU16::new(0),
 			udp_replies: crate::proto::queue_budget(),
-			udp_session: Cache::new(u64::from(u16::MAX) + 1),
+			udp_session: UdpSessions::new(),
 		})
 	}
 
@@ -699,7 +699,7 @@ mod tests {
 	/// (panic under `overflow-checks`, silent wrap to `0` in release).
 	#[test_log::test(tokio::test)]
 	async fn frag_id_255_does_not_overflow_the_log_path() {
-		let sessions: Cache<u16, Arc<TuicUdpStream<QuicheConnection>>> = Cache::new(u64::from(u16::MAX));
+		let sessions = UdpSessions::<QuicheConnection>::new();
 		for address in [Some((std::net::Ipv4Addr::LOCALHOST, 8080)), None] {
 			dispatch_incoming_udp(&sessions, packet_frame(0xFF, 2, address), UdpRelayMode::Native).await;
 		}

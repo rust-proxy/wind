@@ -1,12 +1,10 @@
-//! One connection owns the cache and its shared idle and fragment GC. Each
-//! cached generation owns its dispatcher and reply loop.
+//! One connection owns the session table and its shared idle and fragment GC.
+//! Each generation owns its dispatcher and reply loop.
 
-use std::{
-	sync::{Arc, Mutex, Once},
-	time::Duration,
-};
+use std::sync::{Arc, Once};
 
-use moka::{future::Cache, ops::compute::Op};
+use hashlink::{LinkedHashMap, linked_hash_map::Entry::Occupied};
+use parking_lot::Mutex;
 use tokio::{
 	sync::{Semaphore, mpsc},
 	time::Instant,
@@ -24,13 +22,14 @@ use super::{InboundCtx, UdpSettings, spawn_connection_child};
 use crate::proto::UdpStream;
 
 /// Each association owns channels, a dispatcher and a reply loop.
-const MAX_UDP_SESSIONS_PER_CONN: u64 = 1024;
+const MAX_UDP_SESSIONS_PER_CONN: usize = 1024;
 
 /// Keep the combined capacity of the former reassembly and dispatch queues.
 pub(super) const UDP_DISPATCH_CAPACITY: usize = 128 + 100;
 
 pub(super) struct UdpAssociations<C: QuicConnection> {
-	cache: Cache<u16, Arc<UdpSession<C>>>,
+	table: Arc<SessionTable<C>>,
+	capacity: usize,
 	root: CancellationToken,
 	fragment_budget: Arc<Semaphore>,
 	requests: UdpQueueBudget,
@@ -41,7 +40,7 @@ pub(super) struct UdpAssociations<C: QuicConnection> {
 
 impl<C: QuicConnection> Drop for UdpAssociations<C> {
 	fn drop(&mut self) {
-		// The collector has a cache handle of its own.
+		// The collector has a table handle of its own.
 		self.cancel();
 	}
 }
@@ -49,12 +48,24 @@ impl<C: QuicConnection> Drop for UdpAssociations<C> {
 pub(super) struct UdpSession<C: QuicConnection> {
 	pub(super) tuic_stream: Arc<UdpStream<C>>,
 	pub(super) cancel: CancellationToken,
-	last_activity: Arc<Mutex<Instant>>,
 }
 
-impl<C: QuicConnection> UdpSession<C> {
-	pub(super) fn touch(&self) {
-		*self.last_activity.lock().unwrap() = Instant::now();
+struct Entry<C: QuicConnection> {
+	session: Arc<UdpSession<C>>,
+	last_activity: Instant,
+}
+
+/// Front is the least recently active session. Updating time and ordering
+/// under the same lock lets the idle sweep stop at the first live entry.
+type SessionTable<C> = Mutex<LinkedHashMap<u16, Entry<C>>>;
+
+fn touch<C: QuicConnection>(table: &SessionTable<C>, id: u16, stream: &Arc<UdpStream<C>>) {
+	let mut entries = table.lock();
+	if let Occupied(mut entry) = entries.entry(id)
+		&& Arc::ptr_eq(&entry.get().session.tuic_stream, stream)
+	{
+		entry.get_mut().last_activity = Instant::now();
+		entry.to_back();
 	}
 }
 
@@ -71,14 +82,10 @@ impl<C: QuicConnection> UdpAssociations<C> {
 		Self::with_capacity(parent, settings, MAX_UDP_SESSIONS_PER_CONN)
 	}
 
-	fn with_capacity(parent: &CancellationToken, settings: UdpSettings, capacity: u64) -> Self {
+	fn with_capacity(parent: &CancellationToken, settings: UdpSettings, capacity: usize) -> Self {
 		Self {
-			cache: Cache::builder()
-				.max_capacity(capacity)
-				// Dissociate and capacity eviction must wake blocked senders
-				// even while they still hold a reference to this generation.
-				.eviction_listener(|_, session: Arc<UdpSession<C>>, _| session.cancel.cancel())
-				.build(),
+			table: Arc::default(),
+			capacity,
 			root: parent.child_token(),
 			fragment_budget: crate::udp::connection_budget(),
 			requests: crate::proto::queue_budget(),
@@ -92,39 +99,97 @@ impl<C: QuicConnection> UdpAssociations<C> {
 		self.root.cancel();
 	}
 
-	pub(super) async fn clear(&self) {
-		self.cache.invalidate_all();
-		self.cache.run_pending_tasks().await;
+	pub(super) fn clear(&self) {
+		let removed = std::mem::take(&mut *self.table.lock());
+		for (_, entry) in removed {
+			entry.session.cancel.cancel();
+		}
 	}
 
-	pub(super) async fn dissociate(&self, assoc_id: u16) {
-		self.cache.invalidate(&assoc_id).await;
+	pub(super) fn dissociate(&self, assoc_id: u16) {
+		let removed = self.table.lock().remove(&assoc_id);
+		if let Some(entry) = removed {
+			entry.session.cancel.cancel();
+		}
 		info!("Dissociated UDP session {}", assoc_id);
 	}
 
-	pub(super) async fn get_or_create(
+	pub(super) fn touch(&self, id: u16, session: &UdpSession<C>) {
+		touch(&self.table, id, &session.tuic_stream);
+	}
+
+	pub(super) fn get_or_create(
 		&self,
 		ctx: &InboundCtx<C>,
 		dispatcher: &impl SessionDispatch,
 		assoc_id: u16,
 	) -> Arc<UdpSession<C>> {
-		// Only the winning initializer counts and starts a new association.
-		let session = self
-			.cache
-			.get_with_by_ref(&assoc_id, async { self.start(ctx, dispatcher, assoc_id) })
-			.await;
-		// Start only after publication. TCP-only connections need no timer.
+		// Publish one generation atomically. Cancellation, stats, and spawning
+		// workers happen outside the lock. Early packets can queue immediately.
+		let (session, outbound, replies, evicted) = {
+			let mut entries = self.table.lock();
+			if let Some(entry) = entries.get(&assoc_id) {
+				return entry.session.clone();
+			}
+			let (session, outbound, replies) = self.prepare(ctx, assoc_id);
+			let evicted = if entries.len() == self.capacity {
+				entries.pop_front()
+			} else {
+				None
+			};
+			entries.insert(
+				assoc_id,
+				Entry {
+					session: session.clone(),
+					last_activity: Instant::now(),
+				},
+			);
+			(session, outbound, replies, evicted)
+		};
+		if let Some((_, old)) = evicted {
+			old.session.cancel.cancel();
+		}
+		self.start(ctx, dispatcher, assoc_id, &session, outbound, replies);
 		self.gc_started.call_once(|| {
 			spawn_connection_child(
 				&ctx.tasks,
 				self.root.clone(),
-				sweep_sessions(self.cache.clone(), self.settings),
+				sweep_sessions(self.table.clone(), self.settings),
 			);
 		});
 		session
 	}
 
-	fn start(&self, ctx: &InboundCtx<C>, dispatcher: &impl SessionDispatch, assoc_id: u16) -> Arc<UdpSession<C>> {
+	fn prepare(&self, ctx: &InboundCtx<C>, assoc_id: u16) -> (Arc<UdpSession<C>>, UdpChannels, mpsc::Receiver<UdpPacket>) {
+		let (to_outbound_tx, to_outbound_rx) = mpsc::channel::<UdpPacket>(UDP_DISPATCH_CAPACITY);
+		let (from_outbound_tx, from_outbound_rx) = mpsc::channel::<UdpPacket>(100);
+		let outbound_stream = UdpChannels {
+			tx: from_outbound_tx,
+			rx: to_outbound_rx,
+		};
+
+		// UdpStream falls back to uni streams for peers without DATAGRAM
+		// support.
+		let session = Arc::new(UdpSession {
+			tuic_stream: Arc::new(
+				UdpStream::new(ctx.conn.clone(), assoc_id, self.requests.sender(to_outbound_tx))
+					.with_gc_lifetime(self.settings.fragments.lifetime)
+					.with_fragment_budget(self.fragment_budget.clone()),
+			),
+			cancel: self.root.child_token(),
+		});
+		(session, outbound_stream, from_outbound_rx)
+	}
+
+	fn start(
+		&self,
+		ctx: &InboundCtx<C>,
+		dispatcher: &impl SessionDispatch,
+		assoc_id: u16,
+		session: &UdpSession<C>,
+		outbound_stream: UdpChannels,
+		mut from_outbound_rx: mpsc::Receiver<UdpPacket>,
+	) {
 		info!("Creating new UDP session for assoc_id {}", assoc_id);
 		let user = ctx.user();
 		if let (Some(stats), Some(user)) = (&ctx.hooks.stats, &user) {
@@ -142,28 +207,9 @@ impl<C: QuicConnection> UdpAssociations<C> {
 			inbound_port: None,
 			inbound_type: None,
 		};
-		let (to_outbound_tx, to_outbound_rx) = mpsc::channel::<UdpPacket>(UDP_DISPATCH_CAPACITY);
-		let (from_outbound_tx, mut from_outbound_rx) = mpsc::channel::<UdpPacket>(100);
-		let outbound_stream = UdpChannels {
-			tx: from_outbound_tx,
-			rx: to_outbound_rx,
-		};
-
-		// UdpStream falls back to uni streams for peers without DATAGRAM
-		// support.
-		let session = Arc::new(UdpSession {
-			tuic_stream: Arc::new(
-				UdpStream::new(ctx.conn.clone(), assoc_id, self.requests.sender(to_outbound_tx))
-					.with_gc_lifetime(self.settings.fragments.lifetime)
-					.with_fragment_budget(self.fragment_budget.clone()),
-			),
-			cancel: self.root.child_token(),
-			last_activity: Arc::new(Mutex::new(Instant::now())),
-		});
 		let response_stream = session.tuic_stream.clone();
 		let response_cancel = session.cancel.clone();
-		let activity = session.last_activity.clone();
-		let cache = self.cache.clone();
+		let table = self.table.clone();
 		// Flow control can stall a send as well as the channel read.
 		spawn_connection_child(&ctx.tasks, response_cancel.clone(), async move {
 			while let Some(packet) = from_outbound_rx.recv().await {
@@ -175,48 +221,39 @@ impl<C: QuicConnection> UdpAssociations<C> {
 					warn!("Failed to send UDP response (assoc {}): {}", assoc_id, e);
 					break;
 				}
-				*activity.lock().unwrap() = Instant::now();
+				touch(&table, assoc_id, &response_stream);
 			}
 			// Closing the outbound drops its sender. Drain queued replies
 			// before retiring this generation, also on a failed reply.
-			retire(&cache, assoc_id, &activity, None).await;
+			retire(&table, assoc_id, &response_stream);
 		});
 
 		let cb = dispatcher.clone();
 		let replies = self.replies.clone();
-		let activity = session.last_activity.clone();
-		let cache = self.cache.clone();
+		let stream = session.tuic_stream.clone();
+		let table = self.table.clone();
 		spawn_connection_child(&ctx.tasks, session.cancel.clone(), async move {
 			if let Err(e) = cb.handle_udpstream_with_budget(udp_ctx, outbound_stream, replies).await {
 				error!("UDP stream handler error (assoc {}): {}", assoc_id, e);
-				retire(&cache, assoc_id, &activity, None).await;
+				retire(&table, assoc_id, &stream);
 			}
 		});
-		session
 	}
 }
 
-// A delayed worker or GC sweep must never evict a replacement with the
-// same ID. Recheck idle time under the cache key lock before removal.
-async fn retire<C: QuicConnection>(
-	cache: &Cache<u16, Arc<UdpSession<C>>>,
-	id: u16,
-	activity: &Arc<Mutex<Instant>>,
-	idle: Option<Duration>,
-) {
-	cache
-		.entry(id)
-		.and_compute_with(|current| {
-			let remove = current.is_some_and(|entry| {
-				Arc::ptr_eq(&entry.value().last_activity, activity)
-					&& idle.is_none_or(|limit| activity.lock().unwrap().elapsed() >= limit)
-			});
-			std::future::ready(if remove { Op::Remove } else { Op::Nop })
-		})
-		.await;
+// Stale workers must not retire a replacement with the same wire ID.
+fn retire<C: QuicConnection>(table: &SessionTable<C>, id: u16, stream: &Arc<UdpStream<C>>) {
+	let removed = {
+		let mut entries = table.lock();
+		match entries.entry(id) {
+			Occupied(entry) if Arc::ptr_eq(&entry.get().session.tuic_stream, stream) => entry.remove(),
+			_ => return,
+		}
+	};
+	removed.session.cancel.cancel();
 }
 
-async fn sweep_sessions<C: QuicConnection>(cache: Cache<u16, Arc<UdpSession<C>>>, settings: UdpSettings) {
+async fn sweep_sessions<C: QuicConnection>(table: Arc<SessionTable<C>>, settings: UdpSettings) {
 	let idle = (!settings.idle.is_zero()).then_some(settings.idle);
 	let period = settings.fragments.interval;
 	let mut timer = tokio::time::interval(idle.map_or(period, |d| period.min(d)));
@@ -224,10 +261,31 @@ async fn sweep_sessions<C: QuicConnection>(cache: Cache<u16, Arc<UdpSession<C>>>
 	timer.tick().await;
 	loop {
 		timer.tick().await;
-		for (id, session) in &cache {
-			if idle.is_some_and(|limit| session.last_activity.lock().unwrap().elapsed() >= limit) {
-				retire(&cache, *id, &session.last_activity, idle).await;
-			} else {
+		let mut expired = Vec::new();
+		let live = {
+			let mut entries = table.lock();
+			if let Some(limit) = idle {
+				while entries
+					.front()
+					.is_some_and(|(_, entry)| entry.last_activity.elapsed() >= limit)
+				{
+					if let Some((_, entry)) = entries.pop_front() {
+						expired.push(entry.session);
+					}
+				}
+			}
+			crate::udp::shrink_sessions(&mut entries);
+			// Don't pin other sessions across asynchronous fragment collection.
+			entries
+				.values()
+				.map(|entry| Arc::downgrade(&entry.session))
+				.collect::<Vec<_>>()
+		};
+		for session in expired {
+			session.cancel.cancel();
+		}
+		for weak in live {
+			if let Some(session) = weak.upgrade() {
 				session.tuic_stream.collect_garbage().await;
 			}
 			tokio::task::consume_budget().await;
@@ -237,6 +295,8 @@ async fn sweep_sessions<C: QuicConnection>(cache: Cache<u16, Arc<UdpSession<C>>>
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use wind_core::StatsCollector;
 
 	use super::{
@@ -267,16 +327,16 @@ mod tests {
 	async fn idle_sweep_reclaims_only_quiet_generations() {
 		let (ctx, cb) = udp_session_fixture();
 		let sessions = &ctx.udp_sessions;
-		let quiet = sessions.get_or_create(&ctx, &cb, 1).await;
-		let busy = sessions.get_or_create(&ctx, &cb, 2).await;
+		let quiet = sessions.get_or_create(&ctx, &cb, 1);
+		let busy = sessions.get_or_create(&ctx, &cb, 2);
 		tokio::time::sleep(Duration::from_secs(40)).await;
-		busy.touch();
+		sessions.touch(2, &busy);
 		tokio::time::sleep(Duration::from_secs(30)).await;
 		assert!(quiet.cancel.is_cancelled());
 		assert!(!busy.cancel.is_cancelled());
-		let fresh = sessions.get_or_create(&ctx, &cb, 1).await;
-		retire(&sessions.cache, 1, &quiet.last_activity, None).await;
-		assert!(Arc::ptr_eq(&fresh, &sessions.cache.get(&1).await.unwrap()));
+		let fresh = sessions.get_or_create(&ctx, &cb, 1);
+		retire(&sessions.table, 1, &quiet.tuic_stream);
+		assert!(Arc::ptr_eq(&fresh, &sessions.table.lock().get(&1).unwrap().session));
 		tokio::time::sleep(Duration::from_secs(40)).await;
 		assert!(busy.cancel.is_cancelled());
 		assert!(!fresh.cancel.is_cancelled());
@@ -289,10 +349,10 @@ mod tests {
 	async fn disabled_idle_timeout_keeps_the_association_until_dissociate() {
 		let (mut ctx, cb) = udp_session_fixture();
 		ctx.udp_sessions.settings.idle = Duration::ZERO;
-		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 1).await;
+		let session = ctx.udp_sessions.get_or_create(&ctx, &cb, 1);
 		tokio::time::sleep(Duration::from_secs(120)).await;
 		assert!(!session.cancel.is_cancelled());
-		ctx.udp_sessions.dissociate(1).await;
+		ctx.udp_sessions.dissociate(1);
 		assert!(session.cancel.is_cancelled());
 	}
 
@@ -301,7 +361,7 @@ mod tests {
 		// The fixture's recording sink has no receiver, so it returns
 		// immediately after the first packet.
 		let (ctx, cb) = udp_session_fixture();
-		let old = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		let old = ctx.udp_sessions.get_or_create(&ctx, &cb, 7);
 		old.tuic_stream
 			.receive_packet(UdpPacket {
 				source: None,
@@ -313,7 +373,7 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(1), old.cancel.cancelled())
 			.await
 			.unwrap();
-		let next = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		let next = ctx.udp_sessions.get_or_create(&ctx, &cb, 7);
 		assert!(!Arc::ptr_eq(&next, &old));
 		assert!(!next.cancel.is_cancelled());
 	}
@@ -326,9 +386,9 @@ mod tests {
 		let sessions = &ctx.udp_sessions;
 		let budget = sessions.fragment_budget.available_permits();
 		assert!(ctx.tasks.is_empty());
-		let first = sessions.get_or_create(&ctx, &cb, 1).await;
+		let first = sessions.get_or_create(&ctx, &cb, 1);
 		tokio::time::sleep(interval / 2).await;
-		let second = sessions.get_or_create(&ctx, &cb, 2).await;
+		let second = sessions.get_or_create(&ctx, &cb, 2);
 		assert_eq!(ctx.tasks.len(), 2 * 2 + 1, "two workers per session and one shared GC");
 
 		leave_incomplete_group(&first, 1).await;
@@ -355,11 +415,11 @@ mod tests {
 		let (mut ctx, cb) = udp_session_fixture();
 		ctx.udp_sessions.settings.fragments = TEST_GC;
 		let interval = TEST_GC.interval;
-		let old = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		let old = ctx.udp_sessions.get_or_create(&ctx, &cb, 7);
 		leave_incomplete_group(&old, 7).await;
 		tokio::time::sleep(interval / 2).await;
-		ctx.udp_sessions.dissociate(7).await;
-		let replacement = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		ctx.udp_sessions.dissociate(7);
+		let replacement = ctx.udp_sessions.get_or_create(&ctx, &cb, 7);
 		leave_incomplete_group(&replacement, 7).await;
 		tokio::time::sleep(interval * 3 / 4).await;
 		assert_eq!(old.tuic_stream.incomplete_group_count_without_cleanup(), 1);
@@ -369,27 +429,28 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(1), ctx.tasks.wait()).await.unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn concurrent_udp_session_misses_count_one_request_per_generation() {
 		let (mut ctx, cb) = udp_session_fixture();
 		let user = ctx.user().unwrap();
 		let stats = Arc::new(StatsCollector::new());
 		ctx.hooks.stats = Some(stats.clone());
 
-		// Both first packets must miss before either can insert.
-		let mut blocker = Box::pin(ctx.udp_sessions.cache.entry(7).or_insert_with(std::future::pending()));
-		assert!(futures_util::poll!(&mut blocker).is_pending());
-		let mut first = Box::pin(ctx.udp_sessions.get_or_create(&ctx, &cb, 7));
-		let mut second = Box::pin(ctx.udp_sessions.get_or_create(&ctx, &cb, 7));
-		assert!(futures_util::poll!(&mut first).is_pending());
-		assert!(futures_util::poll!(&mut second).is_pending());
-		drop(blocker);
-		let (first, second) = tokio::join!(first, second);
+		let ctx = Arc::new(ctx);
+		let barrier = Arc::new(tokio::sync::Barrier::new(2));
+		let create = || {
+			let (ctx, cb, barrier) = (ctx.clone(), cb.clone(), barrier.clone());
+			tokio::spawn(async move {
+				barrier.wait().await;
+				ctx.udp_sessions.get_or_create(&ctx, &cb, 7)
+			})
+		};
+		let (first, second) = tokio::try_join!(create(), create()).unwrap();
 		assert!(Arc::ptr_eq(&first, &second));
 		assert_eq!(stats.snapshot_user(&user).unwrap().request_count, 1);
 
-		ctx.udp_sessions.dissociate(7).await;
-		let replacement = ctx.udp_sessions.get_or_create(&ctx, &cb, 7).await;
+		ctx.udp_sessions.dissociate(7);
+		let replacement = ctx.udp_sessions.get_or_create(&ctx, &cb, 7);
 		assert!(!Arc::ptr_eq(&first, &replacement));
 		assert!(first.cancel.is_cancelled());
 		drop((first, second));
@@ -404,19 +465,61 @@ mod tests {
 		let (mut ctx, cb) = udp_session_fixture();
 		ctx.udp_sessions = UdpAssociations::with_capacity(&ctx.conn_cancel, UdpSettings::default(), 1);
 		let sessions = &ctx.udp_sessions;
-		let first = sessions.get_or_create(&ctx, &cb, 1).await;
-		let second = sessions.get_or_create(&ctx, &cb, 2).await;
-		sessions.cache.run_pending_tasks().await;
-		// Moka may admit either entry. Keep both references live across
-		// eviction.
-		assert_ne!(first.cancel.is_cancelled(), second.cancel.is_cancelled());
+		let first = sessions.get_or_create(&ctx, &cb, 1);
+		let second = sessions.get_or_create(&ctx, &cb, 2);
+		assert!(first.cancel.is_cancelled());
+		assert!(!second.cancel.is_cancelled());
+		assert_eq!(sessions.table.lock().len(), 1);
 		sessions.cancel();
+	}
+
+	#[tokio::test]
+	async fn capacity_uses_last_activity_and_ignores_stale_replies() {
+		let (mut ctx, cb) = udp_session_fixture();
+		ctx.udp_sessions = UdpAssociations::with_capacity(&ctx.conn_cancel, UdpSettings::default(), 2);
+		let sessions = &ctx.udp_sessions;
+		let first = sessions.get_or_create(&ctx, &cb, 1);
+		let second = sessions.get_or_create(&ctx, &cb, 2);
+		sessions.touch(1, &first);
+		let third = sessions.get_or_create(&ctx, &cb, 3);
+		assert!(second.cancel.is_cancelled());
+		assert!(!first.cancel.is_cancelled());
+
+		let replacement = sessions.get_or_create(&ctx, &cb, 2);
+		assert!(first.cancel.is_cancelled());
+		touch(&sessions.table, 3, &third.tuic_stream);
+		// A delayed response from the old ID 2 must not promote its
+		// replacement.
+		touch(&sessions.table, 2, &second.tuic_stream);
+		retire(&sessions.table, 2, &second.tuic_stream);
+		assert!(!replacement.cancel.is_cancelled());
+		let fourth = sessions.get_or_create(&ctx, &cb, 4);
+		assert!(replacement.cancel.is_cancelled());
+		assert!(!third.cancel.is_cancelled());
+		sessions.clear();
+		assert!(third.cancel.is_cancelled() && fourth.cancel.is_cancelled());
+		assert!(sessions.table.lock().is_empty());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn sweep_reclaims_spare_capacity_after_dissociation() {
+		let (ctx, cb) = udp_session_fixture();
+		let sessions = &ctx.udp_sessions;
+		assert_eq!(sessions.table.lock().capacity(), 0);
+		let session = sessions.get_or_create(&ctx, &cb, 1);
+		sessions.table.lock().reserve(128);
+		sessions.dissociate(1);
+		assert!(session.cancel.is_cancelled());
+		assert!(sessions.table.lock().capacity() >= 128);
+		tokio::time::sleep(sessions.settings.fragments.interval * 2).await;
+		assert_eq!(sessions.table.lock().capacity(), 0);
 	}
 
 	#[tokio::test]
 	async fn dropping_an_unpublished_udp_session_stops_all_its_tasks() {
 		let (ctx, cb) = udp_session_fixture();
-		let session = ctx.udp_sessions.start(&ctx, &cb, 7);
+		let (session, outbound, replies) = ctx.udp_sessions.prepare(&ctx, 7);
+		ctx.udp_sessions.start(&ctx, &cb, 7, &session, outbound, replies);
 		let cancel = session.cancel.clone();
 		assert!(!ctx.tasks.is_empty());
 		drop(session);

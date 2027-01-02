@@ -500,11 +500,10 @@ mod tests {
 				.expect("handle_udp errored");
 		}
 
-		client.udp_session.run_pending_tasks().await;
 		assert_eq!(
 			client.udp_session.entry_count(),
 			0,
-			"UDP session cache entries leaked after all local streams closed"
+			"UDP session entries leaked after all local streams closed"
 		);
 	}
 

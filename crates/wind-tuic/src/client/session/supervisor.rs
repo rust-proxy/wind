@@ -4,14 +4,13 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
-use moka::future::Cache;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info};
 use wind_core::{AppContext, SendFuture};
 use wind_quic::QuicConnection;
 
 use super::{Demand, PeerResolver, SessionTransition, reconnect, redial, run_session};
-use crate::proto::UdpStream;
+use crate::client::UdpSessions;
 
 // Keep both public ReconnectConfig types distinct for downstream trait impls.
 pub(crate) const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
@@ -50,7 +49,7 @@ pub(crate) trait Dialer<C>: Send + Sync + 'static {
 
 pub(crate) struct Supervisor<C: QuicConnection> {
 	pub connection: Arc<ArcSwap<C>>,
-	pub udp_session: Cache<u16, Arc<UdpStream<C>>>,
+	pub udp_session: UdpSessions<C>,
 	pub peer: SocketAddr,
 	pub peer_resolver: Option<PeerResolver>,
 	pub heartbeat: Duration,
@@ -178,7 +177,7 @@ mod tests {
 	fn supervisor() -> Supervisor<DummyConn> {
 		Supervisor {
 			connection: Arc::new(ArcSwap::from_pointee(DummyConn::already_closed())),
-			udp_session: Cache::new(1),
+			udp_session: UdpSessions::new(),
 			peer: SocketAddr::from(([127, 0, 0, 1], 443)),
 			peer_resolver: None,
 			heartbeat: SECOND,

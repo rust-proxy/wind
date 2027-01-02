@@ -1,5 +1,5 @@
-//! Association IDs are scanned once per allocation. Slot decisions run inside
-//! the cache's per-key compute operation; a busy key is skipped by the caller.
+//! Association IDs are scanned once per allocation. Registration skips
+//! occupied slots, including IDs whose owners are still sending Dissociate.
 
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -33,8 +33,8 @@ impl IdScan {
 	}
 }
 
-// One atomic Moka compute operation. Preserve the resident value, and construct
-// the stream (and its queues) only if the slot is vacant.
+// Called under the session table lock. Preserve the resident value, and
+// construct the stream (and its queues) only if the slot is vacant.
 #[cfg_attr(verus_only, verus_spec(put =>
 	requires slot.is_none() ==> call_requires(create, ()),
 	ensures put.is_some() == slot.is_none(),
@@ -52,8 +52,8 @@ pub(crate) enum Cleanup {
 	Remove,
 }
 
-// Pending holds the single-key compute open; Keep returns Nop and Remove
-// returns Op::Remove. The live Arc owner supplies an allocation identity.
+// The owner keeps its slot while Pending. Drop rechecks the allocation
+// identity before removing it, including when notification is cancelled.
 #[cfg_attr(verus_only, verus_spec(act =>
 	requires slot == Some(owner) ==> call_requires(poll_dissociate, ()),
 	ensures

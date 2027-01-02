@@ -35,3 +35,15 @@ mod lifecycle;
 mod spec;
 #[cfg(verus_only)]
 use spec::{Bytes, BytesMut, Duration, Instant};
+
+// LinkedHashMap keeps removed nodes on a free list. Reclaim large bursts
+// without reallocating on every short-lived association.
+#[cfg(all(
+	not(verus_only),
+	any(feature = "server", all(feature = "client", any(feature = "quinn", feature = "quiche")))
+))]
+pub(crate) fn shrink_sessions<V>(sessions: &mut hashlink::LinkedHashMap<u16, V>) {
+	if sessions.capacity() >= 64 && sessions.len() <= sessions.capacity() / 8 {
+		sessions.shrink_to_fit();
+	}
+}

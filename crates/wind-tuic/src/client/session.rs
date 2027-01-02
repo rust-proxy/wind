@@ -2,15 +2,14 @@
 
 use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
-use moka::future::Cache;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, info, warn};
 use wind_core::{AppContext, SendFuture, types::TargetAddr};
 use wind_quic::QuicConnection;
 
-use super::ClientTaskExt;
-use crate::proto::{ClientProtoExt, UdpRelayMode, UdpStream as TuicUdpStream};
+use super::{ClientTaskExt, UdpSessions};
+use crate::proto::{ClientProtoExt, UdpRelayMode};
 
 mod policy;
 pub(crate) mod supervisor;
@@ -171,7 +170,7 @@ impl Gate {
 async fn run_session<C: QuicConnection>(
 	ctx: &Arc<AppContext>,
 	conn: &C,
-	udp_session: &Cache<u16, Arc<TuicUdpStream<C>>>,
+	udp_session: &UdpSessions<C>,
 	heartbeat: Option<Duration>,
 	shutdown: &CancellationToken,
 	reconnect: bool,
@@ -261,7 +260,7 @@ async fn drive_heartbeats<C: QuicConnection>(conn: &C, interval: Option<Duration
 async fn poll_session<C: QuicConnection>(
 	ctx: &Arc<AppContext>,
 	conn: &C,
-	udp_session: &Cache<u16, Arc<TuicUdpStream<C>>>,
+	udp_session: &UdpSessions<C>,
 	heartbeat_interval: Option<Duration>,
 	session_cancel: CancellationToken,
 	shutdown: &CancellationToken,
@@ -318,7 +317,7 @@ async fn poll_session<C: QuicConnection>(
 /// Decode one incoming `Packet` command (from a datagram or a uni stream) and
 /// deliver the reassembled packet to the matching UDP association.
 pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
-	udp_session: &Cache<u16, Arc<TuicUdpStream<C>>>,
+	udp_session: &UdpSessions<C>,
 	mut buf: bytes::Bytes,
 	transport: UdpRelayMode,
 ) {
@@ -365,7 +364,7 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 			u16::from(frag_id) + 1);
 	}
 
-	if let Some(tuic_udp_stream) = udp_session.get(&assoc_id).await {
+	if let Some(tuic_udp_stream) = udp_session.get(&assoc_id) {
 		let complete_packet = if frag_total > 1 {
 			tuic_udp_stream
 				.process_fragment(assoc_id, pkt_id, frag_total, frag_id, payload, None, target)
@@ -397,7 +396,7 @@ pub(crate) async fn dispatch_incoming_udp<C: QuicConnection>(
 mod tests {
 	use super::*;
 	#[cfg(feature = "server")]
-	use crate::server::tests::DummyConn;
+	use crate::{proto::UdpStream as TuicUdpStream, server::tests::DummyConn};
 
 	#[cfg(feature = "server")]
 	fn frame(assoc_id: u16, pkt_id: u16, frag_total: u8, frag_id: u8, value: u8) -> bytes::Bytes {
@@ -418,11 +417,9 @@ mod tests {
 	#[cfg(feature = "server")]
 	#[tokio::test]
 	async fn uni_stream_waits_for_association_capacity() {
-		let sessions = Cache::new(1);
+		let sessions = UdpSessions::new();
 		let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-		sessions
-			.insert(1, Arc::new(TuicUdpStream::new(DummyConn::default(), 1, tx)))
-			.await;
+		sessions.insert(1, Arc::new(TuicUdpStream::new(DummyConn::default(), 1, tx)));
 		dispatch_incoming_udp(&sessions, frame(1, 0, 1, 0, 0), UdpRelayMode::Native).await;
 		let mut pending = std::pin::pin!(dispatch_incoming_udp(&sessions, frame(1, 1, 1, 0, 1), UdpRelayMode::Quic));
 		assert!(futures_util::poll!(&mut pending).is_pending());
@@ -441,9 +438,9 @@ mod tests {
 		let dropped = CancellationToken::new();
 		let (input, datagrams) = tokio::sync::mpsc::unbounded_channel();
 		let conn = DummyConn::with_blocked_heartbeat(datagrams, started.clone(), dropped.clone());
-		let sessions = Cache::new(1);
+		let sessions = UdpSessions::new();
 		let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-		sessions.insert(1, Arc::new(TuicUdpStream::new(conn.clone(), 1, tx))).await;
+		sessions.insert(1, Arc::new(TuicUdpStream::new(conn.clone(), 1, tx)));
 		let peer = SocketAddr::from(([127, 0, 0, 1], 443));
 		let session = run_session(&ctx, &conn, &sessions, Some(Duration::from_millis(50)), &shutdown, true, peer);
 		let drive = async {
@@ -471,15 +468,13 @@ mod tests {
 		let shutdown = CancellationToken::new();
 		let (input, datagrams) = mpsc::unbounded_channel();
 		let conn = DummyConn::with_datagrams(datagrams);
-		let sessions = Cache::new(2);
+		let sessions = UdpSessions::new();
 		let (slow_tx, mut slow) = mpsc::channel(1);
 		let (fast_tx, mut fast) = mpsc::channel(1);
 		// A client using uni streams can still receive DATAGRAM replies.
 		let stream = TuicUdpStream::new(conn.clone(), 1, slow_tx).with_relay_mode(UdpRelayMode::Quic);
-		sessions.insert(1, Arc::new(stream)).await;
-		sessions
-			.insert(2, Arc::new(TuicUdpStream::new(conn.clone(), 2, fast_tx)))
-			.await;
+		sessions.insert(1, Arc::new(stream));
+		sessions.insert(2, Arc::new(TuicUdpStream::new(conn.clone(), 2, fast_tx)));
 		let send = |assoc_id, pkt_id, frag_total, frag_id, value| {
 			input.send(frame(assoc_id, pkt_id, frag_total, frag_id, value)).unwrap();
 		};
