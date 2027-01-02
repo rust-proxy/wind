@@ -66,7 +66,7 @@ bytes = "1"
 eyre = "0.6"
 uuid = { version = "1", features = ["v4"] }
 hashlink = { version = "0.12", optional = true }
-parking_lot = { version = "0.12", optional = true }
+parking_lot = { version = "0.13", optional = true }
 arc-swap = { version = "1.9.1", optional = true }
 serde = { version = "1", features = ["derive"] }
 # Listener socket options: std exposes neither `only_v6` nor `set_only_v6` yet,
@@ -89,7 +89,7 @@ rustls-platform-verifier = { workspace = true, optional = true }
 # no hyper/rustls plumbing here). Gated behind the `masquerade` feature.
 # reqwest 0.13 renamed the `rustls-tls` feature to `rustls` and now takes roots
 # from `rustls-platform-verifier` (system CA store) instead of `webpki-roots`.
-h3 = { version = "0.0.8", optional = true }
+h3 = { version = "0.0.9", optional = true }
 http = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"], optional = true }
 
